@@ -114,6 +114,12 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 /// more than the inbox holds goes in inbox-sized pieces.
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
 
+/// Fused decode MoE combine + 2-GPU FP32 All-Reduce: computes each rank's weighted routed-expert sum plus optional
+/// `shared` in native_moe_combine_multi's exact FP32 arithmetic order, pushes float4s directly to the peer inbox, and
+/// sums `rank0 + rank1` into `out` (eliminating the intermediate `out` round-trip and launch).
+void tp_moe_combine_allreduce_f32(const float* parts, const float* weights, const float* shared, float* out,
+                                  int64_t n_embd, int64_t k, int n_tok, const TpSync& sync, void* stream);
+
 
 /// The prompt path's all-reduce in row slices, so the caller's per-row work on the slices already summed runs while
 /// the later slices are still on the link (both ranks call the same sequence, from their own host threads).  The

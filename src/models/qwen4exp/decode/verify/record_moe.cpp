@@ -250,12 +250,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (v_.tp_sync_ != nullptr) {
         try {
-            {
-                PdlScope pc(pdl);
-                native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
-            }
             PdlScope ptp(pdl);
-            tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+            tp_moe_combine_allreduce_f32(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, *v_.tp_sync_, cs);
         } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
     } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a

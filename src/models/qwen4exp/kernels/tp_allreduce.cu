@@ -84,7 +84,7 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
 }
 
 // Multi-block PUSH FP32 All-Reduce for larger payloads (and PDL-enabled small payloads with register caching).
-template <int kThreads>
+template <int kThreads, bool kP2P>
 __global__ void __launch_bounds__(kThreads)
 tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restrict__ out,
                               float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
@@ -119,6 +119,7 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     }
 
     __syncthreads();
+    pdl_launch_dependents();
     if (tid == 0) {
         __threadfence_system();
         const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
@@ -126,21 +127,119 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
             *arrive_cnt = 0u;
             *my_epoch = ep;
             st_release_sys_u64(peer_sig, ep);
+        }
+        if constexpr (kP2P) {
+            // P2P: my_sig is in local VRAM; every block waits on it directly (no GPU-scope local_ready hop).
+            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        } else if (arrived == (uint32_t) gridDim.x) {
             spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
             st_release_gpu_u64(local_ready, ep);
         } else {
             spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
-            // every block acquires the peer's flag at system scope itself before it reads the inbox (a gpu-scope
-            // relay through local_ready does not order this block's reads of a host-memory inbox)
+            // every block acquires the peer's flag at system scope itself before it reads the host-memory inbox
             (void) ld_acquire_sys_u64(my_sig);
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     r_idx = 0;
     for (int i = gtid; i < n_vec; i += gstride) {
         const float4 a = (r_idx < 4) ? reg[r_idx++] : in_v[i];
+        const float4 b = ld_cg_v4_f32(my_v + i);
+        float4 res;
+        if (rank == 0) {
+            res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
+        } else {
+            res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
+        }
+        out_v[i] = res;
+    }
+}
+
+// Multi-block fused MoE combine + PUSH FP32 All-Reduce for decode (<= 4 float4/thread in registers).
+template <int kThreads, bool kP2P>
+__global__ void __launch_bounds__(kThreads)
+tp_moe_combine_allreduce_f32_multi_kernel(const float* __restrict__ parts, const float* __restrict__ weights,
+                                          const float* __restrict__ shared, float* __restrict__ out,
+                                          float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
+                                          int n_embd_v, int k, int n_tok, int stride, int rank,
+                                          uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
+                                          uint32_t* arrive_cnt, uint64_t* local_ready,
+                                          const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    pdl_wait();
+    __shared__ uint64_t s_ep;
+    __shared__ float s_w[256];
+    const int tid = threadIdx.x;
+    const int gtid = blockIdx.x * kThreads + tid;
+    const int gstride = gridDim.x * kThreads;
+    if (tid == 0) {
+        s_ep = *reinterpret_cast<const volatile uint64_t*>(my_epoch) + 1;
+    }
+    const int nw = n_tok * k;
+    const bool use_sw = nw <= 256;
+    if (use_sw && tid < nw) s_w[tid] = weights[tid];
+    __syncthreads();
+
+    const uint64_t ep = s_ep;
+    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
+    const int n_vec = n_tok * n_embd_v;
+    const float4* parts_v = reinterpret_cast<const float4*>(parts);
+    const float4* shared_v = reinterpret_cast<const float4*>(shared);
+    float4* peer_v = reinterpret_cast<float4*>(peer_recv_base + (size_t) slot * (size_t) stride);
+    const float4* my_v = reinterpret_cast<const float4*>(my_recv_base + (size_t) slot * (size_t) stride);
+    float4* out_v = reinterpret_cast<float4*>(out);
+
+    float4 reg[4];
+    int r_idx = 0;
+    for (int i = gtid; i < n_vec; i += gstride) {
+        const int tk = i / n_embd_v;
+        const int col_v = i - tk * n_embd_v;
+        const float4* p_row = parts_v + (size_t) tk * (size_t) k * (size_t) n_embd_v + col_v;
+        const float* w_row = use_sw ? (s_w + tk * k) : (weights + tk * k);
+        const float w0 = w_row[0];
+        const float4 p0 = p_row[0];
+        float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+        for (int e = 1; e < k; ++e) {
+            const float we = w_row[e];
+            const float4 pe = p_row[(size_t) e * (size_t) n_embd_v];
+            sum.x += pe.x * we;
+            sum.y += pe.y * we;
+            sum.z += pe.z * we;
+            sum.w += pe.w * we;
+        }
+        if (shared_v != nullptr) {
+            const float4 sh = shared_v[i];
+            sum.x += sh.x; sum.y += sh.y; sum.z += sh.z; sum.w += sh.w;
+        }
+        reg[r_idx++] = sum;
+        st_wt_v4_f32(peer_v + i, sum);
+    }
+
+    __syncthreads();
+    pdl_launch_dependents();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
+        if (arrived == (uint32_t) gridDim.x) {
+            *arrive_cnt = 0u;
+            *my_epoch = ep;
+            st_release_sys_u64(peer_sig, ep);
+        }
+        if constexpr (kP2P) {
+            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        } else if (arrived == (uint32_t) gridDim.x) {
+            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+            st_release_gpu_u64(local_ready, ep);
+        } else {
+            spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+            (void) ld_acquire_sys_u64(my_sig);
+        }
+    }
+    __syncthreads();
+
+    r_idx = 0;
+    for (int i = gtid; i < n_vec; i += gstride) {
+        const float4 a = reg[r_idx++];
         const float4 b = ld_cg_v4_f32(my_v + i);
         float4 res;
         if (rank == 0) {
@@ -527,16 +626,56 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
         return;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (n_elems <= 16384) {
+    if (n_elems <= 4096) {
         launch_pdl(tp_allreduce_f32_1blk_kernel<512>, dim3(1), dim3(512), 0, cs,
                    in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
                    n_elems, sync.max_f32_elems, sync.rank,
                    sync.my_epoch, sync.my_sig, sync.peer_sig, sync.d_abort, sync.d_timeout);
     } else {
-        const int blocks = n_elems >= 262144 ? 16 : 8;
-        launch_pdl(tp_allreduce_f32_multi_kernel<256>, dim3(blocks), dim3(256), 0, cs,
-                   in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
-                   n_elems, sync.max_f32_elems, sync.rank,
+        const int n_vec = n_elems >> 2;
+        const int blocks = std::max(1, std::min(16, (n_vec + 255) / 256));
+        if (sync.link == TpLink::P2P) {
+            launch_pdl(tp_allreduce_f32_multi_kernel<256, true>, dim3(blocks), dim3(256), 0, cs,
+                       in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
+                       n_elems, sync.max_f32_elems, sync.rank,
+                       sync.my_epoch, sync.my_sig, sync.peer_sig,
+                       sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+        } else {
+            launch_pdl(tp_allreduce_f32_multi_kernel<256, false>, dim3(blocks), dim3(256), 0, cs,
+                       in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
+                       n_elems, sync.max_f32_elems, sync.rank,
+                       sync.my_epoch, sync.my_sig, sync.peer_sig,
+                       sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+        }
+    }
+}
+
+void tp_moe_combine_allreduce_f32(const float* parts, const float* weights, const float* shared, float* out,
+                                  int64_t n_embd, int64_t k, int n_tok, const TpSync& sync, void* stream) {
+    if (n_tok < 1 || n_embd <= 0 || k < 1 || k > 15) return;
+    const int64_t n_elems64 = (int64_t) n_tok * n_embd;
+    const bool aligned = (n_embd & 3) == 0 &&
+                         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) out) & 15u) == 0u;
+    if (!aligned || n_elems64 > (int64_t) sync.max_f32_elems || n_elems64 > 65536 || sync.my_recv_f32 == nullptr) {
+        native_moe_combine_multi(parts, weights, shared, out, n_embd, k, n_tok, stream);
+        tp_allreduce_f32(out, out, (int) n_elems64, sync, stream);
+        return;
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int n_embd_v = (int) (n_embd >> 2);
+    const int n_vec = n_tok * n_embd_v;
+    // Exact 1 float4/thread (up to 32 CTAs x 128 threads = 4096 threads -> 1 float4/thread through T=8, <=4 through T=32)
+    const int blocks = std::max(1, std::min(32, (n_vec + 127) / 128));
+    if (sync.link == TpLink::P2P) {
+        launch_pdl(tp_moe_combine_allreduce_f32_multi_kernel<128, true>, dim3(blocks), dim3(128), 0, cs,
+                   parts, weights, shared, out, sync.my_recv_f32, sync.peer_recv_f32,
+                   n_embd_v, (int) k, n_tok, sync.max_f32_elems, sync.rank,
+                   sync.my_epoch, sync.my_sig, sync.peer_sig,
+                   sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+    } else {
+        launch_pdl(tp_moe_combine_allreduce_f32_multi_kernel<128, false>, dim3(blocks), dim3(128), 0, cs,
+                   parts, weights, shared, out, sync.my_recv_f32, sync.peer_recv_f32,
+                   n_embd_v, (int) k, n_tok, sync.max_f32_elems, sync.rank,
                    sync.my_epoch, sync.my_sig, sync.peer_sig,
                    sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
     }

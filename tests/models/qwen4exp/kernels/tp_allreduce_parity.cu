@@ -21,6 +21,7 @@
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
 // all-reduce.
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 
 #include <cuda_runtime.h>
 
@@ -174,6 +175,60 @@ void check_f32(Pair& p, Dev d[2], int rows, uint32_t seed, long long delay0 = 0,
     if (diff) fail("f32 rank 0 != rank 1", p.name, rows, (long long) diff);
 }
 
+void check_moe_combine_ar(Pair& p, int rows, int k, bool with_shared, uint32_t seed) {
+    const size_t n = (size_t) rows * N;
+    const size_t p_n = n * (size_t) k;
+    const size_t w_n = (size_t) rows * (size_t) k;
+    std::vector<float> hp[2] = {partial(p_n, seed), partial(p_n, seed + 1)};
+    std::vector<float> hw[2] = {partial(w_n, seed + 2), partial(w_n, seed + 2)};   // router weights match across ranks
+    std::vector<float> hs[2] = {partial(n, seed + 3), partial(n, seed + 4)};
+    float *dp[2]{}, *dw[2]{}, *ds[2]{}, *ref[2]{}, *got[2]{};
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(g_dev[r]));
+        CK(cudaMalloc(&dp[r], p_n * 4));
+        CK(cudaMalloc(&dw[r], w_n * 4));
+        if (with_shared) CK(cudaMalloc(&ds[r], n * 4));
+        CK(cudaMalloc(&ref[r], n * 4));
+        CK(cudaMalloc(&got[r], n * 4));
+        CK(cudaMemcpy(dp[r], hp[r].data(), p_n * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dw[r], hw[r].data(), w_n * 4, cudaMemcpyHostToDevice));
+        if (with_shared) CK(cudaMemcpy(ds[r], hs[r].data(), n * 4, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
+    }
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(g_dev[r]));
+        native_moe_combine_multi(dp[r], dw[r], ds[r], ref[r], N, k, rows, p.s[r]);
+        CK(cudaStreamSynchronize(p.s[r]));
+    }
+    both([&](int r) {
+        tp_allreduce_f32(ref[r], ref[r], (int) n, p.dec[r], p.s[r]);
+        CK(cudaStreamSynchronize(p.s[r]));
+    });
+    both([&](int r) {
+        tp_moe_combine_allreduce_f32(dp[r], dw[r], ds[r], got[r], N, k, rows, p.dec[r], p.s[r]);
+        CK(cudaStreamSynchronize(p.s[r]));
+    });
+    std::vector<float> hr[2] = {std::vector<float>(n), std::vector<float>(n)};
+    std::vector<float> hg[2] = {std::vector<float>(n), std::vector<float>(n)};
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(g_dev[r]));
+        CK(cudaMemcpy(hr[r].data(), ref[r], n * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hg[r].data(), got[r], n * 4, cudaMemcpyDeviceToHost));
+        CK(cudaFree(dp[r]));
+        CK(cudaFree(dw[r]));
+        if (ds[r]) CK(cudaFree(ds[r]));
+        CK(cudaFree(ref[r]));
+        CK(cudaFree(got[r]));
+    }
+    size_t bad = 0, diff = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::memcmp(&hg[0][i], &hr[0][i], 4) != 0) ++bad;
+        if (std::memcmp(&hg[0][i], &hg[1][i], 4) != 0) ++diff;
+    }
+    if (bad) fail("moe_combine_ar != ref", p.name, rows, (long long) bad);
+    if (diff) fail("moe_combine_ar rank 0 != rank 1", p.name, rows, (long long) diff);
+}
+
 void check_sliced(Pair& p, Dev d[2], int rows, bool produce, uint32_t seed, std::vector<uint16_t>* keep = nullptr,
                   long long delay0 = 0, long long delay1 = 0) {
     const size_t n = (size_t) rows * N;
@@ -282,6 +337,8 @@ void run_link(TpLink link, const char* name, bool bench) {
     const int f0 = fails;
     for (int rows : {1, 2, 3, 9, 16, 17, 64, 65, 200})   // 65 and 200 rows: past the 64-row inbox, in pieces
         check_f32(p, d, rows, 100u + (uint32_t) rows);
+    for (int rows : {1, 2, 4, 8, 9, 16})
+        for (bool sh : {false, true}) check_moe_combine_ar(p, rows, 8, sh, 3000u + (uint32_t) rows * 10u + (sh ? 1u : 0u));
     for (int rows : {300, 3800, 4096, 4097, 5000, 8192, 9000})
         for (bool prod : {false, true}) check_sliced(p, d, rows, prod, 7000u + (uint32_t) rows);
     std::printf("%s: parity %s\n", p.name, fails == f0 ? "ok" : "FAILED");
