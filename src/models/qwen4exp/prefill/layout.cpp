@@ -398,6 +398,11 @@ static size_t output_bytes(size_t T, bool tp) {
     return std::max(rows, group_down_offset(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
 }
 
+static size_t tp_lo_rows_for(size_t T) {
+    const int slices = std::max(1, basalt::kernels::tp_sliced_count((int) T));
+    return std::min<size_t>(T, std::max<size_t>(2048, (T + (size_t) slices - 1) / (size_t) slices));
+}
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -422,9 +427,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.mixed_h = o.take<uint16_t>(T * N, ok);
     }
     m.bo = reinterpret_cast<uint16_t*>(o.take<uint8_t>(output_bytes(T, m.tp_sync != nullptr), ok));
-    if (m.tp_sync != nullptr) {   // TP: the FP32 partials (shared expert folds in place) and the amax exchange (state.hpp)
+    if (m.tp_sync != nullptr) {   // TP: the FP32 partials (shared expert folds in place), amax exchange, and slice hc_down buffer
         m.tp_bo32 = o.take<float>(T * N, ok);
         m.tp_amax = o.take<float>(3 * T * K + 4, ok);
+        m.tp_lo_rows = (int64_t) tp_lo_rows_for(T);
+        m.tp_lo = o.take<float>((size_t) m.tp_lo_rows * LR, ok);
     }
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
@@ -616,7 +623,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * HC); f(T * HC);
     if (!tp) { f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); }
     o.take<uint8_t>(output_bytes(T, tp), ok);
-    if (tp) { f(T * N); f(3 * T * K + 4); }
+    if (tp) { f(T * N); f(3 * T * K + 4); f(tp_lo_rows_for(T) * LR); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());

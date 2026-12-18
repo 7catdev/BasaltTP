@@ -29,6 +29,8 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
+    const bool pre = proj_ready;
+    proj_ready = false;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -44,7 +46,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    if (m.qsa_bf16) {
+    if (pre) {
+        // sliced TP=2 all-reduce already ran Q/K/V, indexer Q/K and K norm+RoPE per half-chunk
+    } else if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)

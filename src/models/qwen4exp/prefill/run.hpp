@@ -93,7 +93,8 @@ struct Prefill::Run::Chunk {
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
-                       const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
+                       const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done,
+                       bool sh_gu_done = false);
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
@@ -184,6 +185,7 @@ struct Prefill::Run::Chunk {
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
     bool mixed_ready = false;   // TP=2: the sliced all-reduce also ran this half's hc down product and up-mix
+    bool proj_ready = false;   // TP=2: the sliced all-reduce also ran this half's token-independent input projections
 };
 
 }  // namespace basalt::prefill

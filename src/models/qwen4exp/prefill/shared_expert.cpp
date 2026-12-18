@@ -8,9 +8,10 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
-                                              const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
+                                              const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done,
+                                              bool sh_gu_done) {
     // the shared expert and its scalar gate
-    if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+    if (!sh_gu_done && !dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;
     if (!g.native_dense) {

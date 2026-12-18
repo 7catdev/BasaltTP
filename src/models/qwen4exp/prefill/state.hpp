@@ -184,6 +184,8 @@ struct Prefill::Impl {
     const kernels::TpSync* tp_sync = nullptr;
     float* tp_bo32 = nullptr;
     float* tp_amax = nullptr;
+    float* tp_lo = nullptr;
+    int64_t tp_lo_rows = 0;
     struct TpComb {
         const float* Dm = nullptr;        ///< FP32 slot rows, or
         const uint16_t* Dm16 = nullptr;   ///< BF16 slot rows (the fused FP4 path)

@@ -178,8 +178,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             bool tail = false;              // the next half's down product and up-mix per slice too
             float* mixed32_n = nullptr;     // the next half's up-mix outputs, as that half picks them
             uint16_t* mixed_bf_n = nullptr;
+            // Half-chunk overlap of the next half's token-independent input projections (1: MoE, 2: GDN, 3: QSA):
+            // fires twice (first half at slice mid-1 while slices mid..slices-1 are still on PCIe, second half at
+            // slices-1), avoiding small-slice GEMM weight-read inflation while hiding ~50% of input projections.
+            int proj_mode = 0;
+            const core::LayerView vn(*m.wt, fuse ? nl : l);
+            const core::WeightRef *p_w0 = nullptr, *p_w1 = nullptr, *p_w2 = nullptr, *p_w3 = nullptr,
+                                  *p_w4 = nullptr, *p_w5 = nullptr;
+            const int64_t cap = ts.sl_elems / N;   // rows per pass
             if (fuse) {
-                const core::LayerView vn(*m.wt, nl);
                 const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
                 const std::string nn = std::string(pn) + "norm.weight", nd = std::string(pn) + "down.weight",
                                   ni = std::string(pn) + "inject.weight", nu = std::string(pn) + "up.weight";
@@ -202,12 +209,103 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
                     mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                    const int slices = basalt::kernels::tp_sliced_count((int) T);
+                    const int64_t max_sl = (T + slices - 1) / slices;
+                    if (cap >= T && slices >= 2 && !g.native_dense && !g.dense() &&
+                        m.tp_lo != nullptr && m.tp_lo_rows >= max_sl) {
+                        if (next_half == 1) {
+                            p_w0 = vn.get("ffn_gate_inp.weight");
+                            p_w1 = vn.get("ffn_gate_inp_shexp.weight");
+                            p_w2 = vn.get("ffn_gate_shexp.weight");
+                            p_w3 = vn.get("ffn_up_shexp.weight");
+                            if (p_w0 && p_w1 && p_w2 && p_w3 &&
+                                p_w0->i8 == nullptr && p_w0->kind == core::WeightKind::Bf16InF32 && p_w0->data &&
+                                p_w1->kind == core::WeightKind::Bf16InF32 && p_w1->data && p_w0->ne0 == p_w1->ne0 &&
+                                p_w2->i8 != nullptr && p_w3->i8 != nullptr && p_w2->ne0 == N && p_w3->ne0 == N &&
+                                p_w2->ne1 == SFF && p_w3->ne1 == SFF) {
+                                proj_mode = 1;
+                            }
+                        } else if (!core::is_qsa_layer(g, nl)) {
+                            p_w0 = vn.get("attn_qkv.weight");
+                            p_w1 = vn.get("attn_gate.weight");
+                            p_w2 = vn.get("ssm_alpha.weight");
+                            p_w3 = vn.get("ssm_beta.weight");
+                            p_w4 = vn.get("ssm_dt.bias");
+                            p_w5 = vn.get("ssm_a");
+                            if (p_w0 && p_w1 && p_w2 && p_w3 && p_w4 && p_w5 &&
+                                p_w0->i8 != nullptr && p_w1->i8 != nullptr && p_w0->ne0 == N && p_w1->ne0 == N &&
+                                p_w0->ne1 == C && p_w1->ne1 == ZV &&
+                                p_w2->i8 == nullptr && p_w3->i8 == nullptr &&
+                                p_w2->kind == core::WeightKind::Bf16InF32 && p_w3->kind == core::WeightKind::Bf16InF32 &&
+                                p_w2->data && p_w3->data && p_w4->data && p_w5->data) {
+                                proj_mode = 2;
+                            }
+                        } else if (m.qsa_bf16) {
+                            p_w0 = vn.get("attn_q.weight");
+                            p_w1 = vn.get("attn_k.weight");
+                            p_w2 = vn.get("attn_v.weight");
+                            p_w3 = vn.get("indexer.q_proj.weight");
+                            p_w4 = vn.get("indexer.k_proj.weight");
+                            p_w5 = vn.get("attn_k_norm.weight");
+                            const int64_t kv_w = s.n_head_kv * 256;
+                            if (p_w0 && p_w1 && p_w2 && p_w3 && p_w4 && p_w5 &&
+                                p_w0->i8 && p_w1->i8 && p_w2->i8 && p_w3->i8 && p_w4->i8 && p_w5->data &&
+                                p_w0->ne0 == N && p_w1->ne0 == N && p_w2->ne0 == N && p_w3->ne0 == N && p_w4->ne0 == N &&
+                                p_w0->ne1 == 2 * ZV && p_w1->ne1 == kv_w && p_w2->ne1 == kv_w &&
+                                p_w3->ne1 == IDXQ && p_w4->ne1 == IDXD) {
+                                proj_mode = 3;
+                            }
+                        }
+                    }
                 }
             }
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             float* const xs = i8::plane_scales(plane, T, D);
             float* const ls = i8::plane_scales(plane, T, LR);
-            const int64_t cap = ts.sl_elems / N;   // rows per pass
+            auto run_proj = [&](int64_t pr, int64_t pnr) -> bool {
+                if (proj_mode == 1) {
+                    const Gemm::BF16Seg segs[2] = {
+                        {(const uint16_t*) p_w0->data, m.logits + pr * g.n_expert, p_w0->ne1 > 0 ? p_w0->ne1 : 1, 0},
+                        {(const uint16_t*) p_w1->data, m.sg + pr, 1, 1}};
+                    m.gemm.bf16_multi(m.mixed_bf + pr * N, segs, 2, pnr, p_w0->ne0);
+                    route(m.logits + pr * g.n_expert, m.ids + pr * K, m.w + pr * K, pnr, g.n_expert, K, m.cs, g.norm_topk);
+                    return dense_proj(m.gemm, false, vn, m.mixed_h + pr * N, pnr,
+                                      {{"ffn_gate_shexp.weight", p_w2, m.sgate + pr * SFF},
+                                       {"ffn_up_shexp.weight", p_w3, m.sup + pr * SFF}},
+                                      err, i8::Epilogue::StoreBF16);
+                }
+                if (proj_mode == 2) {
+                    if (!dense_proj(m.gemm, false, vn, m.mixed_h + pr * N, pnr,
+                                    {{"attn_qkv.weight", p_w0, m.qkv + pr * C},
+                                     {"attn_gate.weight", p_w1, m.z + pr * ZV}},
+                                    err, i8::Epilogue::StoreBF16))
+                        return false;
+                    const Gemm::BF16Seg segs[2] = {
+                        {(const uint16_t*) p_w2->data, m.ab + pr * 2 * HV, p_w2->ne1 > 0 ? p_w2->ne1 : 1, 2 * HV},
+                        {(const uint16_t*) p_w3->data, m.ab + pr * 2 * HV + HV, p_w3->ne1 > 0 ? p_w3->ne1 : 1, 2 * HV}};
+                    m.gemm.bf16_multi(m.mixed_bf + pr * N, segs, 2, pnr, p_w2->ne0);
+                    gdn_gates(m.ab + pr * 2 * HV, (const float*) p_w4->data, (const float*) p_w5->data,
+                              m.gate + pr * HV, m.beta + pr * HV, pnr, m.cs, (int) HV);
+                    return true;
+                }
+                if (proj_mode == 3) {
+                    const int64_t kv_w = s.n_head_kv * 256;
+                    if (!dense_proj(m.gemm, false, vn, m.mixed_h + pr * N, pnr,
+                                    {{"attn_q.weight", p_w0, m.Qfb + pr * (2 * ZV)},
+                                     {"attn_k.weight", p_w1, m.Kb + pr * kv_w},
+                                     {"attn_v.weight", p_w2, m.Vb + pr * kv_w}},
+                                    err, i8::Epilogue::StoreBF16) ||
+                        !dense_proj(m.gemm, false, vn, nullptr, pnr,
+                                    {{"indexer.q_proj.weight", p_w3, m.q_idx + pr * IDXQ},
+                                     {"indexer.k_proj.weight", p_w4, m.idx_raw + pr * IDXD}},
+                                    err))
+                        return false;
+                    norm_rope(m.Kb + pr * kv_w, kv_w, 256, m.Kb + pr * kv_w, kv_w, 256,
+                              (const float*) p_w5->data, pnr, s.n_head_kv, 256, EPS, p0 + pr,
+                              basalt::kernels::rope_scaling(), m.cs);
+                }
+                return true;
+            };
             for (int64_t a = 0; a < T; a += cap) {
                 const int rows = (int) std::min<int64_t>(cap, T - a);
                 // Each output slice can start its peer copy as the next slice is computed.
@@ -225,11 +323,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
                     m.tp_bo32 + a * N, m.bo + a * N, rows, (int) N, ts, m.cs,
                     (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
-                for (int s = 0; s < p.slices; ++s) {
+                const int p1 = p.slices >= 6 ? (p.slices * 3 / 8) - 1 : (p.slices / 2) - 1;
+                const int p2 = p.slices >= 6 ? (p.slices * 3 / 4) - 1 : -1;
+                int64_t proj_done = 0;
+                bool slice_ok = true;
+                for (int sl = 0; sl < p.slices; ++sl) {
                     int r0 = 0, nr = 0;
-                    basalt::kernels::tp_sliced_rows(p, s, r0, nr);
+                    basalt::kernels::tp_sliced_rows(p, sl, r0, nr);
                     const int64_t r = a + r0;
-                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
+                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, sl, ts, m.cs);
                     if (!fuse) {
                         gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
                         continue;
@@ -246,6 +348,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     if (!tail) continue;
                     // the next half's hc down product and up-mix over the slice's rows (the plane's rows at their
                     // places in a T-row plane: each slice's rows are read before the next slice writes any)
+                    float* const lo_buf = proj_mode != 0 ? m.tp_lo : (m.lo + r * LR);
                     basalt::kernels::Fp8A8Gemm fg;
                     fg.x = plane + r * D;
                     fg.x_scales = xs + r;
@@ -254,17 +357,24 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     fg.rows = (int) LR;
                     fg.k = (int) D;
                     fg.tokens = nr;
-                    basalt::kernels::fp8_a8_gemm_f32(fg, m.lo + r * LR, m.cs);
-                    gr_up_mix_f8(m.lo + r * LR, plane + r * LR, ls + r, (const uint8_t*) wun->data,
+                    basalt::kernels::fp8_a8_gemm_f32(fg, lo_buf, m.cs);
+                    gr_up_mix_f8(lo_buf, plane + r * LR, ls + r, (const uint8_t*) wun->data,
                                  (const uint16_t*) wun->fp8_scales, m.Rb + r * D, m.grs + r * HC, (const float*) wnn->data,
                                  mixed32_n ? mixed32_n + r * N : nullptr, mixed_bf_n ? mixed_bf_n + r * N : nullptr,
                                  m.mixed_h + r * N, nr, m.cs);
+                    if (proj_mode != 0 && (sl == p1 || sl == p2 || sl == p.slices - 1)) {
+                        const int64_t upto = (int64_t) r0 + nr;
+                        slice_ok = slice_ok && run_proj(a + proj_done, upto - proj_done);
+                        proj_done = upto;
+                    }
                 }
                 basalt::kernels::tp_sliced_end(p, ts, m.cs);
+                if (!slice_ok) return false;
             }
             sliced_out = nullptr;
             normed = fuse;
             mixed_ready = tail;
+            proj_ready = proj_mode != 0;
             m.comb = HcCombine{};
             if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
                 r_widen(m.Rb, T * D, m.cs);
