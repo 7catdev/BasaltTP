@@ -434,9 +434,11 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
                 ok = ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
                 slot_ev = ev;
             };
+            int prio_lo = 0, prio_hi = 0;
+            (void) cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
             cudaStream_t cs = nullptr, ss = nullptr, as = nullptr, ps = nullptr;
             ok = ok && cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) == cudaSuccess &&
-                 cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaStreamCreateWithPriority(&ss, cudaStreamNonBlocking, prio_hi) == cudaSuccess &&
                  cudaStreamCreateWithFlags(&as, cudaStreamNonBlocking) == cudaSuccess &&
                  cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) == cudaSuccess;
             s.sl_copy = cs;
@@ -707,8 +709,9 @@ bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {
 int tp_sliced_count(int rows) {
     // slices of more than 256 rows: the hc down product (fp8_a8_gemm_f32, fp8_gemm.cu) takes one schedule for every
     // token count above 256, and the token tiling leaves each output's k reduction alone, so its rows come out as an
-    // unsliced call's.  Slices of 1024 rows (up to four) overlap more of the PCIe transfer with produce + hc.
-    return std::max(1, std::min({rows / 1024, 4, rows / 257}));
+    // unsliced call's.  Slices of 1024 rows (up to kMaxSlices=8) halve first-slice latency at 8K chunks when FP32
+    // reduce-scatter and BF16 all-gather pushes are interleaved on the copy engine.
+    return std::max(1, std::min({rows / 1024, TpSync::kMaxSlices, rows / 257}));
 }
 
 void tp_sliced_rows(const TpSliced& p, int s, int& r0, int& nr) {
@@ -743,29 +746,39 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
     }
     if (!rendezvous(*bar, &TpDmaBarrier::Rank::sent, sync.rank, ep, sync.h_abort)) return p;
     cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
-    const int h = row_elems / 2;
-    const size_t peer_c0 = (size_t) (1 - sync.rank) * (size_t) h;   // the columns the peer sums
-    for (int s = 0; s < p.slices; ++s) {
-        int r0 = 0, nr = 0;
-        tp_sliced_rows(p, s, r0, nr);
-        const size_t src_off = (size_t) r0 * (size_t) row_elems + peer_c0;
-        const size_t dst_off = (size_t) r0 * (size_t) h;
-        cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
-        cudaMemcpy2DAsync(sync.peer_recv_sl + dst_off, (size_t) h * sizeof(float), in_local + src_off,
-                          (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault,
-                          cp);
-        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
-    }
-    if (!rendezvous(*bar, &TpDmaBarrier::Rank::posted, sync.rank, ep, sync.h_abort)) return p;
-    cudaStream_t ps = static_cast<cudaStream_t>(sync.sl_push);
     cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_used_ev), 0);
-    cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(sync.peer_sl_used_ev), 0);
-    const size_t my_c0 = (size_t) sync.rank * (size_t) h;   // the columns this rank sums
+    const int h = row_elems / 2;
+    const size_t my_c0 = (size_t) sync.rank * (size_t) h;          // the columns this rank sums
+    const size_t peer_c0 = (size_t) (1 - sync.rank) * (size_t) h;  // the columns the peer sums
+    auto enqueue_push = [&](int sl) {
+        int r0 = 0, nr = 0;
+        tp_sliced_rows(p, sl, r0, nr);
+        const size_t off = (size_t) r0 * (size_t) row_elems;
+        const size_t half_off = (size_t) r0 * (size_t) h;
+        cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_sum_ev[sl]), 0);
+        cudaMemcpy2DAsync(sync.peer_recv_ag + half_off, (size_t) h * sizeof(uint16_t), out16 + off + my_c0,
+                          (size_t) row_elems * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
+                          cudaMemcpyDefault, cp);
+        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[sl]), cp);
+    };
+    // Interleave FP32 reduce-scatter (slice s) and BF16 all-gather push (slice s-1) on the same copy stream `cp`:
+    // copy(0) -> copy(1) -> push(0) -> copy(2) -> push(1) -> ... -> push(slices-1).
+    // This prevents all FP32 copies from hogging the single outbound P2P DMA engine ahead of slice 0's BF16 push,
+    // letting the main compute stream start hc_read/fp8/gr_up_mix on early slices while later slices transfer.
     for (int s = 0; s < p.slices; ++s) {
         int r0 = 0, nr = 0;
         tp_sliced_rows(p, s, r0, nr);
         const size_t off = (size_t) r0 * (size_t) row_elems;
+        const size_t src_off = off + peer_c0;
         const size_t half_off = (size_t) r0 * (size_t) h;
+        cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
+        cudaMemcpy2DAsync(sync.peer_recv_sl + half_off, (size_t) h * sizeof(float), in_local + src_off,
+                          (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault,
+                          cp);
+        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
+        if (s > 0) enqueue_push(s - 1);
+        const uint64_t post_ep = ep * (uint64_t) TpSync::kMaxSlices + (uint64_t) (s + 1);
+        if (!rendezvous(*bar, &TpDmaBarrier::Rank::posted, sync.rank, post_ep, sync.h_abort)) return p;
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
         const int blocks = std::max(1, std::min(256, nr));
@@ -778,12 +791,8 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         tp_sliced_sum_kernel<256><<<blocks, 256, 0, ss>>>(in_local + off, recv, out16 + off,
                                                           nr, row_elems, sync.rank * h, h, sync.rank);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
-        cudaStreamWaitEvent(ps, static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), 0);
-        cudaMemcpy2DAsync(sync.peer_recv_ag + half_off, (size_t) h * sizeof(uint16_t), out16 + off + my_c0,
-                          (size_t) row_elems * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
-                          cudaMemcpyDefault, ps);
-        cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), ps);
     }
+    enqueue_push(p.slices - 1);
     if (!rendezvous(*bar, &TpDmaBarrier::Rank::summed, sync.rank, ep, sync.h_abort)) return p;
     // the peer's sums of its columns into `out16` as each slice's land, beside the caller's work on the slices before
     cudaStream_t as = static_cast<cudaStream_t>(sync.sl_ag);
