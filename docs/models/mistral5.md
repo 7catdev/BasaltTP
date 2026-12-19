@@ -137,7 +137,10 @@ rate that falls with the length.
 ## Two cards
 
 `--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
+use one peer. `--gpu-mode tensor` shards dense projections, DeltaProduct heads, sparse attention heads, shared experts,
+vocab-sharded output head, MTP drafter, and resident routed experts 50/50 across two cards using direct P2P all-reduce
+(or mapped host memory when P2P is unavailable). A layer split (`--gpu-mode split`) is not available, and a start that
+asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.

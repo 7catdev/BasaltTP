@@ -290,12 +290,14 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
-                                                           float* __restrict__ Y, int n_in, int n_out, int ncols) {
+                                                           float* __restrict__ Y, int n_in, int n_out, int ld_y,
+                                                           int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
     pdl_wait();
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
+    (void) n_out;
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) ld_y,
                                              (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
                                              s_part);
 }
@@ -350,12 +352,13 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
 }
 
 template <int TY>
-void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
         throw std::invalid_argument(TY == 46 ? "native MXFP8 MMVQ requires n_in a positive multiple of 128"
                                              : "native BF16 MMVQ requires n_in a positive multiple of 32");
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
         throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires n_out a multiple of 16");
+    if (ld_y < n_out) throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires ld_y >= n_out");
     if (ncols <= 0) throw std::invalid_argument("native MMVQ requires ncols > 0");
     if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
@@ -383,41 +386,41 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         if (ct == 1) {
             if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
-                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
         } else if (ct == 2) {
             if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
-                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
         } else {
-            launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
         }
     } else {
         const bool aligned16 = (reinterpret_cast<uintptr_t>(weights) & 15) == 0;
         if (ct == 1) {
             if (aligned16 && nb >= 128)
-                launch_pdl(mx_mmvq_kernel<30, 1, 32, true>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<30, 1, 32, true>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             else if (aligned16)
-                launch_pdl(mx_mmvq_kernel<30, 1, 8, true>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<30, 1, 8, true>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             else
-                launch_pdl(mx_mmvq_kernel<30, 1, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<30, 1, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
         } else if (ct == 2) {
             if (aligned16)
-                launch_pdl(mx_mmvq_kernel<30, 2, 8, true>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<30, 2, 8, true>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             else
-                launch_pdl(mx_mmvq_kernel<30, 2, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_kernel<30, 2, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
         } else {
-            launch_pdl(mx_mmvq_kernel<30, 4, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_kernel<30, 4, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
         }
     }
     const cudaError_t e = cudaGetLastError();
@@ -501,7 +504,12 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
 }  // namespace
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    launch<46>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    launch<46>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
+}
+
+void native_mxfp8_mmvq_strided(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y,
+                               int ncols, void* stream) {
+    launch<46>(weights, x_q8_1, y, n_in, n_out, ld_y, ncols, stream);
 }
 
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
@@ -523,7 +531,7 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    launch<30>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    launch<30>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
 }
 
 }  // namespace basalt::kernels

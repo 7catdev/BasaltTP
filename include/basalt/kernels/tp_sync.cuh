@@ -1,5 +1,4 @@
-// src/models/qwen4exp/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU kernels share
-// (tp_allreduce.cu, tp_head.cu).
+// include/basalt/kernels/tp_sync.cuh - device-side flag, store and load helpers shared by two-GPU TP=2 kernels.
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
