@@ -299,7 +299,7 @@ private:
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
     bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
     bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
-    bool tp_draft_warmed_ = false;           // MTP draft TP=2 kernel variants loaded
+    std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

@@ -100,7 +100,7 @@ bool PromptPath::init_tp2(std::string& err) {
         f32_to_bf16_strided(w.xa, E, tmp.xb, 1, E, st);
         bf16_lo(w.xa, tmp.xb, E, st);
         add(w.xa, w.xa, w.upd, E, st);
-        mtp_concat(w.xa, w.xa, m_.output_norm(r), m_.output_norm(r), 1, E, g.rms_eps, w.upd, st);
+        mtp_concat(w.xa, w.xa, m_.output_norm(r), m_.output_norm(r), g.rms_eps, 1, E, w.upd, st);
         bk::rms_norm_rows(w.xa, m_.output_norm(r), 1, E, g.rms_eps, w.upd, st);
         const BlockWeights *b_gdp = nullptr, *b_moe = nullptr, *b_sdsa = nullptr;
         if (b0.b.kind == Kind::Gdp) {
@@ -181,7 +181,8 @@ bool PromptPath::init_tp2(std::string& err) {
                         reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
                         (int64_t) W * g.n_used, w.ex_rows, st);
         latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
-        rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb, m_.output_norm(r), 1, g.n_latent, r, g.rms_eps, tmp.xb, st);
+        rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m_.output_norm(r), 1, g.n_latent, r, g.rms_eps,
+                                    reinterpret_cast<uint16_t*>(w.upd), st);
         cudaStreamSynchronize(st);
         free_rank_pf(tmp);
         // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/1857 and full N=14856) in a 224 MiB scratch buffer.
@@ -203,7 +204,7 @@ bool PromptPath::init_tp2(std::string& err) {
                     gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
                 }
                 const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
-                float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
+                float* out_lat = reinterpret_cast<float*>(scratch + 12 * kMiB);
                 gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, 14856, out_lat, E, false, st, xb_lat);
             }
             if (b_sdsa)

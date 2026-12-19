@@ -48,8 +48,13 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (!want) continue;
             const int32_t* p = nullptr;
             if (last_tp_greedy_) {
-                // Audit H5: keep sampling_/history_len_ fresh for post-window resample_row / row_logprobs.
-                sampling_ = r.sampling ? *r.sampling : bk::SamplerParams{};
+                // Audit H5 + Phase 3 H1: mirror draw() exactly for post-window resample_row / row_logprobs.
+                bk::SamplerParams sp;
+                if (r.sampling) sp = *r.sampling;
+                else { sp.greedy = true; sp.temperature = 0.f; }
+                sp.counter += (uint64_t) t0;
+                sp.logit_bias = draws_.bias();
+                sampling_ = sp;
                 history_len_ = 0;
                 if (cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                     return {model::Status::Error, "mistral5: the pick failed"};

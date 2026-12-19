@@ -788,7 +788,8 @@ void tp_sliced_end_f32(const TpSlicedF32& p, const TpSync& sync, void* stream) {
 }
 
 bool tp_sliced_bf16_fits(const TpSync& sync, int rows, int row_elems) {
-    return sync.link == TpLink::P2P && tp_sliced_f32_fits(sync, rows, row_elems);
+    return sync.link == TpLink::P2P && (sync.sl_elems & 7) == 0 && (row_elems & 7) == 0 &&
+           tp_sliced_f32_fits(sync, rows, row_elems);
 }
 
 void tp_sliced_bf16_rows(const TpSlicedBf16& p, int s, int& r0, int& nr) {

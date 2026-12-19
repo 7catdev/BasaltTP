@@ -587,6 +587,123 @@ void test_conversions() {
     expect(bad2 == 0, "bf16_to_f32_bulk (all 65536 bf16 bit patterns): %zu differ", bad2);
 }
 
+void test_rms_norm_bf16_halves_kshard() {
+    constexpr int rows = 8, W = 768, half = W / 2;
+    constexpr float eps = 1e-5f;
+    Rng rng{0x123456789abcdef0ull};
+    std::vector<uint16_t> lo((size_t) rows * half), hi((size_t) rows * half);
+    std::vector<float> nm(W);
+    for (uint16_t& x : lo) x = bf16_rne(rng.uni(-2.f, 2.f));
+    for (uint16_t& x : hi) x = bf16_rne(rng.uni(-2.f, 2.f));
+    for (float& x : nm) x = rng.uni(0.5f, 1.5f);
+    DBuf<uint16_t> dlo(0, lo.size()), dhi(0, hi.size()), do0(0, lo.size()), do1(0, lo.size());
+    DBuf<float> dnm(0, nm.size());
+    dlo.up(lo); dhi.up(hi); dnm.up(nm);
+    m5::rms_norm_bf16_halves_kshard(dlo.p, dhi.p, dnm.p, rows, W, 0, eps, do0.p, nullptr);
+    m5::rms_norm_bf16_halves_kshard(dlo.p, dhi.p, dnm.p, rows, W, 1, eps, do1.p, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto y0 = do0.down(), y1 = do1.down();
+    double max_d = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        auto uf = [](uint16_t u) { float f; uint32_t v = (uint32_t) u << 16; std::memcpy(&f, &v, 4); return f; };
+        for (int c = 0; c < W; ++c) {
+            const double x = uf(c < half ? lo[(size_t) r * half + c] : hi[(size_t) r * half + (c - half)]);
+            ss += x * x;
+        }
+        const double inv = 1.0 / std::sqrt(ss / W + eps);
+        for (int c = 0; c < W; ++c) {
+            const double x = uf(c < half ? lo[(size_t) r * half + c] : hi[(size_t) r * half + (c - half)]);
+            const double ref = x * inv * nm[(size_t) c];
+            const double got = uf(c < half ? y0[(size_t) r * half + c] : y1[(size_t) r * half + (c - half)]);
+            max_d = std::max(max_d, std::abs(ref - got));
+        }
+    }
+    expect(max_d <= 0.025, "rms_norm_bf16_halves_kshard (rows 8, W 768): max diff vs FP64 %.3e", max_d);
+}
+
+void test_broadcast_i32(Ranks& rk) {
+    DBuf<int32_t> d[2] = {{0, 1}, {1, 1}};
+    for (int32_t val : {0, 1, 42, 131072, 262143}) {
+        d[0].up({val}); d[1].up({-999});
+        rk.run([&](int r, cudaStream_t st) { m5::tp_broadcast_i32(d[r].p, rk.sync[r], st); });
+        expect(d[1].down()[0] == val && rk.healthy(), "tp_broadcast_i32 %s val=%d: got=%d", rk.name(), val, d[1].down()[0]);
+    }
+}
+
+void test_ar_stream_step(Ranks& rk) {
+    constexpr int W = 3072, qbytes = (W / 32) * 36;
+    constexpr float max_forget = 0.9f, eps = 1e-5f;
+    Rng rng{0xfeedfacecafebeefull};
+    for (int rows : {1, 5, 16}) {
+        for (int has_u2 : {0, 1}) {
+            std::vector<float> s0((size_t) rows * m5::kStreams * W), u0((size_t) rows * W), u1((size_t) rows * W),
+                v0((size_t) rows * W), v1((size_t) rows * W), wr(m5::kStreams), ret(m5::kStreams),
+                rl0(m5::kStreams), rl1(m5::kStreams), n0(W), n1(W);
+            for (float& x : s0) x = rng.uni(-1.f, 1.f);
+            for (float& x : u0) x = rng.uni(-1.f, 1.f);
+            for (float& x : u1) x = rng.uni(-1.f, 1.f);
+            for (float& x : v0) x = rng.uni(-1.f, 1.f);
+            for (float& x : v1) x = rng.uni(-1.f, 1.f);
+            for (float& x : wr) x = rng.uni(-1.f, 1.f);
+            for (float& x : ret) x = rng.uni(-1.f, 1.f);
+            for (float& x : rl0) x = rng.uni(-1.f, 1.f);
+            for (float& x : rl1) x = rng.uni(-1.f, 1.f);
+            for (float& x : n0) x = rng.uni(0.5f, 1.5f);
+            for (float& x : n1) x = rng.uni(0.5f, 1.5f);
+
+            DBuf<float> ds[2] = {{0, s0.size()}, {1, s0.size()}};
+            DBuf<float> du[2] = {{0, u0.size()}, {1, u0.size()}};
+            DBuf<float> dv[2] = {{0, v0.size()}, {1, v0.size()}};
+            DBuf<float> dwr[2] = {{0, wr.size()}, {1, wr.size()}};
+            DBuf<float> dret[2] = {{0, ret.size()}, {1, ret.size()}};
+            DBuf<float> drl0[2] = {{0, rl0.size()}, {1, rl0.size()}};
+            DBuf<float> drl1[2] = {{0, rl1.size()}, {1, rl1.size()}};
+            DBuf<float> dn0[2] = {{0, n0.size()}, {1, n0.size()}};
+            DBuf<float> dn1[2] = {{0, n1.size()}, {1, n1.size()}};
+            DBuf<float> do0[2] = {{0, u0.size()}, {1, u0.size()}};
+            DBuf<float> do1[2] = {{0, u0.size()}, {1, u0.size()}};
+            DBuf<uint8_t> dq1[2] = {{0, (size_t) rows * qbytes}, {1, (size_t) rows * qbytes}};
+            for (int r = 0; r < 2; ++r) {
+                ds[r].up(s0); du[r].up(r == 0 ? u0 : u1); dv[r].up(r == 0 ? v0 : v1);
+                dwr[r].up(wr); dret[r].up(ret); drl0[r].up(rl0); drl1[r].up(rl1); dn0[r].up(n0); dn1[r].up(n1);
+            }
+            rk.run([&](int r, cudaStream_t st) {
+                const m5::StreamRead rd[2] = {{drl0[r].p, dn0[r].p, do0[r].p, nullptr},
+                                              {drl1[r].p, dn1[r].p, do1[r].p, dq1[r].p}};
+                m5::tp_ar_stream_step(ds[r].p, du[r].p, has_u2 ? dv[r].p : nullptr, dwr[r].p, dret[r].p, max_forget,
+                                      rd, 2, eps, rows, W, rk.sync[r], st);
+            });
+            // Compare against unfused reference on GPU 0 (tp_allreduce + stream_step)
+            DBuf<float> rs(0, s0.size()), ru(0, u0.size()), ro0(0, u0.size()), ro1(0, u0.size());
+            DBuf<uint8_t> rq1(0, (size_t) rows * qbytes);
+            std::vector<float> sum_u(u0.size());
+            for (size_t i = 0; i < u0.size(); ++i)
+                sum_u[i] = (has_u2 ? (u0[i] + v0[i]) : u0[i]) + (has_u2 ? (u1[i] + v1[i]) : u1[i]);
+            rs.up(s0); ru.up(sum_u);
+            CK(cudaSetDevice(0));
+            const m5::StreamRead rrd[2] = {{drl0[0].p, dn0[0].p, ro0.p, nullptr},
+                                           {drl1[0].p, dn1[0].p, ro1.p, rq1.p}};
+            m5::stream_step(rs.p, ru.p, nullptr, dwr[0].p, dret[0].p, max_forget, rrd, 2, eps, rows, W, rk.st[0]);
+            CK(cudaStreamSynchronize(rk.st[0]));
+            const auto g_s0 = ds[0].down(), g_s1 = ds[1].down(), r_s = rs.down();
+            const auto g_o0 = do0[0].down(), g_o0_1 = do0[1].down(), r_o0 = ro0.down();
+            const auto g_o1 = do1[0].down(), g_o1_1 = do1[1].down(), r_o1 = ro1.down();
+            const auto g_q1 = dq1[0].down(), g_q1_1 = dq1[1].down(), r_q1 = rq1.down();
+            const bool bit_same = (g_s0 == g_s1) && (g_o0 == g_o0_1) && (g_o1 == g_o1_1) && (g_q1 == g_q1_1);
+            double md_s = 0, md_0 = 0, md_1 = 0;
+            for (size_t i = 0; i < r_s.size(); ++i) md_s = std::max(md_s, (double) std::abs(g_s0[i] - r_s[i]));
+            for (size_t i = 0; i < r_o0.size(); ++i) md_0 = std::max(md_0, (double) std::abs(g_o0[i] - r_o0[i]));
+            for (size_t i = 0; i < r_o1.size(); ++i) md_1 = std::max(md_1, (double) std::abs(g_o1[i] - r_o1[i]));
+            int qdiff = 0;
+            for (size_t i = 0; i < r_q1.size(); ++i) qdiff += (g_q1[i] != r_q1[i]);
+            expect(bit_same && md_s == 0.0 && md_0 <= 1e-5 && md_1 <= 1e-5 && qdiff <= 16 && rk.healthy(),
+                   "tp_ar_stream_step %s rows=%d u2=%d: bit_same=%d md_s=%.2e md_0=%.2e md_1=%.2e qdiff=%d",
+                   rk.name(), rows, has_u2, bit_same, md_s, md_0, md_1, qdiff);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -611,6 +728,7 @@ int main() {
     test_gather(p2p);
     test_masked_sum();
     test_conversions();
+    test_rms_norm_bf16_halves_kshard();
     std::vector<bk::TpLink> links;
     if (p2p) links.push_back(bk::TpLink::P2P);
     else std::printf("SKIP the P2P link: no P2P between the cards\n");
@@ -621,6 +739,8 @@ int main() {
             test_latent_ar(rk);
             test_add_ar(rk, "");
             test_mtp(rk, "");
+            test_broadcast_i32(rk);
+            test_ar_stream_step(rk);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths

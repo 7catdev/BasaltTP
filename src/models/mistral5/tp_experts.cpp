@@ -204,6 +204,7 @@ struct TpExpertStore::Impl {
                 if (up_ev[1]) (void) cudaEventSynchronize(up_ev[1]);
             });
         const size_t mtp_base = mtp ? (size_t) NM * NE : tab_n();
+        int mtp_off = 0;
         for (int l = 0; l < NL; ++l) {
             if (((mask >> l) & 1ull) == 0) continue;
             const size_t base = (size_t) l * NE;
@@ -217,8 +218,11 @@ struct TpExpertStore::Impl {
                 h_mask[0][idx] = idx >= mtp_base ? (o == 0 ? 1 : 0) : (o != 1 ? 1 : 0);
                 h_mask[1][idx] = o == 1 ? 1 : 0;
                 on_gpu[idx] = o != kCpu ? 1 : 0;
+                if (idx >= mtp_base && o == kCpu) ++mtp_off;
             }
         }
+        if (mtp_off > 0 && !shrunk[0] && !shrunk[1])
+            basalt::log::warn("basalt mistral5", "TP=2 experts: %d/%d MTP experts off-card (skipped during drafting)", mtp_off, NE);
     }
 
     bool upload(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, uint64_t mask) {
@@ -711,7 +715,7 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.floor_bytes = (uint64_t) std::max(cfg.vram_reserve_mib, 0) << 20;
     uint64_t max_blob = 0;
     for (const ExpertLayer& el : cfg.layers) max_blob = std::max(max_blob, el.blob_bytes);
-    if (p.NL <= 0 || p.NL > 256 || (p.NL != p.NM && !p.mtp) || (int) cfg.layers.size() != p.NL || p.NE <= 0 ||
+    if (p.NL <= 0 || p.NL > 64 || (p.NL != p.NM && !p.mtp) || (int) cfg.layers.size() != p.NL || p.NE <= 0 ||
         p.k <= 0 || p.k > 16 || p.rows_cap < kRows || p.rows_cap > kBatchCap || cfg.slot_bytes < max_blob ||
         !worker.active())
         return refuse(err, "the geometry or the worker does not fit the store");

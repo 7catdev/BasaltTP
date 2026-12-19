@@ -99,9 +99,10 @@ public:
         return true;
     }
 
-    void stop() {
+    void stop() noexcept {
         if (!th_.joinable()) return;
-        join();
+        wait_not_busy();
+        job_exc_ = nullptr;
         stop_a_.store(true, std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_seq_cst)) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -149,9 +150,9 @@ public:
     }
 
 private:
-    void wait_not_busy() {
+    void wait_not_busy() noexcept {
         if (!busy_a_.load(std::memory_order_acquire)) return;
-        constexpr auto kSpin = std::chrono::milliseconds(2);
+        constexpr auto kSpin = std::chrono::microseconds(200);
         const auto t0 = std::chrono::steady_clock::now();
         uint32_t spins = 0;
         while (busy_a_.load(std::memory_order_acquire)) {

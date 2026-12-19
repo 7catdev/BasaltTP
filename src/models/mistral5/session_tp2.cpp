@@ -157,6 +157,7 @@ bool Session::init_tp2(std::string& err) {
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    static_assert(kStage <= 4, "keep_h_ staging slots");
     keep_h_ = pick_h_ + 32;
     mtp_io_h_ = keep_h_ + 4;
     *keep_h_ = 0;
@@ -890,7 +891,9 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     enum class Mode { Replay, Direct, Capture };
-    Mode mode = (ds_.graphs.count(key) && r1_.ds.graphs.count(key)) ? Mode::Replay : Mode::Capture;
+    Mode mode = (ds_.graphs.count(key) && r1_.ds.graphs.count(key)) ? Mode::Replay
+                : ds_nocapture_.count(key) != 0                     ? Mode::Direct
+                                                                    : Mode::Capture;
 
     if (mode == Mode::Capture) {
         if (ds_.graphs.size() >= 8) {
@@ -903,9 +906,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                         if ((it->first >> 8) != (uint64_t) keys) it = r1_.ds.graphs.erase(it); else ++it;
                 });
         }
-        core::CapturedGraph gr0, gr1;
-        bool cap0 = false, cap1 = false;
-        std::string e0, e1;
         auto do_cap = [&](int rank, core::CapturedGraph& gr, std::string& er) -> bool {
             const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
             try {
@@ -915,18 +915,23 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                 return gr.end(st, er);
             } catch (const std::exception& e) { er = e.what(); return false; }
         };
+        core::CapturedGraph gr0, gr1;
+        bool cap0 = false, cap1 = false;
+        std::string e0, e1;
         m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
-        tp_draft_warmed_ = true;
+        if ((!cap0 && gr0.status() == cudaErrorMemoryAllocation) || (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {
+            (void) cudaGetLastError();
+            m_.tp_worker().run([&] { (void) cudaGetLastError(); r1_.ds.graphs.clear(); r1_.graphs.clear(); });
+            ds_.graphs.clear(); graphs_.clear(); gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
+            m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
+        }
         if (cap0 && cap1) {
-            ds_.graphs.emplace(key, std::move(gr0));
-            r1_.ds.graphs.emplace(key, std::move(gr1));
+            ds_.graphs.emplace(key, std::move(gr0)); r1_.ds.graphs.emplace(key, std::move(gr1));
             mode = Mode::Replay;
         } else if ((!cap0 && gr0.status() == cudaErrorMemoryAllocation) ||
                    (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {
-            (void) cudaGetLastError();
-            m_.tp_worker().run([&] { (void) cudaGetLastError(); r1_.ds.graphs.clear(); });
-            ds_.graphs.clear();
-            mode = Mode::Direct;
+            (void) cudaGetLastError(); m_.tp_worker().run([&] { (void) cudaGetLastError(); });
+            ds_nocapture_.insert(key); mode = Mode::Direct;
         } else return {model::Status::Error, "mistral5: TP=2 drafter capture: " + (!cap0 ? e0 : e1)};
     }
 
@@ -940,18 +945,13 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         if (!m_.tp_gate().arrive(rank)) { er = "TP=2 drafter gate aborted"; return false; }
         try {
             const bk::PdlScope pdl(true, true);
-            if (mode == Mode::Replay) {
-                if (!ds.graphs.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
-            } else draft_chain_tp2(rank, n, keys);
+            if (mode == Mode::Replay) { if (!ds.graphs.at(key).launch(st, er)) { m_.tp_abort_all(); return false; } }
+            else draft_chain_tp2(rank, n, keys);
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         return cudaGetLastError() == cudaSuccess;
     };
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
-    if (!ok0 || !ok1) {
-        std::string re;
-        (void) m_.tp_recover_all(2000, re);
-        return {model::Status::Error, "mistral5: TP=2 drafter: " + (!ok0 ? e0 : e1)};
-    }
+    if (!ok0 || !ok1) { std::string re; (void) m_.tp_recover_all(2000, re); return {model::Status::Error, "mistral5: TP=2 drafter: " + (!ok0 ? e0 : e1)}; }
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
@@ -966,9 +966,7 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
     m_.tp_worker().run_pair([&] { s0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
                             [&] { s1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
     if (!s0 || !s1 || m_.tp_timed_out_any()) {
-        std::string re;
-        (void) m_.tp_recover_all(2000, re);
-        ds_.pending = 0;
+        std::string re; (void) m_.tp_recover_all(2000, re); ds_.pending = 0;
         return {model::Status::Error, "mistral5: TP=2 drafter failed" + (re.empty() ? "" : ": " + re)};
     }
     if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: TP=2 drafter: " + err}; }
