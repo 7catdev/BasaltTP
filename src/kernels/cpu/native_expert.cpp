@@ -387,11 +387,23 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-        for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) {
-                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
-                ff[t][r] = v * v;
-            }
+        static const bool avx512 = cpu_avx512_ok();
+        if (avx512) {
+            const int len = r1 - r0;
+            for (int t = 0; t < nt; ++t) mxfp4_512_relu2_cap(ff[t] + r0, len, c);
+        } else {
+            const float inv_c = 1.f / c;
+            for (int t = 0; t < nt; ++t)
+                for (int r = r0; r < r1; ++r) {
+                    const float x = ff[t][r];
+                    if (x <= 0.f) {
+                        ff[t][r] = 0.f;
+                    } else {
+                        const float v = c * std::tanh(x * inv_c);
+                        ff[t][r] = v * v;
+                    }
+                }
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {

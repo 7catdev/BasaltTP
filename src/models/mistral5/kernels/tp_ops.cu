@@ -9,9 +9,11 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -74,33 +76,62 @@ __device__ __forceinline__ float4 pair_sum(int rank, float4 mine, float4 peer) {
 }
 __device__ __forceinline__ float sq4(float4 v) { return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
 
-// The row's routed slots this rank sums: weight, and whether the slot is taken (a skipped slot's e row is never read).
+__device__ __forceinline__ float4 ld_cv_v4_f32(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// The row's routed slots this rank sums: weight, whether the slot is taken, and whether it comes from CPU host_rows.
 struct Slots {
     float w[kSlotsMax];
     bool on[kSlotsMax];
+    bool host[kSlotsMax];
 };
 
-__device__ __forceinline__ void load_slots(Slots& s, const float* w, const int32_t* ids, const uint8_t* own_mask,
-                                           int64_t row, int k) {
+template <bool kMerge = false>
+__device__ __forceinline__ bool load_slots(Slots& s, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                           const unsigned long long* ring_tab, int64_t row, int k) {
+    bool row_cpu = false;
 #pragma unroll
     for (int j = 0; j < kSlotsMax; ++j) {
-        bool ok = false;
+        bool ok = false, fh = false;
         if (j < k) {
             const int32_t id = ids[row * k + j];
             ok = id >= 0 && (own_mask == nullptr || own_mask[id] != 0);
+            if constexpr (kMerge) {
+                fh = ok && ring_tab != nullptr && ring_tab[id] == 0;
+                row_cpu = row_cpu || fh;
+            }
         }
         s.on[j] = ok;
+        s.host[j] = fh;
         s.w[j] = ok ? w[row * k + j] : 0.f;
     }
+    return row_cpu;
 }
 
 // Columns [4 v, 4 v + 4) of the row's masked weighted sum, in slot order.
-__device__ __forceinline__ float4 masked_vec(const Slots& s, const float* e, int64_t row, int k, int width, int v) {
+template <bool kMerge = false>
+__device__ __forceinline__ float4 masked_vec(const Slots& s, const float* e, const float* host_rows, bool host_ok,
+                                             int64_t row, int k, int width, int v) {
     float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int j = 0; j < kSlotsMax; ++j) {
         if (j < k && s.on[j]) {
-            const float4 x = reinterpret_cast<const float4*>(e + (size_t) (row * k + j) * (size_t) width)[v];
+            float4 x;
+            if constexpr (kMerge) {
+                if (s.host[j]) {
+                    if (!host_ok) continue;
+                    x = ld_cv_v4_f32(reinterpret_cast<const float4*>(host_rows + (size_t) (row * k + j) * (size_t) width) + v);
+                } else {
+                    x = reinterpret_cast<const float4*>(e + (size_t) (row * k + j) * (size_t) width)[v];
+                }
+            } else {
+                x = reinterpret_cast<const float4*>(e + (size_t) (row * k + j) * (size_t) width)[v];
+            }
             acc.x += s.w[j] * x.x;
             acc.y += s.w[j] * x.y;
             acc.z += s.w[j] * x.z;
@@ -112,14 +143,13 @@ __device__ __forceinline__ float4 masked_vec(const Slots& s, const float* e, int
 
 // Thread 0 of each block: our pushes are out, the peer's are in (the multi-block form: the last block to arrive publishes
 // the epoch; over the host link the others wait for its local broadcast before they read the mapped inbox).
-template <bool kMulti, bool kP2P>
-__device__ __forceinline__ void exchange(uint64_t ep, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
-                                         uint32_t* arrive_cnt, uint64_t* local_ready, const uint32_t* abort_flag,
-                                         uint32_t* timeout_flag) {
+template <bool kMulti>
+__device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_epoch, uint64_t* peer_sig,
+                                                    uint32_t* arrive_cnt) {
     __threadfence_system();
     if constexpr (!kMulti) {
         st_release_sys_u64(peer_sig, ep);
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        return 1u;
     } else {
         const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
         if (arrived == (uint32_t) gridDim.x) {
@@ -127,16 +157,30 @@ __device__ __forceinline__ void exchange(uint64_t ep, uint64_t* my_epoch, uint64
             *my_epoch = ep;
             st_release_sys_u64(peer_sig, ep);
         }
-        if constexpr (kP2P) {
-            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-        } else if (arrived == (uint32_t) gridDim.x) {
-            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-            st_release_gpu_u64(local_ready, ep);
-        } else {
-            spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
-            (void) ld_acquire_sys_u64(my_sig);
-        }
+        return arrived;
     }
+}
+
+template <bool kMulti, bool kP2P>
+__device__ __forceinline__ void exchange_wait(uint64_t ep, uint32_t arrived, uint64_t* my_sig, uint64_t* local_ready,
+                                              const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    if constexpr (!kMulti || kP2P) {
+        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+    } else if (arrived == (uint32_t) gridDim.x) {
+        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        st_release_gpu_u64(local_ready, ep);
+    } else {
+        spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+        (void) ld_acquire_sys_u64(my_sig);
+    }
+}
+
+template <bool kMulti, bool kP2P>
+__device__ __forceinline__ void exchange(uint64_t ep, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
+                                         uint32_t* arrive_cnt, uint64_t* local_ready, const uint32_t* abort_flag,
+                                         uint32_t* timeout_flag) {
+    const uint32_t arrived = exchange_signal<kMulti>(ep, my_epoch, peer_sig, arrive_cnt);
+    exchange_wait<kMulti, kP2P>(ep, arrived, my_sig, local_ready, abort_flag, timeout_flag);
 }
 
 // The epoch this exchange runs under (thread 0 only): the single-block form owns the counter, the multi-block form reads
@@ -200,7 +244,7 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
     bk::pdl_wait();
     const int64_t r = blockIdx.x;
     Slots s;
-    load_slots(s, w, ids, own_mask, r, k);
+    load_slots(s, w, ids, own_mask, nullptr, r, k);
     float* o = out + (size_t) r * (size_t) width;
     for (int c = threadIdx.x; c < width; c += kRowThreads) {
         float v = 0.f;
@@ -214,15 +258,20 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
 // ---- tp_latent_combine_allreduce_norm -------------------------------------------------------------------------------
 
 // A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
-template <bool kMulti, bool kP2P>
+template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
 tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
-                         const float* norm, float eps, float* out, SyncArgs sa) {
+                         const float* norm, float eps, float* out, const unsigned long long* ring_tab,
+                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa) {
     bk::pdl_wait();
     __shared__ uint64_t s_ep;
+    __shared__ uint32_t s_host_ok;
     const int tid = threadIdx.x;
     const int64_t r = blockIdx.x;
-    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
+    if (tid == 0) {
+        s_ep = next_epoch<kMulti>(sa.my_epoch);
+        s_host_ok = 1u;
+    }
     __syncthreads();
     const uint64_t ep = s_ep;
     const int slot = (int) (ep & (TpSync::kSlots - 1));
@@ -231,13 +280,20 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * width);
 
     Slots s;
-    load_slots(s, w, ids, own_mask, r, k);
+    const bool row_cpu = load_slots<kMerge>(s, w, ids, own_mask, ring_tab, r, k);
+    if constexpr (kMerge) {
+        if (row_cpu) {
+            if (tid == 0) s_host_ok = bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+            __syncthreads();
+        }
+    }
+    const bool host_ok = kMerge ? (s_host_ok != 0u) : false;
     float4 reg[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int v = tid + i * kRowThreads;
         if (v < nv) {
-            reg[i] = masked_vec(s, e, r, k, width, v);
+            reg[i] = masked_vec<kMerge>(s, e, host_rows, host_ok, r, k, width, v);
             st_wt_v4_f32(peer_v + v, reg[i]);
         }
     }
@@ -267,6 +323,26 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
             const float4 g = nm[v];
             o[v] = make_float4(reg[i].x * inv * g.x, reg[i].y * inv * g.y, reg[i].z * inv * g.z, reg[i].w * inv * g.w);
         }
+    }
+}
+
+__global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, SyncArgs sa) {
+    bk::pdl_wait();
+    if (threadIdx.x != 0) return;
+    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    const int slot = (int) (ep & (TpSync::kSlots - 1));
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
+    if (sa.rank == 0) {
+        const float f = __int_as_float(*val);
+        st_wt_v4_f32(peer_v, make_float4(f, 0.f, 0.f, 0.f));
+    }
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep);
+    spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
+    if (sa.rank == 1) {
+        const float4 r = ld_cg_v4_f32(my_v);
+        *val = __float_as_int(r.x);
     }
 }
 
@@ -336,8 +412,8 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     const float4* sp4 = reinterpret_cast<const float4*>(sdsa_partial);
 
     Slots s;
-    if (nl > 0) load_slots(s, rw, ids, own_mask, 0, k);
-    auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, 0, k, width_l, v - ne); };
+    if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, 0, k);
+    auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, 0, k, width_l, v - ne); };
     float4 reg[kRegs];
     int ri = 0;
     for (int v = tid; v < nv; v += kOneThreads) {
@@ -377,6 +453,194 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     }
 }
 
+// ---- tp_ar_stream_step ----------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float tp_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+struct TpStepArgs {
+    float* streams;
+    const float *update, *update2, *write, *retain;
+    float max_forget, eps;
+    int width, reads;
+    StreamRead read[2];
+};
+
+// 8 consecutive lanes hold 8 x 4 = 32 consecutive floats = 1 exact Q81 block.
+__device__ __forceinline__ void q8_1_put4(float4 y, Q81* qrow, int tid) {
+    float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+    float sum = (y.x + y.y) + (y.z + y.w);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    const float d = bk::q8_1_finite(amax / 127.0f);
+    Q81& dst = qrow[tid >> 3];
+    const int base = (tid & 7) << 2;
+    dst.qs[base + 0] = bk::q8_1_quant(y.x, d, amax);
+    dst.qs[base + 1] = bk::q8_1_quant(y.y, d, amax);
+    dst.qs[base + 2] = bk::q8_1_quant(y.z, d, amax);
+    dst.qs[base + 3] = bk::q8_1_quant(y.w, d, amax);
+    if ((tid & 7) == 0) dst.ds = bk::q8_1_ds(d, sum);
+}
+
+template <bool kMulti, bool kP2P, bool kHasU2>
+__global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArgs a, SyncArgs sa) {
+    bk::pdl_wait();
+    __shared__ uint64_t s_ep;
+    __shared__ float2 part[32];
+    __shared__ float2 tot;
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x;
+    const int W = a.width, nv = W >> 2;
+    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
+    __syncthreads();
+    const uint64_t ep = s_ep;
+    const int slot = (int) (ep & (TpSync::kSlots - 1));
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride + (size_t) r * W);
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * W);
+
+    float4 u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[tid];
+    if constexpr (kHasU2) u = add4(u, reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[tid]);
+    st_wt_v4_f32(peer_v + tid, u);
+    __syncthreads();
+    uint32_t arrived = 0u;
+    if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
+
+    // Preload gates, residual streams, and next-read norms WHILE our P2P writes & peer signal are in flight!
+    float wr[kStreams], ret[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * tp_sigmoidf(a.write[s]);
+        ret[s] = 1.0f - a.max_forget * tp_sigmoidf(-a.retain[s]);
+    }
+    float4* xr = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
+    float4 xv[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) xv[s] = xr[(size_t) s * nv + tid];
+    float f[2][kStreams];
+    float4 nrm[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < a.reads) {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) f[j][s] = tp_sigmoidf(a.read[j].logit[s]);
+            nrm[j] = reinterpret_cast<const float4*>(a.read[j].norm)[tid];
+        } else {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) f[j][s] = 0.f;
+            nrm[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+
+    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    __syncthreads();
+
+    u = pair_sum(sa.rank, u, ld_cg_v4_f32(my_v + tid));
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        xv[s].x = xv[s].x * ret[s] + u.x * wr[s];
+        xv[s].y = xv[s].y * ret[s] + u.y * wr[s];
+        xv[s].z = xv[s].z * ret[s] + u.z * wr[s];
+        xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
+        xr[(size_t) s * nv + tid] = xv[s];
+    }
+    bk::pdl_launch_dependents();
+    if (a.reads == 0) return;
+
+    float4 ov[2];
+    float ss[2] = {0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < a.reads) {
+            float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                t.x += f[j][s] * xv[s].x;
+                t.y += f[j][s] * xv[s].y;
+                t.z += f[j][s] * xv[s].z;
+                t.w += f[j][s] * xv[s].w;
+            }
+            ov[j] = t;
+            ss[j] = sq4(t);
+        } else {
+            ov[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
+        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+    }
+    if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
+    __syncthreads();
+    if (tid == 0) {
+        float2 t = make_float2(0.f, 0.f);
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) t.x += part[w].x, t.y += part[w].y;
+        tot = t;
+    }
+    __syncthreads();
+    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+        const StreamRead& rd = a.read[j];
+        const float4 y = make_float4(ov[j].x * inv[j] * nrm[j].x, ov[j].y * inv[j] * nrm[j].y,
+                                     ov[j].z * inv[j] * nrm[j].z, ov[j].w * inv[j] * nrm[j].w);
+        reinterpret_cast<float4*>(rd.out + (size_t) r * W)[tid] = y;
+        if (rd.out_q) q8_1_put4(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W >> 5), tid);
+    }
+}
+
+// ---- gdp_scan_layers (batched 32-layer state settle scan) -----------------------------------------------------------
+
+constexpr int kLayerScanWarps = 8;
+template <int N>
+__global__ void __launch_bounds__(kLayerScanWarps * 32)
+gdp_scan_layers_kernel(const float* __restrict__ rec_conv, int64_t conv_lstride, const float* __restrict__ rec_ab,
+                       int64_t ab_lstride, int64_t ld_ab, float* __restrict__ state, int64_t state_lstride, int rows,
+                       int heads) {
+    bk::pdl_wait();
+    const int lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * kLayerScanWarps + (threadIdx.x >> 5);
+    if (gw >= heads * kGdpV) return;
+    const int l = blockIdx.y;
+    const int h = gw / kGdpV, v = gw % kGdpV;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+    const int cols = qc + kc + heads * N * kGdpV;
+    const float* conv = rec_conv + (size_t) l * (size_t) conv_lstride;
+    const float* ab = rec_ab + (size_t) l * (size_t) ab_lstride;
+    float* srow = state + (size_t) l * (size_t) state_lstride + ((size_t) h * kGdpV + v) * kGdpK;
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
+    for (int r = 0; r < rows; ++r) {
+        const float* cr = conv + (size_t) r * cols;
+        const float* abr = ab + (size_t) r * ld_ab;
+        const float decay = abr[h];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] *= decay;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float kvec[4], sk = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kvec[i] = cr[qc + ((size_t) h * N + j) * kGdpK + lane + 32 * i];
+                sk += s[i] * kvec[i];
+            }
+            sk = warp_sum(sk);
+            const float vv = cr[qc + kc + ((size_t) h * N + j) * kGdpV + v];
+            const float d = abr[heads + h * N + j] * (vv - sk);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[i] += d * kvec[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) srow[lane + 32 * i] = s[i];
+}
+
 // ---- conversions ----------------------------------------------------------------------------------------------------
 
 __global__ void f32_to_bf16_strided_kernel(const float* x, int64_t ldx, uint16_t* y, int rows, int64_t cols) {
@@ -393,6 +657,47 @@ __global__ void bf16_to_f32_bulk_kernel(const uint16_t* x, float* y, int64_t n) 
     bk::pdl_wait();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = __uint_as_float((uint32_t) x[i] << 16);
+}
+
+// RMSNorm over [lo | hi] BF16 halves (width cols total) writing ONLY rank's half [width/2] directly as BF16.
+__global__ void __launch_bounds__(kRowThreads)
+rms_norm_bf16_halves_kshard_kernel(const uint16_t* __restrict__ lo, const uint16_t* __restrict__ hi,
+                                   const float* __restrict__ norm, int width, int rank, float eps,
+                                   uint16_t* __restrict__ out_bf16) {
+    bk::pdl_wait();
+    const int tid = threadIdx.x;
+    const int64_t r = blockIdx.x;
+    const int half = width >> 1, nv = width >> 2, nvh = half >> 2;
+    const uint2* lo2 = reinterpret_cast<const uint2*>(lo + (size_t) r * half);
+    const uint2* hi2 = reinterpret_cast<const uint2*>(hi + (size_t) r * half);
+    const float4* nm4 = reinterpret_cast<const float4*>(norm);
+    uint2* dst2 = reinterpret_cast<uint2*>(out_bf16 + (size_t) r * half);
+    auto unpack = [](uint2 p) -> float4 {
+        return make_float4(__uint_as_float((p.x & 0xffffu) << 16), __uint_as_float(p.x & 0xffff0000u),
+                           __uint_as_float((p.y & 0xffffu) << 16), __uint_as_float(p.y & 0xffff0000u));
+    };
+    auto pack = [](float4 v) -> uint2 {
+        const uint32_t a = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
+        const uint32_t b = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
+        const uint32_t c = __bfloat16_as_ushort(__float2bfloat16_rn(v.z));
+        const uint32_t d = __bfloat16_as_ushort(__float2bfloat16_rn(v.w));
+        return make_uint2(a | (b << 16), c | (d << 16));
+    };
+    float ss = 0.f;
+    float4 saved = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int v = tid; v < nv; v += kRowThreads) {
+        const float4 x = unpack(v < nvh ? lo2[v] : hi2[v - nvh]);
+        if (v == tid) saved = x;
+        ss += sq4(x);
+    }
+    const float inv = rsqrtf(block_sum<kRowThreads>(ss) / (float) width + eps);
+    const int my0 = rank * nvh, my1 = my0 + nvh;
+    for (int v = tid; v < nv; v += kRowThreads) {
+        if (v < my0 || v >= my1) continue;
+        const float4 x = v == tid ? saved : unpack(v < nvh ? lo2[v] : hi2[v - nvh]);
+        const float4 g = nm4[v];
+        dst2[v - my0] = pack(make_float4(x.x * inv * g.x, x.y * inv * g.y, x.z * inv * g.z, x.w * inv * g.w));
+    }
 }
 
 unsigned elems_grid(int64_t n, int threads) {
@@ -432,34 +737,116 @@ void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const
     check("latent_masked_sum");
 }
 
-void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
-                                      int rows, int k, int width, const float* norm, float eps, float* out,
-                                      const basalt::kernels::TpSync& sync, void* stream) {
+void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                    int rows, int k, int width, const float* norm, float eps, float* out,
+                                    const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
-    if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_combine_allreduce_norm: more than 16 slots a row");
-    need_sync(sync, "tp_latent_combine_allreduce_norm");
+    if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
+    need_sync(sync, "tp_latent_merge_allreduce_norm");
     cudaStream_t cs = (cudaStream_t) stream;
-    // rows <= kBatchCap keeps every block of the multi-block form resident at once (they wait on each other)
+    if (!aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
+        throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: 16-byte alignment required");
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
-                      (int64_t) rows * width <= sync.max_f32_elems && aligned16(e) && aligned16(out) && aligned16(norm);
+                      (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
+        if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
         bk::rms_norm_rows(out, norm, out, rows, width, eps, stream);
-        check("tp_latent_combine_allreduce_norm");
+        check("tp_latent_merge_allreduce_norm");
         return;
     }
     const SyncArgs sa = sync_args(sync);
-    if (rows == 1)
-        bk::launch_pdl(tp_latent_ar_norm_kernel<false, true>, dim3(1), dim3(kRowThreads), 0, cs, e, w, ids, own_mask, k,
-                       width, norm, eps, out, sa);
-    else if (sync.link == TpLink::P2P)
-        bk::launch_pdl(tp_latent_ar_norm_kernel<true, true>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask,
-                       k, width, norm, eps, out, sa);
-    else
-        bk::launch_pdl(tp_latent_ar_norm_kernel<true, false>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask,
-                       k, width, norm, eps, out, sa);
-    check("tp_latent_combine_allreduce_norm");
+    const bool merge = bell != nullptr && ring_tab != nullptr && host_rows != nullptr && seq != nullptr;
+    if (merge) {
+        if (rows == 1)
+            bk::launch_pdl(tp_latent_ar_norm_kernel<false, true, true>, dim3(1), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
+        else if (sync.link == TpLink::P2P)
+            bk::launch_pdl(tp_latent_ar_norm_kernel<true, true, true>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
+        else
+            bk::launch_pdl(tp_latent_ar_norm_kernel<true, false, true>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
+    } else {
+        if (rows == 1)
+            bk::launch_pdl(tp_latent_ar_norm_kernel<false, true, false>, dim3(1), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
+                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
+        else if (sync.link == TpLink::P2P)
+            bk::launch_pdl(tp_latent_ar_norm_kernel<true, true, false>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
+                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
+        else
+            bk::launch_pdl(tp_latent_ar_norm_kernel<true, false, false>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
+                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
+                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
+    }
+    check("tp_latent_merge_allreduce_norm");
+}
+
+void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                      int rows, int k, int width, const float* norm, float eps, float* out,
+                                      const basalt::kernels::TpSync& sync, void* stream) {
+    tp_latent_merge_allreduce_norm(e, w, ids, own_mask, rows, k, width, norm, eps, out, nullptr, nullptr, nullptr,
+                                   nullptr, sync, stream);
+}
+
+void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream) {
+    need_sync(sync, "tp_broadcast_i32");
+    bk::launch_pdl(tp_broadcast_i32_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, val, sync_args(sync));
+    check("tp_broadcast_i32");
+}
+
+void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
+                       const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                       int width, const basalt::kernels::TpSync& sync, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    if (n_reads < 0 || n_reads > 2 || !write || !retain || !update)
+        throw std::runtime_error("mistral5 tp_ar_stream_step: bad arguments");
+    need_sync(sync, "tp_ar_stream_step");
+    cudaStream_t cs = (cudaStream_t) stream;
+    bool al = aligned16(streams) && aligned16(update) && (!update2 || aligned16(update2));
+    for (int j = 0; j < n_reads; ++j) al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
+    if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
+    const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
+                      (int64_t) rows * width <= sync.max_f32_elems;
+    if (!fast) {
+        if (update2) tp_add_allreduce_f32(update, update2, const_cast<float*>(update), rows * width, sync, stream);
+        else bk::tp_allreduce_f32(update, const_cast<float*>(update), rows * width, sync, stream);
+        stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
+        return;
+    }
+    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
+    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+    const SyncArgs sa = sync_args(sync);
+    const unsigned threads = (unsigned) (width >> 2);
+    const bool multi = rows > 1, p2p = sync.link == TpLink::P2P, u2 = update2 != nullptr;
+    if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<false, true, false>, dim3(1), dim3(threads), 0, cs, a, sa);
+    else if (!multi && u2) bk::launch_pdl(tp_ar_stream_step_kernel<false, true, true>, dim3(1), dim3(threads), 0, cs, a, sa);
+    else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, true, false>, dim3(rows), dim3(threads), 0, cs, a, sa);
+    else if (p2p && u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, true, true>, dim3(rows), dim3(threads), 0, cs, a, sa);
+    else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, false, false>, dim3(rows), dim3(threads), 0, cs, a, sa);
+    else bk::launch_pdl(tp_ar_stream_step_kernel<true, false, true>, dim3(rows), dim3(threads), 0, cs, a, sa);
+    check("tp_ar_stream_step");
+}
+
+void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const float* rec_ab, int64_t ab_layer_stride,
+                     int64_t ld_ab, float* state, int64_t state_layer_stride, int n_layers, int rows,
+                     const GdpShape& s, void* stream) {
+    if (rows <= 0 || n_layers <= 0) return;
+    const int warps = s.heads * kGdpV;
+    const dim3 grid((unsigned) ((warps + kLayerScanWarps - 1) / kLayerScanWarps), (unsigned) n_layers);
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1: bk::launch_pdl(gdp_scan_layers_kernel<1>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
+    case 2: bk::launch_pdl(gdp_scan_layers_kernel<2>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
+    case 3: bk::launch_pdl(gdp_scan_layers_kernel<3>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
+    case 4: bk::launch_pdl(gdp_scan_layers_kernel<4>, grid, dim3(kLayerScanWarps * 32), 0, st, rec_conv, conv_layer_stride, rec_ab, ab_layer_stride, ld_ab, state, state_layer_stride, rows, s.heads); break;
+    default: throw std::runtime_error("mistral5 gdp_scan_layers: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_layers");
 }
 
 void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elems, const basalt::kernels::TpSync& sync,
@@ -497,9 +884,10 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
         throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: widths % 4 and at most 16 slots required");
     need_sync(sync, "tp_mtp_sdsa_moe_ar");
     cudaStream_t cs = (cudaStream_t) stream;
-    const bool al = aligned16(x_in) && aligned16(sdsa_partial) && aligned16(res_out) && aligned16(ex_rows) &&
-                    aligned16(lat_out) && aligned16(lat_norm);
-    const bool fast = al && width_l > 0 && width_e + width_l <= 4096 && width_e + width_l <= sync.max_f32_elems;
+    if (!aligned16(x_in) || !aligned16(sdsa_partial) || !aligned16(res_out) ||
+        (width_l > 0 && (!aligned16(ex_rows) || !aligned16(lat_out) || !aligned16(lat_norm))))
+        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
+    const bool fast = width_l > 0 && width_e + width_l <= 4096 && width_e + width_l <= sync.max_f32_elems;
     if (fast) {
         bk::launch_pdl(tp_mtp_ar_kernel, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out, ex_rows, rw,
                        ids, own_mask, k, width_e, width_l, lat_norm, eps, lat_out, sync_args(sync));
@@ -507,8 +895,6 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
         return;
     }
     // too large for one exchange: the sdsa sum in inbox-sized pieces (each still x_in + (r0 + r1)), then the latent
-    if (!aligned16(x_in) || !aligned16(sdsa_partial) || !aligned16(res_out))
-        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
     const int cap = std::min(sync.max_f32_elems, 4096) & ~3;
     for (int off = 0; off < width_e; off += cap)
         tp_mtp_sdsa_piece(x_in + off, sdsa_partial + off, res_out + off, std::min(cap, width_e - off), sync, cs);
@@ -527,6 +913,16 @@ void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(bf16_to_f32_bulk_kernel, dim3(elems_grid(n, 256)), dim3(256), 0, (cudaStream_t) stream, x, y, n);
     check("bf16_to_f32_bulk");
+}
+
+void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
+                                 int rank, float eps, uint16_t* out_bf16, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 7) != 0 || !aligned16(norm))
+        throw std::runtime_error("mistral5 rms_norm_bf16_halves_kshard: width % 8 and 16-byte norm required");
+    bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
+                   norm, width, rank, eps, out_bf16);
+    check("rms_norm_bf16_halves_kshard");
 }
 
 }  // namespace basalt::models::mistral5

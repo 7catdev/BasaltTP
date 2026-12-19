@@ -31,6 +31,7 @@ __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(
 struct StepArgs {
     float* streams;
     const float *update, *update2, *write, *retain;
+    const uint16_t *u_lo, *u_hi;
     float max_forget, eps;
     int width, reads;
     StreamRead read[2];
@@ -136,12 +137,13 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
+template <bool kBf16Split>
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
     bk::pdl_wait();
     const int r = blockIdx.x, W = a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
-    const int base = sl * n;
+    const int base = sl * n, h = W >> 1;
     float* x = a.streams + (size_t) r * kStreams * W;
     float v[kStreams][kPer];
     float wr[kStreams], ret[kStreams];
@@ -158,8 +160,13 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         if (tt + k * kThreads >= n) break;
         float u = 0.f;
         if (a.write) {
-            u = a.update[(size_t) r * W + i];
-            if (a.update2) u += a.update2[(size_t) r * W + i];
+            if constexpr (kBf16Split) {
+                const uint16_t bits = (i < h) ? a.u_lo[(size_t) r * h + i] : a.u_hi[(size_t) r * h + (i - h)];
+                u = __uint_as_float((uint32_t) bits << 16);
+            } else {
+                u = a.update[(size_t) r * W + i];
+                if (a.update2) u += a.update2[(size_t) r * W + i];
+            }
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -251,14 +258,28 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || n_reads < 0 || n_reads > 2 ||
         (write && !update))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
-    StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
+    StepArgs a{streams, update, update2, write, retain, nullptr, nullptr, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
-        bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else
         bk::launch_pdl(step_kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
+}
+
+void stream_step_bf16_halves(float* streams, const uint16_t* u_lo, const uint16_t* u_hi, const float* write,
+                             const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps,
+                             int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || n_reads < 0 || n_reads > 2 ||
+        !write || !u_lo || !u_hi)
+        throw std::runtime_error("mistral5 stream_step_bf16_halves: width, reads or update");
+    StepArgs a{streams, nullptr, nullptr, write, retain, u_lo, u_hi, max_forget, eps, width, n_reads, {}};
+    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+    bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 stream_step_bf16_halves: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5

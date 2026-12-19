@@ -141,6 +141,23 @@ TpSlicedF32 tp_sliced_begin_f32(const float* in_local, float* out32, int rows, i
 const float* tp_sliced_slice_f32(const TpSlicedF32& p, int s, const TpSync& sync, void* stream);
 void tp_sliced_end_f32(const TpSlicedF32& p, const TpSync& sync, void* stream);
 
+/// Sliced prompt all-reduce (contiguous 1D BF16 reduce-scatter + BF16 all-gather, zero D2D unpack copy).
+/// Requires P2P link and sliced_f32=true allocation (reuses my_recv_sl / my_recv_ag_f32 halves with zero extra VRAM).
+struct TpSlicedBf16 {
+    const float* in = nullptr;
+    uint16_t* my_ag = nullptr;
+    uint16_t* peer_ag = nullptr;
+    int rows = 0, row_elems = 0, slices = 0, rank = 0;
+    bool live = false;
+};
+bool tp_sliced_bf16_fits(const TpSync& sync, int rows, int row_elems);
+void tp_sliced_bf16_rows(const TpSlicedBf16& p, int s, int& r0, int& nr);
+TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
+                                  const std::function<void(int r0, int nr)>& produce = nullptr);
+void tp_sliced_slice_bf16(const TpSlicedBf16& p, int s, const TpSync& sync, void* stream,
+                          const uint16_t*& lo_bf16, const uint16_t*& hi_bf16);
+void tp_sliced_end_bf16(const TpSlicedBf16& p, const TpSync& sync, void* stream);
+
 /// Rank 1 pushes [T x r1] FP32 logits into Rank 0's peer_logits_dst[t * ld_dst + 0..r1-1] and signals peer_head_sig.
 /// r1 and ld_dst must be divisible by 4.
 void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int r1, int ld_dst,

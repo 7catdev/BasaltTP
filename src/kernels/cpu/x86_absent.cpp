@@ -100,6 +100,7 @@ void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const
 void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows");
 }
+void mxfp4_512_relu2_cap(float*, int, float) noexcept { absent("mxfp4_512_relu2_cap"); }
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");

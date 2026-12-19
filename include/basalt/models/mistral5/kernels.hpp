@@ -50,6 +50,10 @@ struct StreamRead {
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+/// Same as stream_step for prompt chunks, reading update directly from split BF16 halves [rows][width/2] (zero D2D unpack).
+void stream_step_bf16_halves(float* streams, const uint16_t* u_lo, const uint16_t* u_hi, const float* write,
+                             const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps,
+                             int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -277,6 +281,31 @@ void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int3
                                       int rows, int k, int width, const float* norm, float eps, float* out,
                                       const basalt::kernels::TpSync& sync, void* stream);
 
+/// Same as `tp_latent_combine_allreduce_norm`, with optional fused Rank 0 CPU doorbell wait + host-row merge
+/// (when `bell != nullptr`, any slot with `ring_tab[id] == 0` waits on `bell->done` and reads `host_rows` via `.cv`,
+/// eliminating the separate `moe_merge` kernel launch and intermediate global copy).
+void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                    int rows, int k, int width, const float* norm, float eps, float* out,
+                                    const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Broadcasts a single device `int32_t` from Rank 0 (`*val`) to Rank 1 (`*val`) over `sync`'s 4-slot ring.
+/// Used to send Rank 0's `mx_screen_top1` draft pick to Rank 1 so Rank 1 needs no replicated draft head.
+void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Fused TP=2 FP32 all-reduce (+ optional elementwise add of `update2`) + 3-stream residual update + RMSNorm reads
+/// (+ optional fused Q8_1 quantization). Replaces `tp_allreduce_f32`/`tp_add_allreduce_f32` + `stream_step` in one
+/// launch with zero intermediate `update` global round-trip and stream loads overlapped behind P2P flight time.
+void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
+                       const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                       int width, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Batched multi-layer DeltaProduct state settle scan: updates `state[l]` in place over `rows` recorded steps for all
+/// `n_layers` GDP layers in one launch (replaces the 32-launch loop in `settle_tp2` when drafts reject).
+void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const float* rec_ab, int64_t ab_layer_stride,
+                     int64_t ld_ab, float* state, int64_t state_layer_stride, int n_layers, int rows,
+                     const GdpShape& s, void* stream);
+
 /// Fused elementwise add + deterministic 2-GPU FP32 all-reduce:
 /// `out[i] = (a_r0[i] + b_r0[i]) + (a_r1[i] + b_r1[i])`, in-place safe (`out` may alias `a` or `b`). `n_elems % 4 == 0`.
 void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elems,
@@ -295,5 +324,9 @@ void f32_to_bf16_strided(const float* x, int64_t ldx, uint16_t* y, int rows, int
 
 /// Bulk BF16->FP32 conversion: y[i] = float(x[i]).
 void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
+
+/// RMSNorm over split BF16 halves `lo`/`hi` (`rows` x `width`), writing rank's `width/2` half directly as BF16.
+void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
+                                 int rank, float eps, uint16_t* out_bf16, void* stream);
 
 }  // namespace basalt::models::mistral5

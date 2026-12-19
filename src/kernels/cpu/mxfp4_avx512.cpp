@@ -212,4 +212,58 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     }
 }
 
+void mxfp4_512_relu2_cap(float* p, int n, float cap) noexcept {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 vcap = _mm512_set1_ps(cap);
+    const __m512 inv_c = _mm512_set1_ps(1.0f / cap);
+    const __m512 neg2 = _mm512_set1_ps(-2.0f);
+    const __m512 tmin = _mm512_set1_ps(-20.0f);
+    const __m512 log2e = _mm512_set1_ps(1.4426950408889634f);
+    const __m512 ln2_hi = _mm512_set1_ps(0.693359375f);
+    const __m512 ln2_lo = _mm512_set1_ps(-2.12194440e-4f);
+    const __m512 c2 = _mm512_set1_ps(0.5f);
+    const __m512 c3 = _mm512_set1_ps(0.1666666716f);
+    const __m512 c4 = _mm512_set1_ps(0.0416666679f);
+    const __m512 c5 = _mm512_set1_ps(0.0083333338f);
+    const __m512 c6 = _mm512_set1_ps(0.0013888889f);
+    const __m512 small_th = _mm512_set1_ps(0.0625f);
+    const __m512 third = _mm512_set1_ps(-0.333333343f);
+    const __m512 two15 = _mm512_set1_ps(0.133333340f);
+
+    auto eval16 = [&](__m512 x) -> __m512 {
+        const __mmask16 pos = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
+        if (pos == 0) return zero;
+        const __m512 z = _mm512_mul_ps(x, inv_c);
+        const __m512 t = _mm512_max_ps(_mm512_mul_ps(z, neg2), tmin);
+        const __m512 rn = _mm512_roundscale_ps(_mm512_mul_ps(t, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 r = _mm512_fnmadd_ps(rn, ln2_hi, t);
+        r = _mm512_fnmadd_ps(rn, ln2_lo, r);
+        __m512 poly = _mm512_fmadd_ps(r, c6, c5);
+        poly = _mm512_fmadd_ps(r, poly, c4);
+        poly = _mm512_fmadd_ps(r, poly, c3);
+        poly = _mm512_fmadd_ps(r, poly, c2);
+        poly = _mm512_fmadd_ps(r, poly, one);
+        poly = _mm512_fmadd_ps(r, poly, one);
+        const __m512 e = _mm512_scalef_ps(poly, rn);
+        const __m512 th_exp = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+        const __mmask16 sm = _mm512_cmp_ps_mask(z, small_th, _CMP_LT_OQ);
+        __m512 th = th_exp;
+        if (sm != 0) {
+            const __m512 z2 = _mm512_mul_ps(z, z);
+            const __m512 th_sm = _mm512_mul_ps(z, _mm512_fmadd_ps(z2, _mm512_fmadd_ps(z2, two15, third), one));
+            th = _mm512_mask_mov_ps(th_exp, sm, th_sm);
+        }
+        const __m512 v = _mm512_maskz_mul_ps(pos, vcap, th);
+        return _mm512_mul_ps(v, v);
+    };
+
+    int i = 0;
+    for (; i + 16 <= n; i += 16) _mm512_storeu_ps(p + i, eval16(_mm512_loadu_ps(p + i)));
+    if (i < n) {
+        const __mmask16 m = (uint16_t) ((1u << (n - i)) - 1u);
+        _mm512_mask_storeu_ps(p + i, m, eval16(_mm512_maskz_loadu_ps(m, p + i)));
+    }
+}
+
 }  // namespace basalt::kernels::cpu

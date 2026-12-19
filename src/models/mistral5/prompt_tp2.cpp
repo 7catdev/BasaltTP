@@ -1,24 +1,16 @@
 // src/models/mistral5/prompt_tp2.cpp - 2-GPU Tensor Parallelism overlapped prefill for Mistral 5:
 //   - 50/50 sharded dense GEMMs (GDP, SDSA, Dense MLP, Shared Expert, K-split lat_up)
 //   - 50/50 disjoint routed experts across both GPUs (halving BOTH cold-expert H2D staging AND W4A8 expert GEMMs!)
-//   - Sliced overlapped P2P all-reduce (produce() overlaps down-proj GEMMs behind outgoing PCIe DMA!)
+//   - Sliced overlapped P2P all-reduce with per-slice overlap of shared expert, routing, and gdp.ab
 //   - Coordinated 2-rank cancellation via core::run_tp_prompt_pair
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
-#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/tp_prompt_coord.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
-#include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
-#include "basalt/prefill/moe_mxfp8.hpp"
-#include "models/mistral5/session_internal.hpp"
-
-#include <cublas_v2.h>
+#include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,288 +21,37 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
-
-namespace {
-
-constexpr uint64_t kBlasWorkspace = 32ull << 20;
-constexpr int kTypeMxfp4 = 39;
-constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kMargin = 256 * kMiB;
-
-struct TpStaged {
-    int k = 0;
-    const uint8_t* host = nullptr;
-    uint64_t bytes = 0;
-    bool batch = false;
-};
-
-struct TpRankPf {
-    Work w;
-    ExpertBufs eb;
-    cudaStream_t copy = nullptr;
-    cudaEvent_t copied[2] = {}, done[2] = {}, staged = nullptr;
-    void* blas = nullptr;
-    void* blas_ws = nullptr;
-    std::vector<void*> bufs;
-    int32_t *bounds1 = nullptr, *blk1 = nullptr;
-    int plan_rows = 0;
-    void* xq = nullptr;
-    uint16_t* xb = nullptr;
-    void* xq_lat = nullptr;
-    const void** up_ptrs = nullptr;
-    const void** dn_ptrs = nullptr;
-    int32_t *ids_skip = nullptr, *ids_mine = nullptr;
-    uint8_t* pf_mask = nullptr;
-    uint8_t* staging = nullptr;
-    int stage_n = 0;
-    std::vector<std::vector<TpStaged>> ram;
-    std::vector<float*> pass_streams;
-    std::vector<int32_t*> pass_io;
-    std::vector<void*> batch_dst;
-    std::vector<const void*> batch_src;
-    std::vector<size_t> batch_len;
-    bool batch_ok = true;
-};
-
-}  // namespace
+using namespace tp_pf;
 
 struct TpPrompt {
     TpRankPf rk[2];
     int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * kRows]
     int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;
-    bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG; default false = BF16 AG (3 B/elem)
+    uint64_t ex_gen = 0;        // Audit C1: TpExpertStore placement generation matching up_ptrs/dn_ptrs/pf_mask
+    int max_chunk_override = 0; // BASALT_M5_TP_PF_CHUNK override; 0 = auto (16384 for <=16K, 8192 pass=4 for >16K)
+    bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG for E=3072 & w.lat
     bool hold[2] = {false, false};
 };
-
-namespace {
-
-uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool f32_ag) {
-    const Geometry& g = m.local_geo();
-    const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
-    const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
-    Work w;
-    uint64_t sum = 0;
-    work_layout(w, g, rows, m.context(), nullptr, &sum);
-    sum += mx::act_bytes(R, wide);
-    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
-    sum += mx::act_bytes(R, LT);
-    sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
-    sum += 2 * (uint64_t) P * 4 + (uint64_t) g.n_moe * g.n_expert + 1024;
-    sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
-    // tp_pf_ receive areas: [R * E / 2] FP32 RS + [R * E / 2] BF16 (or FP32) AG
-    const uint64_t sl_elems = (uint64_t) R * (uint64_t) g.n_embd;
-    sum += (sl_elems / 2) * (4 + (f32_ag ? 4 : 2));
-    return sum + 32 * kMiB;
-}
-
-cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n) {
-    const Geometry& g = m.local_geo();
-    const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
-    const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
-    bool ok = work_layout(p.w, g, rows, m.context(), &p.bufs, nullptr);
-    const auto a = [&](size_t b) { return core::device_take(p.bufs, b, ok); };
-    p.xq = a(mx::act_bytes(R, wide));
-    p.bounds1 = (int32_t*) a(8);
-    p.blk1 = (int32_t*) a(8);
-    p.eb.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
-    p.eb.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    p.eb.tok = (int32_t*) a((size_t) P * 4);
-    p.eb.dst = (int32_t*) a((size_t) P * 4);
-    p.eb.exp = (int32_t*) a((size_t) P * 4);
-    p.eb.xq_h = p.w.proj;
-    p.eb.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    p.xq_lat = a(mx::act_bytes(R, LT));
-    p.up_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-    p.dn_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
-    p.ids_skip = (int32_t*) a((size_t) P * 4);
-    p.ids_mine = (int32_t*) a((size_t) P * 4);
-    p.pf_mask = (uint8_t*) a((size_t) g.n_moe * g.n_expert);
-    p.xb = (uint16_t*) a((size_t) R * g.n_embd * 2);
-    p.blas_ws = a(kBlasWorkspace);
-    p.plan_rows = 0;
-    p.stage_n = stage_n;
-    if (!ok) {
-        const cudaError_t e = cudaGetLastError();
-        return e == cudaSuccess ? cudaErrorUnknown : e;
-    }
-    if (stage_n > 0) {
-        const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
-        const cudaError_t e = cudaMalloc((void**) &p.staging, bytes);
-        if (e != cudaSuccess) return e;
-        const cudaError_t e2 = cudaMemsetAsync(p.staging, 0, bytes, p.copy);
-        if (e2 != cudaSuccess) return e2;
-    }
-    return cudaSuccess;
-}
-
-void free_rank_pf(TpRankPf& p) {
-    for (void* ptr : p.bufs) cudaFree(ptr);
-    p.bufs.clear();
-    if (p.staging) cudaFree(p.staging);
-    p.staging = nullptr;
-    p.stage_n = 0;
-    p.w = Work{};
-    p.eb = ExpertBufs{};
-    p.pass_streams.clear();
-    p.pass_io.clear();
-    p.ram.clear();
-    p.plan_rows = 0;
-}
-
-void plan_rows_pf(TpRankPf& p, int rows, cudaStream_t st) {
-    if (rows == p.plan_rows) return;
-    const int32_t b[2] = {0, rows};
-    cudaMemcpyAsync(p.bounds1, b, 8, cudaMemcpyHostToDevice, st);
-    mx::plan_blocks(p.bounds1, 1, p.blk1, st);
-    p.plan_rows = rows;
-}
-
-mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int rows) {
-    mx::Product pr;
-    pr.base = m.w;
-    pr.w_rows = m.rows;
-    pr.w_cols = m.K;
-    pr.n = 1;
-    pr.act = act;
-    pr.act_rows = rows;
-    pr.bounds = p.bounds1;
-    pr.blk_off = p.blk1;
-    pr.blocks = mx::max_blocks(rows, 1);
-    return pr;
-}
-
-void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows_pf(p, rows, st);
-    mx::quantize_tokens(x, rows, m.K, m.K, p.xq, st);
-    mx::Product pr = one_pf(p, m, p.xq, rows);
-    pr.dst = y;
-    pr.ld_dst = m.rows;
-    mx::run(pr, st);
-}
-
-void mlp_pf(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const float* x, int rows, float* y,
-            cudaStream_t st) {
-    plan_rows_pf(p, rows, st);
-    mx::quantize_tokens(x, rows, up.K, up.K, p.xq, st);
-    mx::Product u = one_pf(p, up, p.xq, rows);
-    u.relu2_act = p.eb.xq_h;
-    u.relu2_rows = rows;
-    u.relu2_cap = mod.local_geo().clamp;
-    mx::run(u, st);
-    mx::Product d = one_pf(p, down, p.eb.xq_h, rows);
-    d.dst = y;
-    d.ld_dst = down.rows;
-    mx::run(d, st);
-}
-
-void gemm_xb_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y,
-                bool accumulate, cudaStream_t st) {
-    const cublasHandle_t h = (cublasHandle_t) p.blas;
-    cublasSetStream(h, st);
-    cublasSetWorkspace(h, p.blas_ws, kBlasWorkspace);
-    const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF,
-                                          (int) K, p.xb, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y,
-                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    if (e != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("mistral5 TP=2 prompt bf16: cuBLAS status " + std::to_string((int) e));
-}
-
-void bf16_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
-             cudaStream_t st, int64_t ldx = 0) {
-    if (ldx <= 0) ldx = K;
-    if (ldx == K) bk::f32_to_bf16_bulk(x, p.xb, (int64_t) rows * K, st);
-    else f32_to_bf16_strided(x, ldx, p.xb, rows, K, st);
-    gemm_xb_pf(p, w, n_out, K, rows, y, ld_y, false, st);
-}
-
-void route_pf(const Geometry& g, TpRankPf& p, const float* x, int rows, const uint16_t* router, const float* bias,
-              const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat,
-              cudaStream_t st) {
-    const int64_t E = g.n_embd, n = (int64_t) rows * E;
-    bk::f32_to_bf16_bulk(x, p.xb, n, st);
-    gemm_xb_pf(p, lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
-    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, p.xb, n, st);
-    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
-    bk::router_select(rlog, bias, rows, ra, ids, rw, st);
-}
-
-void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
-    if (!p.staging) return;
-    const int b = l & 1;
-    const uint64_t slot = m.stage_slot();
-    cudaStreamWaitEvent(p.copy, p.done[b], 0);
-    for (const TpStaged& x : p.ram[(size_t) l]) {
-        uint8_t* to = p.staging + ((size_t) b * p.stage_n + x.k) * slot;
-        if (x.batch) {
-            p.batch_dst.push_back(to);
-            p.batch_src.push_back(x.host);
-            p.batch_len.push_back(x.bytes);
-        } else {
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, p.copy);
-        }
-    }
-    if (!p.batch_dst.empty()) {
-        if (!(p.batch_ok && core::memcpy_batch_async(p.batch_dst, p.batch_src, p.batch_len, p.copy))) {
-            p.batch_ok = false;
-            for (size_t i = 0; i < p.batch_dst.size(); ++i)
-                cudaMemcpyAsync(p.batch_dst[i], p.batch_src[i], p.batch_len[i], cudaMemcpyHostToDevice, p.copy);
-        }
-        p.batch_dst.clear();
-        p.batch_src.clear();
-        p.batch_len.clear();
-    }
-    cudaEventRecord(p.copied[b], p.copy);
-}
-
-void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) {
-    if (!p.staging) return;
-    cudaEventRecord(p.done[0], st);
-    cudaEventRecord(p.done[1], st);
-    for (int l = 0; l < std::min(2, m.local_geo().n_moe); ++l) issue_rank_pf(m, p, l);
-}
-
-// Unified sliced all-reduce helper (supports both BF16 AG and optional FP32 AG, reusing w.xln as out buffer).
-template <class Produce, class Consume>
-void sliced_ar(const float* in_f32, float* scratch_xln, int rows, int row_elems, bool f32_ag, const bk::TpSync& sync,
-               cudaStream_t st, Produce&& produce, Consume&& consume) {
-    if (f32_ag) {
-        bk::TpSlicedF32 sl = bk::tp_sliced_begin_f32(in_f32, scratch_xln, rows, row_elems, sync, st,
-                                                     std::forward<Produce>(produce));
-        for (int s = 0; s < sl.slices; ++s) {
-            int r0 = 0, nr = 0;
-            bk::tp_sliced_f32_rows(sl, s, r0, nr);
-            const float* out32 = bk::tp_sliced_slice_f32(sl, s, sync, st);
-            consume(r0, nr, out32, nullptr);
-        }
-        bk::tp_sliced_end_f32(sl, sync, st);
-    } else {
-        uint16_t* out16 = reinterpret_cast<uint16_t*>(scratch_xln);
-        bk::TpSliced sl = bk::tp_sliced_begin(in_f32, out16, rows, row_elems, sync, st, std::forward<Produce>(produce));
-        for (int s = 0; s < sl.slices; ++s) {
-            int r0 = 0, nr = 0;
-            bk::tp_sliced_rows(sl, s, r0, nr);
-            const uint16_t* s16 = bk::tp_sliced_slice(sl, s, sync, st);
-            consume(r0, nr, nullptr, s16);
-        }
-        bk::tp_sliced_end(sl, sync, st);
-    }
-}
-
-}  // namespace
 
 bool PromptPath::init_tp2(std::string& err) {
     tp_ = new TpPrompt();
     if (const char* env = std::getenv("BASALT_M5_TP_PF_F32"); env && env[0] == '1') tp_->f32_ag = true;
+    if (const char* env = std::getenv("BASALT_M5_TP_PF_NO_BATCH"); env && env[0] == '1')
+        tp_->rk[0].batch_ok = tp_->rk[1].batch_ok = false;
+    if (const char* env = std::getenv("BASALT_M5_TP_PF_CHUNK"); env && env[0]) {
+        const int v = std::atoi(env);
+        if (v >= kMinChunk && v <= kMaxChunk) tp_->max_chunk_override = (v / kMinChunk) * kMinChunk;
+    }
 
     auto init_rank = [&](TpRankPf& p, std::string& er) -> bool {
-        if (cudaStreamCreateWithFlags(&p.copy, cudaStreamNonBlocking) != cudaSuccess) {
+        int prio_lo = 0, prio_hi = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        if (cudaStreamCreateWithPriority(&p.copy, cudaStreamNonBlocking, prio_lo) != cudaSuccess) {
             er = "cannot create TP=2 prompt copy stream";
             return false;
         }
-        for (cudaEvent_t* e : {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged})
+        for (cudaEvent_t* e : {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
                 er = "cannot create TP=2 prompt events";
                 return false;
@@ -332,6 +73,151 @@ bool PromptPath::init_tp2(std::string& err) {
         err = !ok0 ? e0 : e1;
         return false;
     }
+    // Warm ALL prefill CUDA kernels & cuBLAS on a tiny temporary 256-row arena (freed immediately) so Rep 1 hits
+    // zero lazy-load context syncs behind start_rank_pf H2D.
+    auto warm_rank = [&](int r) {
+        const cudaStream_t st = m_.stream(r);
+        const Geometry& g = m_.local_geo();
+        const int E = g.n_embd, W = 256;
+        TpRankPf tmp;
+        tmp.blas = tp_->rk[r].blas;
+        if (alloc_rank_pf(m_, tmp, W, 0, false) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        Work& w = tmp.w;
+        cudaMemsetAsync(tmp.bufs[0], 0, 16 * kMiB, st);
+        cudaMemsetAsync(w.streams, 0, (size_t) W * kStreams * E * 4, st);
+        cudaMemsetAsync(w.xa, 0, (size_t) W * E * 4, st);
+        cudaMemsetAsync(w.ids, 0xff, (size_t) g.n_used * 4, st);
+        const BlockWeights& b0 = m_.blocks(r)[0];
+        const StreamRead rd{m_.readout(r), m_.output_norm(r), w.hn, nullptr};
+        cudaMemsetAsync(w.io, 0, 64, st);
+        embed_streams(m_.embedding(), w.io, 1, E, w.streams, st);
+        stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, g.rms_eps, W, E, st);
+        stream_step_bf16_halves(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
+                                g.rms_eps, 1, E, st);
+        f32_to_bf16_strided(w.xa, E, tmp.xb, 1, E, st);
+        bf16_lo(w.xa, tmp.xb, E, st);
+        add(w.xa, w.xa, w.upd, E, st);
+        mtp_concat(w.xa, w.xa, m_.output_norm(r), m_.output_norm(r), 1, E, g.rms_eps, w.upd, st);
+        bk::rms_norm_rows(w.xa, m_.output_norm(r), 1, E, g.rms_eps, w.upd, st);
+        const BlockWeights *b_gdp = nullptr, *b_moe = nullptr, *b_sdsa = nullptr;
+        if (b0.b.kind == Kind::Gdp) {
+            b_gdp = &b0;
+            const GdpShape& gs = g.gdp;
+            const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
+            mx8_pf(tmp, b0.gdp.in, w.xa, W, w.proj, st);
+            bf16_pf(tmp, b0.gdp.ab.w, abw, E, w.xa, W, w.ab, lab, st);
+            cudaMemsetAsync(w.upd, 0, (size_t) gs.heads * kGdpV * kGdpK * 4, st);
+            cudaMemsetAsync(w.proj, 0, (size_t) W * b0.gdp.in.rows * 4, st);
+            cudaMemsetAsync(w.ab, 0, (size_t) W * lab * 4, st);
+            gdp_conv_prep(w.proj, b0.gdp.in.rows, b0.gdp.conv, w.upd, W, gs, w.conv, nullptr, w.ab, lab, b0.gdp.a_log,
+                          b0.gdp.dt_bias, st);
+            gdp_conv_commit(w.proj, b0.gdp.in.rows, 0, w.upd, 1, 1, gs, st);
+            gdp_gram(w.conv, w.ab, lab, 1, gs, st);
+            gdp_scan_prompt(w.conv, w.ab, lab, w.upd, w.upd, 1, gs, w.go, st);
+            gdp_gate_norm(w.go, w.proj + gs.conv_cols(), b0.gdp.in.rows, b0.gdp.norm, g.rms_eps, 1, gs, w.gn, nullptr, st);
+            mx8_pf(tmp, b0.gdp.out, w.gn, W, w.upd, st);
+        }
+        for (const BlockWeights& bk_w : m_.blocks(r)) {
+            if (bk_w.b.kind == Kind::Mlp) {
+                mlp_pf(m_, tmp, bk_w.up, bk_w.down, w.xa, W, w.upd, st);
+                break;
+            }
+        }
+        for (const BlockWeights& bk_w : m_.blocks(r)) {
+            if (bk_w.moe.layer < 0) continue;
+            b_moe = &bk_w;
+            bk::RouterArgs ra;
+            ra.n_expert = g.n_expert, ra.n_embd = E, ra.k = g.n_used, ra.weight_scale = g.routed_scale,
+            ra.gate = bk::RouterGate::Sigmoid;
+            route_pf(g, tmp, w.xa, W, bk_w.moe.router.w, bk_w.moe.bias, ra, bk_w.moe.lat_down.w, w.rlog, w.ids, w.rw,
+                     w.lat, st);
+            gemm_xb_pf(tmp, bk_w.moe.lat_up.w, E, g.n_latent / 2, W, w.routed, E, false, st,
+                       reinterpret_cast<const uint16_t*>(w.latn));
+            mlp_pf(m_, tmp, bk_w.moe.sh_up, bk_w.moe.sh_down, w.xa, W, w.upd, st);
+            break;
+        }
+        for (const BlockWeights& bk_w : m_.blocks(r)) {
+            if (bk_w.b.kind != Kind::Sdsa) continue;
+            b_sdsa = &bk_w;
+            bf16_pf(tmp, bk_w.sdsa.idx_kw.w, bk_w.sdsa.idx_kw.rows, E, w.xa, W, w.kw, bk_w.sdsa.idx_kw.rows, st);
+            mx8_pf(tmp, bk_w.sdsa.qkv, w.xa, W, w.proj, st);
+            const int64_t warm_kb = 8448;
+            const int warm_r = 16;
+            const size_t kv_bytes = (size_t) warm_kb * kv_row_bytes(m_.kv_fmt());
+            const size_t idx_bytes = (size_t) warm_kb * kIdxRowBytes;
+            const size_t sc_bytes = (size_t) warm_r * warm_kb * sizeof(float);
+            uint8_t* dummy_kv = nullptr;
+            if (cudaMalloc(&dummy_kv, kv_bytes + idx_bytes + sc_bytes) == cudaSuccess) {
+                cudaMemsetAsync(dummy_kv, 0, kv_bytes + idx_bytes + sc_bytes, st);
+                SdsaCache sc{dummy_kv, dummy_kv + kv_bytes, m_.kv_fmt(), 0};
+                float* d_scores = reinterpret_cast<float*>(dummy_kv + kv_bytes + idx_bytes);
+                const int64_t qd = (int64_t) g.n_head * g.head_dim;
+                int32_t pos_h[16];
+                for (int i = 0; i < warm_r; ++i) pos_h[i] = (int32_t) (warm_kb - 1);
+                cudaMemcpyAsync(w.io, pos_h, sizeof(pos_h), cudaMemcpyHostToDevice, st);
+                cudaMemsetAsync(w.sel, 0, (size_t) warm_r * g.top_k * 4, st);
+                bk::layernorm_rows(w.xa, bk_w.sdsa.q_norm, bk_w.sdsa.q_norm_b, 1, E, g.idx_eps, w.xln, st);
+                kv_store(w.proj + qd, w.proj + qd + g.head_dim, bk_w.sdsa.qkv.rows, w.io, 1, sc, st);
+                idx_prepare(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, w.io, 1,
+                            g.idx_heads, 0.1f, sc, w.qf, w.qw, st);
+                idx_scores(w.qf, w.qw, w.io, warm_r, g.idx_heads, g.top_k, sc, warm_kb, d_scores, warm_kb, st);
+                idx_topk(d_scores, warm_kb, w.io, warm_r, g.top_k, warm_kb, w.sel, nullptr, st);
+                sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);
+                cudaStreamSynchronize(st);
+                cudaFree(dummy_kv);
+            }
+            break;
+        }
+        cudaMemsetAsync(tmp.up_ptrs, 0, (size_t) g.n_expert * sizeof(void*), st);
+        cudaMemsetAsync(tmp.dn_ptrs, 0, (size_t) g.n_expert * sizeof(void*), st);
+        cudaMemsetAsync(w.ids, 0xff, (size_t) W * g.n_used * 4, st);
+        cudaMemsetAsync(tmp.pf_mask, 0, (size_t) g.n_expert, st);
+        split_peer_ids(w.ids, tmp.pf_mask, tmp.ids_skip, tmp.ids_mine, g.n_used, st);
+        mx::quantize_tokens(w.lat, W, g.n_latent, g.n_latent, tmp.xq_lat, st);
+        expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
+                        reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
+                        (int64_t) W * g.n_used, w.ex_rows, st);
+        latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
+        rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb, m_.output_norm(r), 1, g.n_latent, r, g.rms_eps, tmp.xb, st);
+        cudaStreamSynchronize(st);
+        free_rank_pf(tmp);
+        // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/1857 and full N=14856) in a 224 MiB scratch buffer.
+        uint8_t* scratch = nullptr;
+        if (cudaMalloc(&scratch, 224 * kMiB) == cudaSuccess) {
+            cudaMemsetAsync(scratch, 0, 224 * kMiB, st);
+            tmp.blas_ws = scratch + 192 * kMiB;
+            const uint16_t* xb_big = reinterpret_cast<const uint16_t*>(scratch);
+            float* out_big = reinterpret_cast<float*>(scratch + 96 * kMiB);
+            if (b_gdp) {
+                const GdpShape& gs = g.gdp;
+                const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
+                for (int nr : {1856, 1857, 14856})
+                    gemm_xb_pf(tmp, b_gdp->gdp.ab.w, abw, E, nr, out_big, lab, false, st, xb_big);
+            }
+            if (b_moe) {
+                for (int nr : {1856, 14856}) {
+                    gemm_xb_pf(tmp, b_moe->moe.router.w, g.n_expert, E, nr, out_big, g.n_expert, false, st, xb_big);
+                    gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
+                }
+                const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
+                float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
+                gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, 14856, out_lat, E, false, st, xb_lat);
+            }
+            if (b_sdsa)
+                gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, 14856, out_big,
+                           b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
+            cudaStreamSynchronize(st);
+            cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
+            tmp.blas_ws = nullptr;
+            cudaFree(scratch);
+        } else {
+            (void) cudaGetLastError();
+        }
+    };
+    m_.tp_worker().run_pair([&] { warm_rank(0); }, [&] { warm_rank(1); });
     if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * kRows) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
@@ -349,7 +235,7 @@ void PromptPath::destroy_tp2() {
     auto destroy_rank = [](TpRankPf& p) {
         if (p.copy) cudaStreamSynchronize(p.copy);
         free_rank_pf(p);
-        for (cudaEvent_t e : {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged})
+        for (cudaEvent_t e : {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged})
             if (e) cudaEventDestroy(e);
         if (p.blas) cublasDestroy((cublasHandle_t) p.blas);
         if (p.copy) cudaStreamDestroy(p.copy);
@@ -367,14 +253,17 @@ void PromptPath::destroy_tp2() {
 }
 
 bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
-    if (!began_) fit_ = kMaxChunk;
-    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    TpExpertStore* ex = m_.tp_experts();
+    const int pref_chunk = tp_->max_chunk_override > 0 ? tp_->max_chunk_override : (rows <= kMaxChunk ? kMaxChunk : kTpMaxChunk);
+    if (!began_) fit_ = pref_chunk;
+    const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
+    // Audit C1: only reuse prompt tables when TpExpertStore's placement generation is unchanged.
+    if (began_ && rows_ >= want && tp_->ex_gen == ex->generation()) return true;
     if (began_ && !end_tp2(err)) return false;
     rows_ = want;
+    const bool need_xln = tp_->f32_ag || m_.tp_link() != bk::TpLink::P2P;
 
     const Geometry& g = m_.local_geo();
-    TpExpertStore* ex = m_.tp_experts();
     TpWorker& worker = m_.tp_worker();
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
@@ -424,9 +313,24 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         }
     };
 
-    uint64_t own = rank_work_bytes(m_, rows_, tp_->f32_ag) + kMargin;
+    // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
+    // cold-expert H2D staging across 2..4 chunks per pass instead of re-streaming every 8K chunk!
+    const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4;
+    auto target_extra_bytes = [&](int r_chunk) -> uint64_t {
+        if (r_chunk >= rows) return 0;
+        const int want_p = std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk));
+        uint64_t eb = 0;
+        for (int s = 1; s < want_p && (int64_t) s * r_chunk < rows; ++s) {
+            const int need_r = (int) std::min<int64_t>(r_chunk, rows - (int64_t) s * r_chunk);
+            eb += (uint64_t) need_r * rbytes + (uint64_t) 2 * r_chunk * 4;
+        }
+        return eb;
+    };
+    uint64_t extra_need = target_extra_bytes(rows_);
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
     most_off_pair(most0, most1);
+    bool did_lend = false;
     for (int round = 0;; ++round) {
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = own + 2 * (uint64_t) most1 * slot;
@@ -442,10 +346,18 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
         const bool lent = round < 8 && ex->lend(need0, need1, worker);
+        if (lent) did_lend = true;
+        if (!lent && extra_need > 0) {
+            extra_need = 0;
+            own = rank_work_bytes(m_, rows_, need_xln) + kMargin;
+            round = -1;
+            continue;
+        }
         if (!lent && rows_ > kMinChunk) {
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "TP=2 prompt path: chunks of %d rows", rows_);
-            own = rank_work_bytes(m_, rows_, tp_->f32_ag) + kMargin;
+            extra_need = target_extra_bytes(rows_);
+            own = rank_work_bytes(m_, rows_, need_xln) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -453,17 +365,17 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         most_off_pair(most0, most1);
     }
 
-    // Unified pass_cap across BOTH GPUs from minimum spare VRAM (Audit C5).
+    // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set (Audit C5).
     std::vector<int> extra_rows;
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t need0 = floor + own + 2 * (uint64_t) most0 * slot;
-        const uint64_t need1 = floor + own + 2 * (uint64_t) most1 * slot;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln) + kMargin;
+        const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
+        const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
         const uint64_t sp1 = free1 > need1 ? free1 - need1 : 0;
         uint64_t spare = std::min(sp0, sp1);
-        const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4;
         const uint64_t io_bytes = (uint64_t) 2 * rows_ * 4;
         for (int s = 1; s < kMaxPass && (int64_t) s * rows_ < rows; ++s) {
             const int need_r = (int) std::min<int64_t>(rows_, rows - (int64_t) s * rows_);
@@ -474,18 +386,20 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         }
     }
 
-    if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
-    worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
+    if (did_lend) {
+        if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
+        worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
+    }
 
-    // Allocate TP=2 prompt sliced all-reduce sync pair (max_f32_elems = 0; sliced only).
+    // Allocate TP=2 prompt sliced all-reduce sync pair with FP32 AG buffer (used by w.lat in FP32 and aliased as BF16 AG).
     if (!bk::tp_sync_alloc(&m_.tp_pf(0), m_.device(0), m_.device(1), 0, (int64_t) rows_ * g.n_embd, m_.tp_link(), err,
-                           tp_->f32_ag)) {
+                           /*sliced_f32=*/true)) {
         return fallback();
     }
 
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
-    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0); },
-                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1); });
+    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln); },
+                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
@@ -591,8 +505,10 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     }
 
     basalt::log::info("basalt mistral5",
-                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (%s AG)",
-                      rows_, tp_->pass_rows.size(), most0, most1, tp_->f32_ag ? "FP32" : "BF16");
+                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG)",
+                      rows_, tp_->pass_rows.size(), most0, most1, tp_->f32_ag ? "FP32" : "BF16",
+                      tp_->f32_ag ? "FP32" : "BF16");
+    tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
 }
@@ -651,6 +567,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
 
+    // Audit H1: wait for any prior pass's async MTP bridge copies before overwriting tp_->mtp_io_h.
+    m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].mtp_staged); },
+                            [&] { cudaEventSynchronize(tp_->rk[1].mtp_staged); });
     // Stage all chunks of this pass into both ranks' pass_io & streams before parallel block execution.
     for (int s = 0; s < S; ++s) {
         const int nr = n_of(s);
@@ -689,48 +608,95 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
         const SdsaCache& mc = rank == 0 ? sess.mtp_cache_ : sess.r1_.mtp_cache;
         const bool f32_ag = tp_->f32_ag;
 
-        struct Write {
-            const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
-        };
-
         try {
-            start_rank_pf(m_, p, st);
-            Write pend;
+            int first_moe_bi = -1;
+            for (int i = 0; i < (int) blocks.size(); ++i)
+                if (blocks[(size_t) i].moe.layer >= 0) { first_moe_bi = i; break; }
+            const int pf_start_bi = first_moe_bi >= 4 ? first_moe_bi - 4 : 0;
+            if (pf_start_bi == 0) start_rank_pf(m_, p, st);
+            bool pre_routed = false, pre_ab = false;
             const auto run_block = [&](int bi, int s, int nr, int64_t kb, bool hold_stage) {
                 p.w.streams = p.pass_streams[(size_t) s];
                 p.w.io = p.pass_io[(size_t) s];
                 Work& w = p.w;
                 const int32_t* pos = w.io + w.R;
                 const BlockWeights& b = blocks[(size_t) bi];
-                auto step = [&](StreamRead a, StreamRead b2, int nrd) {
+                const bool can_preroute_next = S == 1 && bi + 1 < (int) blocks.size() && blocks[(size_t) (bi + 1)].moe.layer >= 0;
+                const bool can_preab_next = S == 1 && bi + 1 < (int) blocks.size() && blocks[(size_t) (bi + 1)].b.kind == Kind::Gdp;
+                auto preroute_slice = [&](int r0, int sn) {
+                    if (can_preroute_next) {
+                        const BlockWeights& nb = blocks[(size_t) (bi + 1)];
+                        bk::RouterArgs ra;
+                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
+                        ra.gate = bk::RouterGate::Sigmoid;
+                        route_pf(g, p, w.xr + (size_t) r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w,
+                                 w.rlog + (size_t) r0 * NE, w.ids + (size_t) r0 * k, w.rw + (size_t) r0 * k,
+                                 w.lat + (size_t) r0 * LT, st);
+                        split_peer_ids(w.ids + (size_t) r0 * k, p.pf_mask + (size_t) nb.moe.layer * NE,
+                                       p.ids_skip + (size_t) r0 * k, p.ids_mine + (size_t) r0 * k, sn * k, st);
+                    }
+                    if (can_preab_next) {
+                        const BlockWeights& nb = blocks[(size_t) (bi + 1)];
+                        const int64_t abw = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+                        const int64_t lab = abw + (int64_t) g.gdp.heads * g.gdp.rec_n();
+                        bf16_pf(p, nb.gdp.ab.w, abw, E, w.xa + (size_t) r0 * E, sn, w.ab + (size_t) r0 * lab, lab, st);
+                    }
+                };
+                auto next_reads = [&](StreamRead (&nr_out)[2]) -> int {
+                    if (S != 1) return 0;
+                    if (bi + 1 == (int) blocks.size()) {
+                        nr_out[0] = {m_.readout(rank), m_.output_norm(rank), w.hn, nullptr};
+                        return 1;
+                    }
+                    const BlockWeights& nb = blocks[(size_t) (bi + 1)];
+                    if (nb.b.kind == Kind::Mlp) { nr_out[0] = {nb.ffn.read, nb.ffn_norm, w.xf, nullptr}; return 1; }
+                    if (nb.moe.layer >= 0) {
+                        nr_out[0] = {nb.moe.read, nb.moe.norm, w.xr, nullptr};
+                        nr_out[1] = {nb.attn.read, nb.attn_norm, w.xa, nullptr};
+                        return 2;
+                    }
+                    nr_out[0] = {nb.attn.read, nb.attn_norm, w.xa, nullptr};
+                    return 1;
+                };
+                auto read_only = [&](StreamRead a, StreamRead b2, int nrd) {
+                    if (S == 1 && bi > 0) return;
                     const StreamRead rd[2] = {a, b2};
-                    stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g.max_forget, rd, nrd, eps, nr, E, st);
-                    pend = {};
+                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, rd, nrd, eps, nr, E, st);
                 };
 
                 if (b.b.kind == Kind::Mlp) {
-                    step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
-                    sliced_ar(
-                        w.upd, w.xln, nr, E, f32_ag, sync, st,
+                    pre_routed = pre_ab = false;
+                    read_only({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+                    StreamRead nrd[2];
+                    const int nn = next_reads(nrd);
+                    const bool did_sl = sliced_ar_step(
+                        w.upd, w.xln, w.routed, w.streams, b.ffn.write, b.ffn.retain, g.max_forget, nrd, nn, eps, nr, E,
+                        f32_ag, sync, st,
                         [&](int r0, int sn) { mlp_pf(m_, p, b.up, b.down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st); },
-                        [&](int r0, int sn, const float* o32, const uint16_t* o16) {
-                            if (o32) cudaMemcpyAsync(w.routed + (size_t) r0 * E, o32, (size_t) sn * E * 4, cudaMemcpyDeviceToDevice, st);
-                            else bf16_to_f32_bulk(o16, w.routed + (size_t) r0 * E, (int64_t) sn * E, st);
-                        });
-                    pend = {w.routed, nullptr, b.ffn.write, b.ffn.retain};
-                    if (S > 1) step({}, {}, 0);
+                        [] {}, preroute_slice);
+                    pre_routed = did_sl && can_preroute_next;
+                    pre_ab = did_sl && can_preab_next;
                     return;
                 }
 
-                if (b.moe.layer >= 0) {
-                    step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, nullptr}, 2);
-                    bk::RouterArgs ra;
-                    ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
-                    ra.gate = bk::RouterGate::Sigmoid;
-                    route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat, st);
-                    mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
+                bk::TpSlicedF32 lat_sl{};
+                bk::TpSlicedBf16 lat_sl_bf16{};
+                const bool has_moe = b.moe.layer >= 0;
+                const bool lat_bf16 = has_moe && !f32_ag && bk::tp_sliced_bf16_fits(sync, nr, LT);
+                const bool routed_already = pre_routed;
+                const bool ab_already = pre_ab;
+                pre_routed = pre_ab = false;
+                if (has_moe) {
                     const int l = b.moe.layer;
-                    split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
+                    if (!routed_already) {
+                        read_only({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, nullptr}, 2);
+                        bk::RouterArgs ra;
+                        ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
+                        ra.gate = bk::RouterGate::Sigmoid;
+                        route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw, w.lat, st);
+                        split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
+                    }
+                    mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
                     if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
                     expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                     reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
@@ -739,24 +705,56 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         cudaEventRecord(p.done[l & 1], st);
                         if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                     }
-                    // Tiny [nr, 768] sliced all-reduce of disjoint routed expert latent sums -> w.latn
-                    sliced_ar(
-                        w.lat, w.xln, nr, LT, f32_ag, sync, st,
-                        [&](int r0, int sn) {
-                            latent_peer_sum(w.ex_rows + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
-                                            p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
-                        },
-                        [&](int r0, int sn, const float* o32, const uint16_t* o16) {
-                            float* dst = w.latn + (size_t) r0 * LT;
-                            if (o32) bk::rms_norm_rows(o32, b.moe.lat_norm, sn, LT, eps, dst, st);
-                            else {
-                                bf16_to_f32_bulk(o16, dst, (int64_t) sn * LT, st);
-                                bk::rms_norm_rows(dst, b.moe.lat_norm, sn, LT, eps, dst, st);
-                            }
-                        });
+                    auto sum_lat = [&](int r0, int sn) {
+                        latent_peer_sum(w.ex_rows + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
+                                        p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
+                    };
+                    if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
+                    else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
                 } else {
-                    step({b.attn.read, b.attn_norm, w.xa, nullptr}, {}, 1);
+                    read_only({b.attn.read, b.attn_norm, w.xa, nullptr}, {}, 1);
                 }
+
+                const int half_lt = LT / 2;
+                auto finish_lat = [&] {
+                    if (!has_moe) return;
+                    if (lat_bf16) {
+                        uint16_t* lat_out16 = reinterpret_cast<uint16_t*>(w.latn);
+                        for (int sl = 0; sl < lat_sl_bf16.slices; ++sl) {
+                            int r0 = 0, sn = 0;
+                            bk::tp_sliced_bf16_rows(lat_sl_bf16, sl, r0, sn);
+                            const uint16_t *lo = nullptr, *hi = nullptr;
+                            bk::tp_sliced_slice_bf16(lat_sl_bf16, sl, sync, st, lo, hi);
+                            rms_norm_bf16_halves_kshard(lo, hi, b.moe.lat_norm, sn, LT, rank, eps,
+                                                        lat_out16 + (size_t) r0 * half_lt, st);
+                        }
+                        bk::tp_sliced_end_bf16(lat_sl_bf16, sync, st);
+                    } else {
+                        for (int sl = 0; sl < lat_sl.slices; ++sl) (void) bk::tp_sliced_slice_f32(lat_sl, sl, sync, st);
+                        bk::tp_sliced_end_f32(lat_sl, sync, st);
+                        bk::rms_norm_rows(w.latn, b.moe.lat_norm, nr, LT, eps, w.latn, st);
+                    }
+                };
+                // Run ONE full-chunk lat_up GEMM between gdp.out/sdsa.out begin and consume -> 100% hidden behind P2P DMA!
+                auto run_lat_up = [&] {
+                    if (!has_moe) return;
+                    if (lat_bf16)
+                        gemm_xb_pf(p, b.moe.lat_up.w, E, half_lt, nr, w.routed, E, false, st,
+                                   reinterpret_cast<const uint16_t*>(w.latn));
+                    else
+                        bf16_pf(p, b.moe.lat_up.w, E, half_lt, w.latn + rank * half_lt, nr, w.routed, E, st, LT);
+                };
+                // Hide sh_up + sh_down + add(w.routed) inside gdp.out/sdsa.out P2P slice wait on large S=1 chunks!
+                const bool slice_shared = has_moe && S == 1;
+                auto run_shared_slice = [&](int r0, int sn) {
+                    if (!slice_shared) return;
+                    mlp_pf(m_, p, b.moe.sh_up, b.moe.sh_down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st);
+                    add(w.upd + (size_t) r0 * E, w.routed + (size_t) r0 * E, w.upd + (size_t) r0 * E, (int64_t) sn * E, st);
+                };
+                StreamRead attn_rd[2];
+                const int attn_nrd = has_moe ? (attn_rd[0] = {b.ffn.read, b.ffn_norm, w.xf, nullptr}, 1)
+                                             : next_reads(attn_rd);
+                bool shared_done = false;
 
                 if (b.b.kind == Kind::Gdp) {
                     const GdpShape& gs = g.gdp;
@@ -764,7 +762,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     const int64_t lab = abw + (int64_t) gs.heads * gs.rec_n();
                     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
                     mx8_pf(p, b.gdp.in, w.xa, nr, w.proj, st);
-                    bf16_pf(p, b.gdp.ab.w, abw, E, w.xa, nr, w.ab, lab, st);
+                    if (!ab_already) bf16_pf(p, b.gdp.ab.w, abw, E, w.xa, nr, w.ab, lab, st);
                     float* st_ptr = rgs + (size_t) b.state * sf;
                     float* cst = rgconv + (size_t) b.state * (gs.conv - 1) * cc;
                     gdp_conv_prep(w.proj, P, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, st);
@@ -772,14 +770,13 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     gdp_gram(w.conv, w.ab, lab, nr, gs, st);
                     gdp_scan_prompt(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
                     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
+                    finish_lat();
                     const int64_t out_k = b.gdp.out.K;
-                    sliced_ar(
-                        w.upd, w.xln, nr, E, f32_ag, sync, st,
+                    shared_done = sliced_ar_step(
+                        w.upd, w.xln, w.routed, w.streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd, attn_nrd,
+                        eps, nr, E, f32_ag, sync, st,
                         [&](int r0, int sn) { mx8_pf(p, b.gdp.out, w.gn + (size_t) r0 * out_k, sn, w.upd + (size_t) r0 * E, st); },
-                        [&](int r0, int sn, const float* o32, const uint16_t* o16) {
-                            if (o32) cudaMemcpyAsync(w.routed + (size_t) r0 * E, o32, (size_t) sn * E * 4, cudaMemcpyDeviceToDevice, st);
-                            else bf16_to_f32_bulk(o16, w.routed + (size_t) r0 * E, (int64_t) sn * E, st);
-                        });
+                        run_lat_up, run_shared_slice) && slice_shared;
                 } else {
                     const SdsaWeights& sw = b.sdsa;
                     const SdsaCache& sc = caches[(size_t) b.state];
@@ -802,38 +799,29 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, nn, g.n_head, g.top_k, scale, sc,
                                          w.att + (size_t) r0 * qd, st);
                     }
-                    sliced_ar(
-                        w.upd, w.xln, nr, E, f32_ag, sync, st,
+                    finish_lat();
+                    shared_done = sliced_ar_step(
+                        w.upd, w.xln, w.routed, w.streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd, attn_nrd,
+                        eps, nr, E, f32_ag, sync, st,
                         [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); },
-                        [&](int r0, int sn, const float* o32, const uint16_t* o16) {
-                            if (o32) cudaMemcpyAsync(w.routed + (size_t) r0 * E, o32, (size_t) sn * E * 4, cudaMemcpyDeviceToDevice, st);
-                            else bf16_to_f32_bulk(o16, w.routed + (size_t) r0 * E, (int64_t) sn * E, st);
-                        });
+                        run_lat_up, run_shared_slice) && slice_shared;
                 }
 
-                pend = {w.routed, nullptr, b.attn.write, b.attn.retain};
-                if (b.moe.layer < 0) {
-                    if (S > 1) step({}, {}, 0);
-                    return;
-                }
-
-                step({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
-                const int half_lt = LT / 2;
-                sliced_ar(
-                    w.upd, w.xln, nr, E, f32_ag, sync, st,
+                if (!has_moe) return;
+                StreamRead nrd[2];
+                const int nn = next_reads(nrd);
+                const bool did_sl = sliced_ar_step(
+                    w.upd, w.xln, w.routed, w.streams, b.ffn.write, b.ffn.retain, g.max_forget, nrd, nn, eps, nr, E,
+                    f32_ag, sync, st,
                     [&](int r0, int sn) {
+                        if (shared_done) return;
                         mlp_pf(m_, p, b.moe.sh_up, b.moe.sh_down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st);
-                        bf16_pf(p, b.moe.lat_up.w, E, half_lt, w.latn + (size_t) r0 * LT + rank * half_lt, sn,
-                                w.routed + (size_t) r0 * E, E, st, LT);
                         add(w.upd + (size_t) r0 * E, w.routed + (size_t) r0 * E, w.upd + (size_t) r0 * E,
                             (int64_t) sn * E, st);
                     },
-                    [&](int r0, int sn, const float* o32, const uint16_t* o16) {
-                        if (o32) cudaMemcpyAsync(w.routed + (size_t) r0 * E, o32, (size_t) sn * E * 4, cudaMemcpyDeviceToDevice, st);
-                        else bf16_to_f32_bulk(o16, w.routed + (size_t) r0 * E, (int64_t) sn * E, st);
-                    });
-                pend = {w.routed, nullptr, b.ffn.write, b.ffn.retain};
-                if (S > 1) step({}, {}, 0);
+                    [] {}, preroute_slice);
+                pre_routed = did_sl && can_preroute_next;
+                pre_ab = did_sl && can_preab_next;
             };
 
             for (int bi = 0; bi < (int) blocks.size(); ++bi) {
@@ -841,6 +829,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     er = "cancelled";
                     return false;
                 }
+                if (pf_start_bi > 0 && bi == pf_start_bi) start_rank_pf(m_, p, st);
                 for (int s = 0; s < S; ++s) {
                     const int nr = n_of(s);
                     const int64_t kb = sess.keys_of(at(s) + nr - 1);
@@ -857,12 +846,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 const int nr = n_of(s);
                 const int64_t p0 = at(s);
                 const StreamRead rd{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr};
-                if (S == 1) {
-                    stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g.max_forget, &rd, 1, eps, nr, E, st);
-                    pend = {};
-                } else {
+                if (S != 1)
                     stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, eps, nr, E, st);
-                }
                 if (!m_.mtp(rank)) continue;
                 const MtpWeights& mt = *m_.mtp(rank);
                 if (p0 > 0 && local_mtp_next == p0 - 1) {
@@ -871,13 +856,14 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     cudaMemcpyAsync(ds.w.hn, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
                     if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * kRows, ds.w.hn, er))
                         return false;
+                    cudaEventRecord(p.mtp_staged, st);
                 }
                 if (nr > 1) {
-                    // w.io + 1 already holds tk[1..nr-1] and w.io + w.R already holds p0..p0+nr-2 on device!
+                    // w.io + 1 holds tk[1..nr-1] and w.io + w.R holds p0..p0+nr-2; write eh to w.upd (w.xf aliases w.xa).
                     embed_rows(m_.embedding(), w.io + 1, nr - 1, E, w.xr, st);
                     mtp_concat(w.xr, w.hn, mt.enorm, mt.hnorm, eps, nr - 1, E, w.proj, st);
-                    mx8_pf(p, mt.eh, w.proj, nr - 1, w.xf, st);
-                    bk::rms_norm_rows(w.xf, mt.attn_norm, nr - 1, E, eps, w.xa, st);
+                    mx8_pf(p, mt.eh, w.proj, nr - 1, w.upd, st);
+                    bk::rms_norm_rows(w.upd, mt.attn_norm, nr - 1, E, eps, w.xa, st);
                     const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = mt.sdsa.qkv.rows, kwr = mt.sdsa.idx_kw.rows;
                     mx8_pf(p, mt.sdsa.qkv, w.xa, nr - 1, w.proj, st);
                     bf16_pf(p, mt.sdsa.idx_kw.w, kwr, E, w.xa, nr - 1, w.kw, kwr, st);
@@ -947,6 +933,8 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         if (t0 > 0 && !settle(at, err)) return false;
         const bool tail = n <= chunk_from();
         if (windows || tail) {
+            // Audit C1: end prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
+            if (!prompt_end(err)) return false;
             n = std::min(kRows, n);
             if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
         } else {

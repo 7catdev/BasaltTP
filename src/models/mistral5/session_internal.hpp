@@ -110,7 +110,8 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
 
 class Session final : public model::BatchSession {
 public:
@@ -265,7 +266,8 @@ private:
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
-    bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err);
+    bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
+                         int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -286,14 +288,18 @@ private:
     const Geometry& g_;
     TpRank1 r1_;
     int32_t* keep_d_[2] = {};                // device [1] per rank: tp_head keep mode (1=greedy, 0=full)
-    int32_t* keep_h_ = nullptr;              // portable pinned [1]
-    int32_t* mtp_io_h_ = nullptr;            // portable pinned [2][2 * kRows] for async MTP history staging
+    int32_t* keep_h_ = nullptr;              // portable pinned [kStage]
+    int32_t* mtp_io_h_ = nullptr;            // portable pinned [kStage][4 * kRows] for async MTP history staging
+    cudaEvent_t mtp_io_ev_[2][kStage] = {};  // guards mtp_io_h_[slot] before overwrite (Audit H1)
+    uint64_t mtp_stage_n_ = 0;
     float* r1_logits_host_ = nullptr;        // TpLink::Host only: portable mapped [kRows][r1]
     float* r1_logits_dev0_ = nullptr;
     float* r1_logits_dev1_ = nullptr;
     bool head_full_ = true;                  // Audit H4: false after keep_d=1 until lazily re-gathered
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
-    bool tp_warmed_ = false;                 // true once first TP=2 capture loaded all lazy CUDA modules on both GPUs
+    bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
+    bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
+    bool tp_draft_warmed_ = false;           // MTP draft TP=2 kernel variants loaded
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

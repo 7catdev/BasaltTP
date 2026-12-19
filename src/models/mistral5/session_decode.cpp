@@ -48,14 +48,20 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             if (!want) continue;
             const int32_t* p = nullptr;
             if (last_tp_greedy_) {
+                // Audit H5: keep sampling_/history_len_ fresh for post-window resample_row / row_logprobs.
+                sampling_ = r.sampling ? *r.sampling : bk::SamplerParams{};
+                history_len_ = 0;
                 if (cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                     return {model::Status::Error, "mistral5: the pick failed"};
                 p = pick_h_;
             } else {
                 p = draw(r, t0, head, stream_, err);
             }
-            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
-                return {model::Status::Error, "mistral5: the pick failed"};
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess || m_.tp_timed_out_any()) {
+                std::string re;
+                (void) m_.tp_recover_all(2000, re);
+                return {model::Status::Error, "mistral5: the pick failed" + (re.empty() ? "" : ": " + re)};
+            }
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
             if (last && r.next_token) *r.next_token = p[head - 1];
             if (last && r.logits) {
@@ -79,15 +85,17 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
     if (m_.tp2()) {
-        bool ok1 = false;
-        m_.tp_worker().run([&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
-        if (!ok1 || m_.tp_timed_out_any()) {
+        bool ok0 = false, ok1 = false;
+        m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
+                                [&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
+        if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
             std::string re;
             (void) m_.tp_recover_all(2000, re);
             return {model::Status::Error, "mistral5: TP=2 window sync failed" + (re.empty() ? "" : ": " + re)};
         }
+    } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+        return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;
     return {};

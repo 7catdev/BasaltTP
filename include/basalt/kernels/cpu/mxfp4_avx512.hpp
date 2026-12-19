@@ -20,4 +20,7 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// In-place gateless squared ReLU with tanh softcap: x = (max(cap * tanh(x / cap), 0))^2 for n elements.
+void mxfp4_512_relu2_cap(float* p, int n, float cap) noexcept;
+
 }  // namespace basalt::kernels::cpu

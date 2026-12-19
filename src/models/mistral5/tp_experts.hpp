@@ -99,16 +99,27 @@ public:
     ///    via worker) if placement moved, and wakes the CPU doorbell thread.
     bool begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);
 
-    /// 2. Recorded inside Rank 0 window/graph for main MoE layers: rings doorbell iff any expert is CPU-only, and
-    ///    copies choices to d_log for deferred LRU promotion.
+    /// 2. Recorded inside Rank 0 window/graph BEFORE fork_ev on main stream: rings doorbell iff any expert is CPU-only.
     void ring_r0(int l, int rows, const float* x, const int32_t* ids, cudaStream_t st0);
 
-    /// 3. Recorded inside Rank 0 window/graph after moe_local: merges CPU rows and records done_ev[0][l].
+    /// 2b. Recorded on Rank 0 side stream: copies choices to d_log for deferred LRU promotion.
+    void log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t side0);
+
+    /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l] off critical path.
+    void mark_done(int rank, int l, cudaStream_t side);
+    void mark_done_r1(int l, cudaStream_t st1) { mark_done(1, l, st1); }
+
+    /// 3b. Doorbell device pointers for fused tp_latent_merge_allreduce_norm on Rank 0.
+    struct DoorbellR0 {
+        const float* host_rows = nullptr;
+        MoeBell* bell = nullptr;
+        const uint32_t* seq = nullptr;
+    };
+    DoorbellR0 doorbell_r0() const;
+
+    /// Legacy separate merge (retained for callers outside fused latent AR).
     void merge_r0(int l, int rows, const int32_t* ids, float* out, cudaStream_t st0,
                   const void* warm = nullptr, size_t warm_bytes = 0);
-
-    /// 4. Recorded inside Rank 1 window/graph after moe_local: records done_ev[1][l] (external if capturing).
-    void mark_done_r1(int l, cudaStream_t st1);
 
     /// 5. Called ONLY AFTER BOTH ranks' windows have been launched (`run_pair` joined):
     ///    Processes prior window's kept choices (LRU promote to R0 or R1) and issues H2D copies behind
@@ -132,6 +143,7 @@ public:
     void grow(TpWorker& worker);
 
     /// Status / reporting / invariants.
+    uint64_t generation() const;              ///< bumped on every placement change (promote/lend/reclaim)
     bool off_card() const;
     bool frozen() const;
     uint64_t free_floor() const;

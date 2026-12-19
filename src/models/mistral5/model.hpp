@@ -270,8 +270,9 @@ std::string& tensor_link_mode();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
-uint64_t slot_bytes(const Geometry& g, bool mtp, bool skip_logits = false);
+uint64_t slot_bytes(const Geometry& g, bool mtp, bool skip_logits = false, bool with_graphs = true);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
+uint64_t batch_bytes(const Geometry& g, int rows, int64_t context, bool need_lp = true, bool need_draft_screen = true,
+                     bool need_draft_logits = true);
 
 }  // namespace basalt::models::mistral5
