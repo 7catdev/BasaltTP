@@ -12,6 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace basalt::kernels {
+struct TpSync;
+}
+
 namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a decode window
@@ -253,5 +257,43 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
+
+// ---- 2-GPU tensor parallelism (src/models/mistral5/kernels/tp_ops.cu) -------------------------------------------------
+
+/// Gather `n_rows` MXFP8 rows (`row_bytes` each) from vocab-sharded head halves `h0` ([0, r0)) and `h1` ([r0, V)) into
+/// `dst[0..n_rows)`. Both pointers must be device-accessible from the stream's device (e.g. UVA P2P).
+void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t row_bytes, const int32_t* ids,
+                     int64_t n_rows, uint8_t* dst, void* stream);
+
+/// Masked weighted latent sum: out[r][c] = sum_{j=0..k-1 : ids[r*k+j] >= 0 && (!own_mask || own_mask[ids[r*k+j]] != 0)}
+/// w[r*k+j] * e[(r*k+j)*width + c] in slot order. Skipped slots in `e` are never read.
+void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int rows, int k,
+                       int width, float* out, void* stream);
+
+/// Fused TP=2 MoE latent combine + deterministic 2-GPU FP32 all-reduce + RMSNorm:
+/// computes each rank's masked weighted latent partial, exchanges [rows][width] over `sync`, sums `rank0 + rank1`
+/// deterministically, applies RMSNorm * `norm` (eps), and writes `out [rows][width]`. Graph-capture & PDL safe.
+void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                      int rows, int k, int width, const float* norm, float eps, float* out,
+                                      const basalt::kernels::TpSync& sync, void* stream);
+
+/// Fused elementwise add + deterministic 2-GPU FP32 all-reduce:
+/// `out[i] = (a_r0[i] + b_r0[i]) + (a_r1[i] + b_r1[i])`, in-place safe (`out` may alias `a` or `b`). `n_elems % 4 == 0`.
+void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elems,
+                          const basalt::kernels::TpSync& sync, void* stream);
+
+/// Fused 1-row MTP step all-reduce: exchanges `sdsa_partial` [width_e] and masked MoE latent partial [width_l] in one
+/// 1-CTA P2P epoch (`width_e + width_l <= 4096`), writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and
+/// `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)`. Graph-capture & PDL safe.
+void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
+                        const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
+                        const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
+                        void* stream);
+
+/// Strided FP32->BF16 conversion for K-split prefill GEMMs: y[r * cols + c] = bf16(x[r * ldx + c]).
+void f32_to_bf16_strided(const float* x, int64_t ldx, uint16_t* y, int rows, int64_t cols, void* stream);
+
+/// Bulk BF16->FP32 conversion: y[i] = float(x[i]).
+void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
 
 }  // namespace basalt::models::mistral5
