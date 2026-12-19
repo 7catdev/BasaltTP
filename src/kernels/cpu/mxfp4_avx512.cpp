@@ -93,9 +93,13 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokPair512* tb) 
     }
 }
 
-// R rows against NT tokens: res[k][t]. Two rows x up to 8 tokens keep all 16 accumulators in ZMM registers.
-template <int R, int NT>
-inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* tb, float (*res)[kMaxT]) {
+// R rows against NT tokens: res[k][t]. R * NT <= 16 keeps every accumulator in a ZMM register (2 rows x 8 tokens, or
+// 4 rows x 4 tokens: each token pair loaded once for 4 rows).  `pf` (PF): R rows to prefetch into L1 alongside, the next
+// rows' pair at the same offset (its last byte, so every cache line of theirs is touched once a pair or more).
+template <int R, int NT, bool PF = false>
+inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* tb, float (*res)[kMaxT],
+                     const block_mxfp4* const* pf = nullptr) {
+    static_assert(R * NT <= 16, "the accumulators fit the 32 ZMM registers with the decoded rows");
     const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m512i zero = _mm512_setzero_si512();
@@ -104,6 +108,8 @@ inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* 
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
+        if constexpr (PF)
+            for (int k = 0; k < R; ++k) _mm_prefetch((const char*) (pf[k] + 2 * ip) + 2 * sizeof(block_mxfp4) - 1, _MM_HINT_T0);
         __m512i sw[R], aw[R];
         __m512 ws[R];
         for (int k = 0; k < R; ++k) decode_pair(w[k] + 2 * ip, values, m4b, sw[k], aw[k], ws[k]);
@@ -147,11 +153,24 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const int npairs = n / (2 * QK_MXFP4);
     TokPair512* tb = tok_buf();
     prep_tokens<NT>(y, npairs, tb);
-    float res[2][kMaxT];
+    // R rows a pass (4 for up to 4 tokens, else 2), the next pass's rows prefetched (the last pass's re-touch its own)
+    constexpr int R = NT <= 4 ? 4 : 2;
+    const auto row = [&](int i) { return (const block_mxfp4*) (w0 + (size_t) i * row_bytes); };
+    float res[R][kMaxT];
     int r = r0;
+    for (; r + R <= r1; r += R) {
+        const block_mxfp4* w[R];
+        const block_mxfp4* pf[R];
+        for (int k = 0; k < R; ++k) {
+            w[k] = row(r + k);
+            pf[k] = row(r + R + k < r1 ? r + R + k : r1 - 1);
+        }
+        rows_dot<R, NT, true>(w, npairs, tb, res, pf);
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < R; ++k) out[t][r + k] = res[k][t];
+    }
     for (; r + 2 <= r1; r += 2) {
-        const block_mxfp4* w[2] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes),
-                                   (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
+        const block_mxfp4* w[2] = {row(r), row(r + 1)};
         rows_dot<2, NT>(w, npairs, tb, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];
@@ -159,7 +178,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
         }
     }
     if (r < r1) {
-        const block_mxfp4* w[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
+        const block_mxfp4* w[1] = {row(r)};
         rows_dot<1, NT>(w, npairs, tb, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
     }

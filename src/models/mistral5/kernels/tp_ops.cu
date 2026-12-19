@@ -346,6 +346,36 @@ __global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, Sync
     }
 }
 
+// The draft pick of a vocab-sharded head from both ranks' 16-byte MxScreenPartial {id, best_ex, lse_m, lse_sum}, rank 0's
+// first on both ranks: the higher exact score (rank 0's on a tie: its rows come first, and mx_screen_top1 takes the lowest
+// row), the probability over both shards' log-sum-exp.  Both ranks write the same bits.
+__global__ void __launch_bounds__(32)
+tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_prob, SyncArgs sa) {
+    bk::pdl_wait();
+    if (threadIdx.x != 0) return;
+    const float4 mine = ld_cg_v4_f32(local);
+    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    const int slot = (int) (ep & (TpSync::kSlots - 1));
+    st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride), mine);
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep);
+    spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
+    const float4 peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride));
+    const float4 p0 = sa.rank == 0 ? mine : peer, p1 = sa.rank == 0 ? peer : mine;
+    const bool take1 = p1.y > p0.y;
+    const int32_t id = __float_as_int(take1 ? p1.x : p0.x);
+    const float best = take1 ? p1.y : p0.y;
+    if (!isfinite(best)) {   // both shards empty
+        *out_id = 0;
+        if (out_prob) *out_prob = 1.0f;
+        return;
+    }
+    const float m = fmaxf(p0.z, p1.z);
+    const float s = (p0.w > 0.f ? p0.w * expf(p0.z - m) : 0.f) + (p1.w > 0.f ? p1.w * expf(p1.z - m) : 0.f);
+    *out_id = id;
+    if (out_prob) *out_prob = s > 0.f ? expf(best - m) / s : 1.0f;
+}
+
 // ---- tp_add_allreduce_f32 -------------------------------------------------------------------------------------------
 
 // out = (a + b) of rank 0 + (a + b) of rank 1. `out` may alias `a` or `b`: a thread reads its elements before it writes
@@ -799,6 +829,15 @@ void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* s
     check("tp_broadcast_i32");
 }
 
+void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
+                            const basalt::kernels::TpSync& sync, void* stream) {
+    need_sync(sync, "tp_draft_screen_reduce");
+    if (!aligned16(local_partial)) throw std::runtime_error("mistral5 tp_draft_screen_reduce: 16-byte partial required");
+    bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
+                   (const float4*) local_partial, out_id, out_prob, sync_args(sync));
+    check("tp_draft_screen_reduce");
+}
+
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
                        int width, const basalt::kernels::TpSync& sync, void* stream) {
@@ -808,9 +847,13 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
     need_sync(sync, "tp_ar_stream_step");
     cudaStream_t cs = (cudaStream_t) stream;
     bool al = aligned16(streams) && aligned16(update) && (!update2 || aligned16(update2));
-    for (int j = 0; j < n_reads; ++j) al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
+    bool bf16 = false;   // the fused kernel writes FP32 reads only: a BF16 read takes stream_step after the all-reduce
+    for (int j = 0; j < n_reads; ++j) {
+        al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
+        bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out == nullptr;
+    }
     if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
-    const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
+    const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
         if (update2) tp_add_allreduce_f32(update, update2, const_cast<float*>(update), rows * width, sync, stream);

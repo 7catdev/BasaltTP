@@ -4,12 +4,17 @@
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN.
+// Also on one card: relu2_q8_1 without y, stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
+#include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -704,6 +709,240 @@ void test_ar_stream_step(Ranks& rk) {
     }
 }
 
+// ---- 7. the vocab-sharded draft screen: mx_screen_top1_partial + tp_draft_screen_reduce vs one card's mx_screen_top1 --
+// A 33,280-row MXFP8 head (3072 wide), rows 0..16639 on rank 0 and the rest on rank 1, with rows planted near three
+// activations: exact copies across the ranks (a tie the lower row wins, its token the higher), copies with blocks zeroed
+// (a pick of probability well below 1), a rank all masked.  Both ranks get the one card's id and prob, the same bits.
+constexpr int kDK = 3072, kDRows = 33280, kDHalf = kDRows / 2, kDRowB = kDK / 128 * 132;
+
+struct Draft {
+    std::vector<uint8_t> head;
+    std::vector<int32_t> maps[3];                  // 1: masked rows, a non-monotone tie; 2: rank 0 masked; 3: row 100 masked
+    std::vector<std::vector<uint8_t>> xq;          // the cases' q8_1 activations (codes of exponent <= 7: no NaN)
+    std::vector<int> map_of, ref_id;               // the case's map (1..3, 0: none); one card's pick and probability
+    std::vector<float> ref_prob;
+};
+
+Draft make_draft() {
+    Draft d;
+    Rng rng{0xd2af7ull};
+    d.head.resize((size_t) kDRows * kDRowB);
+    for (int r = 0; r < kDRows; ++r)
+        for (int b = 0; b < kDK / 128; ++b) {
+            uint8_t* blk = d.head.data() + (size_t) r * kDRowB + b * 132;
+            for (int j = 0; j < 4; ++j) blk[j] = (uint8_t) (118 + rng.below(4));
+            for (int i = 0; i < 128; i += 8) { const uint64_t v = rng.next() & 0xbfbfbfbfbfbfbfbfull; std::memcpy(blk + 4 + i, &v, 8); }
+        }
+    auto row = [&](int r) { return d.head.data() + (size_t) r * kDRowB; };
+    auto plant = [&](int src, int dst, int zero_blocks) {
+        std::memcpy(row(dst), row(src), kDRowB);
+        for (int b = 0; b < zero_blocks; ++b) std::memset(row(dst) + b * 132 + 4, 0, 128);
+    };
+    plant(100, kDHalf + 200, 0);                                       // G1: a tie across the ranks
+    plant(kDHalf + 5000, kDHalf + 9000, 1); plant(kDHalf + 5000, 3000, 2);   // G2
+    plant(kDHalf + 12000, kDHalf + 12001, 1); plant(kDHalf + 12000, 8000, 3);   // G3
+    d.maps[0].resize(kDRows);
+    for (int r = 0; r < kDRows; ++r) d.maps[0][r] = rng.below(16) == 0 ? -1 : r;
+    for (int r : {100, kDHalf + 200, kDHalf + 5000, kDHalf + 9000, 3000, kDHalf + 12000, kDHalf + 12001, 8000})
+        d.maps[0][r] = r;
+    d.maps[0][100] = 30000, d.maps[0][kDHalf + 200] = 7;   // the tie's lower row has the higher token
+    d.maps[1] = d.maps[2] = d.maps[0];
+    std::fill(d.maps[1].begin(), d.maps[1].begin() + kDHalf, -1);
+    d.maps[2][100] = -1;
+    auto deq = [&](int r, int i) {
+        const uint8_t *blk = row(r) + (i / 128) * 132, c = blk[4 + i % 128];
+        const int e = (c >> 3) & 15, m = c & 7;
+        const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + m / 8.0f, e - 7);
+        return std::ldexp(c >> 7 ? -v : v, blk[(i % 128) / 32] - 127);
+    };
+    const int base[3] = {100, kDHalf + 5000, kDHalf + 12000};
+    const int cases[6][2] = {{0, 1}, {0, 3}, {1, 1}, {1, 0}, {2, 2}, {2, 1}};   // {group, map}
+    DBuf<float> dx(0, kDK);
+    DBuf<uint8_t> dq(0, kDK / 32 * 36);
+    cudaStream_t st;
+    CK(cudaStreamCreate(&st));
+    for (const auto& c : cases) {
+        double nn = 0;
+        for (int i = 0; i < kDK; ++i) nn += (double) deq(base[c[0]], i) * deq(base[c[0]], i);
+        std::vector<float> x(kDK);   // the planted row's logit near 30, the others near 0
+        for (int i = 0; i < kDK; ++i) x[i] = (float) (rng.uni(-1.f, 1.f) / std::sqrt(nn) + 30.0 / nn * deq(base[c[0]], i));
+        dx.up(x);
+        bk::native_quantize_q8_1(dx.p, dq.p, kDK, 1, st);
+        CK(cudaStreamSynchronize(st));
+        d.xq.push_back(dq.down()), d.map_of.push_back(c[1]);
+    }
+    DBuf<uint8_t> dh(0, d.head.size()), ds(0, bk::mx_screen_bytes(kDK, kDRows)), dscr(0, bk::mx_screen_scratch_bytes(kDRows));
+    DBuf<int32_t> dmap(0, kDRows), did(0, 1);
+    DBuf<float> dp(0, 1);
+    dh.up(d.head);
+    bk::mx_screen_pack(dh.p, kDK, kDRows, ds.p, st);
+    for (size_t c = 0; c < d.xq.size(); ++c) {
+        dq.up(d.xq[c]);
+        if (d.map_of[c]) dmap.up(d.maps[d.map_of[c] - 1]);
+        bk::mx_screen_top1(ds.p, dh.p, dq.p, kDK, kDRows, d.map_of[c] ? dmap.p : nullptr, dscr.p, did.p, dp.p, nullptr, st);
+        CK(cudaStreamSynchronize(st));
+        d.ref_id.push_back(did.down()[0]), d.ref_prob.push_back(dp.down()[0]);
+    }
+    expect(d.ref_id[0] == 30000 && d.ref_id[1] == 7 && d.ref_prob[0] > 0.3f && d.ref_prob[0] < 0.7f,
+           "mx_screen_top1 (one card, 33280 rows): the tie to the lower row (token %d), masked: %d, prob %.4f",
+           d.ref_id[0], d.ref_id[1], d.ref_prob[0]);
+    CK(cudaStreamDestroy(st));
+    return d;
+}
+
+void test_draft_screen(Ranks& rk, const Draft& d) {
+    const size_t sb = bk::mx_screen_bytes(kDK, kDHalf), scb = bk::mx_screen_scratch_bytes(kDHalf);
+    DBuf<uint8_t> hd[2] = {{0, (size_t) kDHalf * kDRowB}, {1, (size_t) kDHalf * kDRowB}}, sc[2] = {{0, sb}, {1, sb}};
+    DBuf<uint8_t> scr[2] = {{0, scb}, {1, scb}}, xq[2] = {{0, d.xq[0].size()}, {1, d.xq[0].size()}};
+    DBuf<int32_t> map[2] = {{0, kDHalf}, {1, kDHalf}}, id[2] = {{0, 1}, {1, 1}};
+    DBuf<float> pr[2] = {{0, 1}, {1, 1}};
+    DBuf<bk::MxScreenPartial> pt[2] = {{0, 1}, {1, 1}};
+    for (int r = 0; r < 2; ++r) {
+        hd[r].up(std::vector<uint8_t>(d.head.begin() + (size_t) r * kDHalf * kDRowB, d.head.begin() + (size_t) (r + 1) * kDHalf * kDRowB));
+        bk::mx_screen_pack(hd[r].p, kDK, kDHalf, sc[r].p, rk.st[r]);
+        CK(cudaStreamSynchronize(rk.st[r]));
+    }
+    auto load = [&](size_t c) {
+        for (int r = 0; r < 2; ++r) {
+            xq[r].up(d.xq[c]);
+            if (d.map_of[c]) map[r].up(std::vector<int32_t>(d.maps[d.map_of[c] - 1].begin() + r * kDHalf, d.maps[d.map_of[c] - 1].begin() + (r + 1) * kDHalf));
+        }
+    };
+    auto op = [&](bool mapped) {
+        return [&, mapped](int r, cudaStream_t st) {
+            bk::mx_screen_top1_partial(sc[r].p, hd[r].p, xq[r].p, kDK, kDHalf, mapped ? map[r].p : nullptr, scr[r].p, pt[r].p, st);
+            m5::tp_draft_screen_reduce(pt[r].p, id[r].p, pr[r].p, rk.sync[r], st);
+        };
+    };
+    auto check = [&](size_t c, const char* mode) {
+        const int32_t i0 = id[0].down()[0], i1 = id[1].down()[0];   // no map: a shard's row (no token offset)
+        const int32_t want = d.map_of[c] || d.ref_id[c] < kDHalf ? d.ref_id[c] : d.ref_id[c] - kDHalf;
+        const float p0 = pr[0].down()[0], p1 = pr[1].down()[0];
+        expect(i0 == want && i1 == i0 && same_bits({p0}, {p1}) && std::fabs(p0 - d.ref_prob[c]) < 1e-5f && rk.healthy(),
+               "draft screen %s case %zu (map %d) %s: id %d/%d (one card %d), prob %.6f/%.6f (one card %.6f)", rk.name(), c,
+               d.map_of[c], mode, i0, i1, d.ref_id[c], p0, p1, d.ref_prob[c]);
+    };
+    for (size_t c = 0; c < d.xq.size(); ++c) load(c), rk.run(op(d.map_of[c] != 0)), check(c, "direct");
+    load(0);
+    Graphs gr(rk, op(true));
+    for (size_t c : {0u, 1u, 2u, 4u, 5u, 0u}) load(c), gr.replay(), check(c, "graph replay");   // the mapped cases, past the ring's wrap
+}
+
+// ---- 8. relu2_q8_1 without y, stream_step's BF16 reads, router_bf16 at 3072 x 512 --------------------------------------
+
+void test_relu2_q8_1() {
+    constexpr int n = 8192;
+    Rng rng{0x7e1u};
+    std::vector<float> x(n);
+    for (float& v : x) v = rng.uni(-30.f, 30.f);
+    x[0] = 0.f; x[1] = -0.f; x[2] = kNaN; x[3] = 1e-30f; x[4] = 1e30f;
+    DBuf<float> dx(0, n), dy(0, n);
+    DBuf<uint8_t> q0(0, n / 32 * 36), q1(0, n / 32 * 36);
+    dx.up(x);
+    m5::relu2_q8_1(dx.p, dy.p, q0.p, n, 16.f, nullptr);
+    m5::relu2_q8_1(dx.p, nullptr, q1.p, n, 16.f, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto y = dy.down();
+    double rel = 0;
+    for (int i = 0; i < n; ++i) {
+        const double v = std::isnan(x[i]) ? 0.0 : std::max(16.0 * std::tanh(x[i] / 16.0), 0.0), ref = v * v;
+        rel = std::max(rel, std::fabs(y[i] - ref) / std::max(ref, 1e-3));
+    }
+    expect(q0.down() == q1.down() && rel < 1e-5 && y[2] == 0.f,
+           "relu2_q8_1: y null gives the same codes, y vs FP64 rel %.2e, NaN -> 0", rel);
+}
+
+void test_stream_bf16() {
+    constexpr int W = 3072;
+    Rng rng{0xbf16u};
+    for (int rows : {64, 256}) {   // the cluster kernel, and a block a row
+        std::vector<float> s((size_t) rows * m5::kStreams * W), u((size_t) rows * W), g(4 * m5::kStreams), n0(W), n1(W);
+        for (auto* v : {&s, &u, &g}) for (float& e : *v) e = rng.uni(-1.f, 1.f);
+        for (auto* v : {&n0, &n1}) for (float& e : *v) e = rng.uni(0.5f, 1.5f);
+        DBuf<float> ds(0, s.size()), du(0, u.size()), dg(0, g.size()), dn0(0, W), dn1(0, W), o0(0, u.size()), o1(0, u.size());
+        DBuf<uint16_t> b0(0, u.size()), b1(0, u.size());
+        du.up(u); dg.up(g); dn0.up(n0); dn1.up(n1);
+        const float *wr = dg.p, *ret = dg.p + m5::kStreams, *l0 = dg.p + 2 * m5::kStreams, *l1 = dg.p + 3 * m5::kStreams;
+        ds.up(s);
+        const m5::StreamRead plain[2] = {{l0, dn0.p, o0.p, nullptr}, {l1, dn1.p, o1.p, nullptr}};
+        m5::stream_step(ds.p, du.p, nullptr, wr, ret, 0.9f, plain, 2, 1e-5f, rows, W, nullptr);
+        CK(cudaDeviceSynchronize());
+        const auto f0 = o0.down(), f1 = o1.down(), s1 = ds.down();
+        ds.up(s);
+        CK(cudaMemset(o0.p, 0, u.size() * 4));
+        const m5::StreamRead both[2] = {{l0, dn0.p, o0.p, nullptr, b0.p}, {l1, dn1.p, nullptr, nullptr, b1.p}};   // read 1: BF16 alone
+        m5::stream_step(ds.p, du.p, nullptr, wr, ret, 0.9f, both, 2, 1e-5f, rows, W, nullptr);
+        CK(cudaDeviceSynchronize());
+        const auto g0 = o0.down();
+        const auto h0 = b0.down(), h1 = b1.down();
+        int bad = 0;
+        for (size_t i = 0; i < f0.size(); ++i) bad += h0[i] != bf16_rne(f0[i]) || h1[i] != bf16_rne(f1[i]);
+        expect(same_bits(g0, f0) && same_bits(ds.down(), s1) && bad == 0,
+               "stream_step rows %d: out_bf16 the RNE of out (%d differ), out and the streams unchanged", rows, bad);
+    }
+}
+
+void test_router_bf16() {
+    constexpr int E = 512, D = 3072, K = 10;
+    Rng rng{0x40e7u};
+    std::vector<uint16_t> gb((size_t) E * D);
+    for (auto& v : gb) v = bf16_rne(rng.uni(-0.05f, 0.05f));
+    for (int e : {3, 77, 300}) std::memcpy(&gb[(size_t) (e + 100) * D], &gb[(size_t) e * D], D * 2);   // exact logit ties
+    gb[(size_t) 9 * D + 5] = 0x7fc0;     // a NaN logit
+    gb[(size_t) 11 * D + 7] = 0x7f80;    // an infinite one
+    std::vector<float> gf(gb.size()), bias(E);
+    for (size_t i = 0; i < gb.size(); ++i) { const uint32_t u = (uint32_t) gb[i] << 16; std::memcpy(&gf[i], &u, 4); }
+    for (int e = 0; e < E; ++e) bias[e] = e % 5 == 0 ? 0.25f : rng.uni(-0.1f, 0.1f);
+    for (int e : {3, 77, 300}) bias[e] = bias[e + 100] = 5.f;   // the biased ties in the top k
+    DBuf<uint16_t> dgb(0, gb.size());
+    DBuf<float> dgf(0, gf.size()), dbias(0, E), dx(0, 16 * D), lb(0, 16 * E), lf(0, 16 * E), w0(0, 16 * K), w1(0, 16 * K);
+    DBuf<int32_t> dnone(0, E), i0(0, 16 * K), i1(0, 16 * K);
+    dgb.up(gb); dgf.up(gf); dbias.up(bias); dnone.up(std::vector<int32_t>(E, -1));
+    for (int T : {1, 2, 8, 16}) {
+        std::vector<float> x((size_t) T * D);
+        for (float& v : x) v = rng.uni(-1.f, 1.f);
+        dx.up(x);
+        bk::RouterArgs a{E, D, K, 2.5f, bk::RouterGate::SqrtSoftplus, 0.f, {}};
+        bk::router_logits_bf16(dx.p, dgb.p, T, a, lb.p, nullptr);
+        bk::router_logits(dx.p, dgf.p, T, a, lf.p, nullptr);
+        CK(cudaDeviceSynchronize());
+        const auto l = lb.down((size_t) T * E);
+        double md = 0;
+        for (int t = 0; t < T; ++t)
+            for (int e = 0; e < E; ++e) {
+                double ref = 0;
+                for (int i = 0; i < D; ++i) ref += (double) gf[(size_t) e * D + i] * x[(size_t) t * D + i];
+                if (std::isfinite(ref)) md = std::max(md, std::fabs(l[(size_t) t * E + e] - ref));
+            }
+        const bool lbits = same_bits(l, lf.down((size_t) T * E));
+        for (int gate = 0; gate < 3; ++gate)
+            for (int b = 0; b < 2; ++b) {
+                a.gate = (bk::RouterGate) gate;
+                a.prior = 0.f; a.held = {};
+                bk::router_select(lb.p, b ? dbias.p : nullptr, T, a, i0.p, w0.p, nullptr);
+                a.prior = 1.f; a.held.add(dnone.p);   // the block kernel, nothing held: router_select_kernel<false>'s bits
+                bk::router_select(lb.p, b ? dbias.p : nullptr, T, a, i1.p, w1.p, nullptr);
+                CK(cudaDeviceSynchronize());
+                const auto ids = i0.down((size_t) T * K);
+                int bad = 0;   // the CPU's ranks of the GPU's logits: the higher biased score, then the lower index
+                for (int t = 0; t < T; ++t) {
+                    std::vector<std::pair<float, int>> sc(E);
+                    for (int e = 0; e < E; ++e) {
+                        const double z = l[(size_t) t * E + e];
+                        const double s = gate == 0 ? std::sqrt(z > 20 ? z : std::log1p(std::exp(z))) : gate == 1 ? 1 / (1 + std::exp(-z)) : z;
+                        const float bs = (float) s + (b ? bias[e] : 0.f);
+                        sc[e] = {std::isnan(bs) ? -INFINITY : bs, e};
+                    }
+                    std::stable_sort(sc.begin(), sc.end(), [](auto p, auto q) { return p.first > q.first; });
+                    for (int j = 0; j < K; ++j) bad += sc[j].second != ids[(size_t) t * K + j];
+                }
+                expect(lbits && md < 2e-4 && ids == i1.down((size_t) T * K) && same_bits(w0.down((size_t) T * K), w1.down((size_t) T * K)) && bad == 0,
+                       "router_bf16 3072x512 k10 T=%d gate %d bias %d: logits fp32-path bits %d (FP64 diff %.1e), warp select = block select, CPU ranks %d differ",
+                       T, gate, b, lbits, md, bad);
+            }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -729,6 +968,10 @@ int main() {
     test_masked_sum();
     test_conversions();
     test_rms_norm_bf16_halves_kshard();
+    test_relu2_q8_1();
+    test_stream_bf16();
+    test_router_bf16();
+    const Draft draft = make_draft();
     std::vector<bk::TpLink> links;
     if (p2p) links.push_back(bk::TpLink::P2P);
     else std::printf("SKIP the P2P link: no P2P between the cards\n");
@@ -741,6 +984,7 @@ int main() {
             test_mtp(rk, "");
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
+            test_draft_screen(rk, draft);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths
