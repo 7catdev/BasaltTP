@@ -59,6 +59,12 @@ public:
         p.ignore_merges = true;
         return p;
     }
+    // GGUF-converted packs may name the Tekken v15 pre-tokenizer `tekken` instead of `mistral5`.
+    std::vector<PreTokenizer> pretokenizers() const override {
+        PreTokenizer t = pretokenizer();
+        t.name = "tekken";
+        return {pretokenizer(), t};
+    }
     // one card, peer experts on up to kMaxSecondCards peer cards, or 2-GPU tensor parallelism (--gpu-mode tensor)
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 2}; }
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
