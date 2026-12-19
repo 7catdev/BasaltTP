@@ -8,6 +8,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -38,6 +39,27 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+
+void add_dev_read(core::LoadPlan& reads, int file, uint64_t off, uint64_t bytes, void* dev, int device) {
+    core::LoadItem it;
+    it.file = file;
+    it.off = off;
+    it.bytes = bytes;
+    it.dev = dev;
+    it.device = device;
+    reads.add(it);
+}
+
+void add_dev_peer(core::LoadPlan& reads, const void* src, int from_device, uint64_t bytes, void* dst, int to_device) {
+    core::LoadItem it;
+    it.from = static_cast<const uint8_t*>(src);
+    it.from_device = from_device;
+    it.bytes = bytes;
+    it.dev = dst;
+    it.device = to_device;
+    it.count = 0;
+    reads.add(it);
+}
 
 }  // namespace
 
@@ -78,23 +100,8 @@ bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core
         err = "out of device memory loading " + name;
         return false;
     }
-    core::LoadItem it0;
-    it0.file = file;
-    it0.off = t->offset;
-    it0.bytes = t->bytes;
-    it0.dev = d0;
-    it0.device = device_;
-    reads.add(it0);
-
-    core::LoadItem it1;
-    it1.from = static_cast<const uint8_t*>(d0);
-    it1.from_device = device_;
-    it1.bytes = t->bytes;
-    it1.dev = d1;
-    it1.device = dev1_;
-    it1.count = 0;
-    reads.add(it1);
-
+    add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
+    add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
     p0 = static_cast<const float*>(d0);
     p1 = static_cast<const float*>(d1);
     return true;
@@ -126,22 +133,8 @@ bool Mistral5Model::small_split_tp2(const std::string& name, const std::vector<u
     uint64_t src_off = 0, dst_off = 0;
     for (uint64_t sf : sec_floats) {
         const uint64_t hb = (sf / 2) * 4;
-        core::LoadItem it0;
-        it0.file = file;
-        it0.off = t->offset + src_off;
-        it0.bytes = hb;
-        it0.dev = d0 + dst_off;
-        it0.device = device_;
-        reads.add(it0);
-
-        core::LoadItem it1;
-        it1.file = file;
-        it1.off = t->offset + src_off + hb;
-        it1.bytes = hb;
-        it1.dev = d1 + dst_off;
-        it1.device = dev1_;
-        reads.add(it1);
-
+        add_dev_read(reads, file, t->offset + src_off, hb, d0 + dst_off, device_);
+        add_dev_read(reads, file, t->offset + src_off + hb, hb, d1 + dst_off, dev1_);
         src_off += sf * 4;
         dst_off += hb;
     }
@@ -171,23 +164,8 @@ bool Mistral5Model::mx8_rep_tp2(const std::string& name, int64_t rows, int64_t K
         err = "out of device memory loading " + name;
         return false;
     }
-    core::LoadItem it0;
-    it0.file = file;
-    it0.off = t->offset;
-    it0.bytes = t->bytes;
-    it0.dev = d0;
-    it0.device = device_;
-    reads.add(it0);
-
-    core::LoadItem it1;
-    it1.from = static_cast<const uint8_t*>(d0);
-    it1.from_device = device_;
-    it1.bytes = t->bytes;
-    it1.dev = d1;
-    it1.device = dev1_;
-    it1.count = 0;
-    reads.add(it1);
-
+    add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
+    add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
     m0 = {static_cast<const uint8_t*>(d0), rows, K};
     m1 = {static_cast<const uint8_t*>(d1), rows, K};
     weight_bytes_ += t->bytes;   // per-rank dense byte counter
@@ -224,22 +202,8 @@ bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int
     uint64_t src_off = 0, dst_off = 0;
     for (int64_t sr : sec_rows) {
         const uint64_t hb = (uint64_t) (sr / 2) * rb;
-        core::LoadItem it0;
-        it0.file = file;
-        it0.off = t->offset + src_off;
-        it0.bytes = hb;
-        it0.dev = d0 + dst_off;
-        it0.device = device_;
-        reads.add(it0);
-
-        core::LoadItem it1;
-        it1.file = file;
-        it1.off = t->offset + src_off + hb;
-        it1.bytes = hb;
-        it1.dev = d1 + dst_off;
-        it1.device = dev1_;
-        reads.add(it1);
-
+        add_dev_read(reads, file, t->offset + src_off, hb, d0 + dst_off, device_);
+        add_dev_read(reads, file, t->offset + src_off + hb, hb, d1 + dst_off, dev1_);
         src_off += (uint64_t) sr * rb;
         dst_off += hb;
     }
@@ -270,40 +234,10 @@ bool Mistral5Model::mx8_qkv_tp2(const std::string& name, int64_t q_rows, int64_t
         err = "out of device memory loading " + name;
         return false;
     }
-    // Q shard 0 -> dev0, Q shard 1 -> dev1
-    core::LoadItem q0;
-    q0.file = file;
-    q0.off = t->offset;
-    q0.bytes = q_half_b;
-    q0.dev = d0;
-    q0.device = device_;
-    reads.add(q0);
-
-    core::LoadItem q1;
-    q1.file = file;
-    q1.off = t->offset + q_half_b;
-    q1.bytes = q_half_b;
-    q1.dev = d1;
-    q1.device = dev1_;
-    reads.add(q1);
-
-    // KV rows replicated at offset q_half_b on both ranks
-    core::LoadItem kv0;
-    kv0.file = file;
-    kv0.off = t->offset + (uint64_t) q_rows * rb;
-    kv0.bytes = kv_b;
-    kv0.dev = d0 + q_half_b;
-    kv0.device = device_;
-    reads.add(kv0);
-
-    core::LoadItem kv1;
-    kv1.from = d0 + q_half_b;
-    kv1.from_device = device_;
-    kv1.bytes = kv_b;
-    kv1.dev = d1 + q_half_b;
-    kv1.device = dev1_;
-    kv1.count = 0;
-    reads.add(kv1);
+    add_dev_read(reads, file, t->offset, q_half_b, d0, device_);
+    add_dev_read(reads, file, t->offset + q_half_b, q_half_b, d1, dev1_);
+    add_dev_read(reads, file, t->offset + (uint64_t) q_rows * rb, kv_b, d0 + q_half_b, device_);
+    add_dev_peer(reads, d0 + q_half_b, device_, kv_b, d1 + q_half_b, dev1_);
 
     m0 = {d0, local_rows, K};
     m1 = {d1, local_rows, K};
@@ -899,6 +833,7 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
             return false;
         }
         batch_[r] = std::make_unique<BatchScratch>();
+        bk::moe_plan_warm(pack_.geo.n_expert);
         return batch_init(*batch_[r], local_geo_, 0, ctx_, 1, mtp_, er);
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });

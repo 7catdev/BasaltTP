@@ -76,7 +76,8 @@ struct TpRankPf {
 
 struct TpPrompt {
     TpRankPf rk[2];
-    int32_t* io_h = nullptr;    // portable pinned [2][kMaxChunk]
+    int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * kRows]
+    int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;
     bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG; default false = BF16 AG (3 B/elem)
     bool hold[2] = {false, false};
@@ -331,11 +332,13 @@ bool PromptPath::init_tp2(std::string& err) {
         err = !ok0 ? e0 : e1;
         return false;
     }
-    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) 2 * kMaxChunk * 4, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * kRows) * 4, cudaHostAllocPortable) !=
+        cudaSuccess) {
         tp_->io_h = nullptr;
         err = "cannot pin TP=2 prompt staging";
         return false;
     }
+    tp_->mtp_io_h = tp_->io_h + 2 * kMaxChunk;
     return true;
 }
 
@@ -658,6 +661,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             tp_->io_h[i] = tokens[(size_t) s * R + i];
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
         }
+        int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * kRows;
+        b_io[0] = tokens[(size_t) s * R];
+        b_io[kRows] = (int32_t) (p0 - 1);
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
             const cudaStream_t st = m_.stream(r);
@@ -859,22 +865,16 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 }
                 if (!m_.mtp(rank)) continue;
                 const MtpWeights& mt = *m_.mtp(rank);
-                const int32_t* tk = tokens + (size_t) s * R;
                 if (p0 > 0 && local_mtp_next == p0 - 1) {
                     Work& dw = rank == 0 ? sess.w_ : sess.r1_.w;
                     Drafts& ds = rank == 0 ? sess.ds_ : sess.r1_.ds;
                     cudaMemcpyAsync(ds.w.hn, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
-                    if (!sess.mtp_history_tp2(rank, dw, p0 - 1, 1, tk, ds.w.hn, er)) return false;
+                    if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * kRows, ds.w.hn, er))
+                        return false;
                 }
                 if (nr > 1) {
-                    // Use prompt tensor cores for chunk MTP history (identical to 1-GPU mtp_history).
-                    std::vector<int32_t> tmp((size_t) 2 * w.R, 0);
-                    for (int i = 0; i < nr - 1; ++i) {
-                        tmp[(size_t) i] = tk[i + 1];
-                        tmp[(size_t) (w.R + i)] = (int32_t) (p0 + i);
-                    }
-                    cudaMemcpyAsync(w.io, tmp.data(), tmp.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-                    embed_rows(m_.embedding(), w.io, nr - 1, E, w.xr, st);
+                    // w.io + 1 already holds tk[1..nr-1] and w.io + w.R already holds p0..p0+nr-2 on device!
+                    embed_rows(m_.embedding(), w.io + 1, nr - 1, E, w.xr, st);
                     mtp_concat(w.xr, w.hn, mt.enorm, mt.hnorm, eps, nr - 1, E, w.proj, st);
                     mx8_pf(p, mt.eh, w.proj, nr - 1, w.xf, st);
                     bk::rms_norm_rows(w.xf, mt.attn_norm, nr - 1, E, eps, w.xa, st);

@@ -265,7 +265,7 @@ private:
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
-    bool mtp_history_tp2(int rank, Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -287,11 +287,13 @@ private:
     TpRank1 r1_;
     int32_t* keep_d_[2] = {};                // device [1] per rank: tp_head keep mode (1=greedy, 0=full)
     int32_t* keep_h_ = nullptr;              // portable pinned [1]
+    int32_t* mtp_io_h_ = nullptr;            // portable pinned [2][2 * kRows] for async MTP history staging
     float* r1_logits_host_ = nullptr;        // TpLink::Host only: portable mapped [kRows][r1]
     float* r1_logits_dev0_ = nullptr;
     float* r1_logits_dev1_ = nullptr;
     bool head_full_ = true;                  // Audit H4: false after keep_d=1 until lazily re-gathered
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
+    bool tp_warmed_ = false;                 // true once first TP=2 capture loaded all lazy CUDA modules on both GPUs
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

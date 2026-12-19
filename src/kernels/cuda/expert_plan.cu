@@ -174,6 +174,20 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
 
 }  // namespace
 
+void moe_plan_warm(int n_expert) {
+    if (n_expert <= 256 || n_expert > 512) return;
+    static bool wide[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (wide[dev]) return;
+    const size_t max_smem = (size_t) 512 * (2 * sizeof(unsigned long long) + (2 + 512 / 32) * sizeof(int32_t)) +
+                            (size_t) kPlanMaxPairs * sizeof(int32_t);
+    if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) max_smem) !=
+        cudaSuccess)
+        throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+    wide[dev] = true;
+}
+
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally,
               unsigned long long* rec_blobs, int32_t* rec_n) {
@@ -188,10 +202,7 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
         launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     else {
-        static const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                      (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
-                                                          kPlanMaxPairs * (int) sizeof(int32_t)) == cudaSuccess;
-        if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+        moe_plan_warm(n_expert);
         launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     }

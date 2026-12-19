@@ -83,116 +83,70 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp) {
 }  // namespace
 
 bool Session::init_tp2(std::string& err) {
-    stream_ = m_.stream(0);
-    side_ = m_.side(0);
-    fork_ev_ = m_.fork_ev(0);
-    join_ev_ = m_.join_ev(0);
-    r1_.stream = m_.stream(1);
-    r1_.side = m_.side(1);
-    r1_.fork_ev = m_.fork_ev(1);
-    r1_.join_ev = m_.join_ev(1);
-
-    for (cudaEvent_t& e : stage_ev_)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "cannot create Rank 0 stage event";
-            return false;
-        }
-    bool ev1_ok = true;
-    m_.tp_worker().run([&] {
-        for (cudaEvent_t& e : r1_.stage_ev)
-            ev1_ok = ev1_ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
-    });
-    if (!ev1_ok) {
-        err = "cannot create Rank 1 stage event";
-        return false;
-    }
-
-    w_ = m_.batch(0).solo;
-    r1_.w = m_.batch(1).solo;
+    stream_ = m_.stream(0), side_ = m_.side(0), fork_ev_ = m_.fork_ev(0), join_ev_ = m_.join_ev(0);
+    r1_.stream = m_.stream(1), r1_.side = m_.side(1), r1_.fork_ev = m_.fork_ev(1), r1_.join_ev = m_.join_ev(1);
+    w_ = m_.batch(0).solo, r1_.w = m_.batch(1).solo;
     const bool mtp = m_.mtp(0) != nullptr;
     const auto sizes = tp_cell_sizes(g_, m_.kv_fmt(), mtp);
     const uint64_t fixed_b = tp_fixed_bytes(g_, mtp);
-
-    // Rank 0 KV pool & fixed state (logits_ allocated via cudaMalloc below for P2P accessibility: Audit C1).
-    std::vector<void*> at0;
-    cs_ = pk_.add_cells(sizes, m_.context(), at0, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at0.begin(), at0.end());
-    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-    for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at0[2 * i], (uint8_t*) at0[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at0[2 * caches_.size()], (uint8_t*) at0[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
-    uint8_t* fixed0 = (uint8_t*) pk_.add_fixed(fixed_b, err);
-    if (!fixed0) return false;
-    {
-        TpBump b{fixed0, 0};
-        TpOwn o;
-        lay_tp_own(o, g_, b);
-        if (mtp) {
-            const Drafts& d = m_.batch(0).draft;
-            ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits,
-            ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
-            lay_tp_draft_own(ds_, b);
-        }
-        gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
-        tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
-    }
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     lp_ = m_.batch(0).lp;
 
-    // Audit C1: Rank 0 logits_ via cudaMalloc so Rank 1 P2P writes into logits_ + r0 succeed.
-    bool ok0 = true;
-    logits_ = (float*) alloc((size_t) kRows * (size_t) g_.n_vocab * sizeof(float), ok0);
-    keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
-    if (!ok0) {
-        cudaGetLastError();
-        err = "out of VRAM for Rank 0 TP=2 logits";
-        return false;
-    }
-
-    // Rank 1 KV pool, fixed state, and local [kRows][r1] logits (all on dev1 via TpWorker).
-    bool ok1 = true;
-    std::string e1;
-    m_.tp_worker().run([&] {
-        std::vector<void*> at1;
-        const int64_t cs1 = r1_.pk.add_cells(sizes, m_.context(), at1, e1);
-        if (cs1 == 0) { ok1 = false; return; }
-        r1_.cells = (uint8_t*) *std::min_element(at1.begin(), at1.end());
-        r1_.caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < r1_.caches.size(); ++i)
-            r1_.caches[i] = SdsaCache{(uint8_t*) at1[2 * i], (uint8_t*) at1[2 * i + 1], m_.kv_fmt(), cs1};
-        if (mtp) r1_.mtp_cache = SdsaCache{(uint8_t*) at1[2 * r1_.caches.size()], (uint8_t*) at1[2 * r1_.caches.size() + 1], KvFmt::Bf16, cs1};
-        uint8_t* fixed1 = (uint8_t*) r1_.pk.add_fixed(fixed_b, e1);
-        if (!fixed1) { ok1 = false; return; }
-        TpBump b{fixed1, 0};
+    auto init_kv_fixed = [&](int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
+                             SdsaCache& mtp_cache, Drafts& ds, float*& gs, float*& gs_win, float*& gconv, float*& rec_in,
+                             float*& rec_conv, float*& rec_ab, float*& tap, float*& h_last, int32_t*& pick,
+                             cudaEvent_t (&sev)[kStage], std::string& er) -> bool {
+        for (cudaEvent_t& e : sev)
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { er = "cannot create stage event"; return false; }
+        std::vector<void*> at;
+        cs = pk.add_cells(sizes, m_.context(), at, er);
+        if (cs == 0) return false;
+        cells = (uint8_t*) *std::min_element(at.begin(), at.end());
+        caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+        for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
+        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
+        if (!fixed) return false;
+        TpBump b{fixed, 0};
         TpOwn o;
         lay_tp_own(o, g_, b);
         if (mtp) {
-            const Drafts& d = m_.batch(1).draft;
-            r1_.ds.w = d.w, r1_.ds.hin = d.hin, r1_.ds.cat = d.cat, r1_.ds.x = d.x, r1_.ds.res = d.res,
-            r1_.ds.logits = d.logits, r1_.ds.lp_scr = d.lp_scr, r1_.ds.screen = d.screen;
-            lay_tp_draft_own(r1_.ds, b);
+            const Drafts& d = m_.batch(rank).draft;
+            ds.w = d.w, ds.hin = d.hin, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits,
+            ds.lp_scr = d.lp_scr, ds.screen = d.screen;
+            lay_tp_draft_own(ds, b);
         }
-        r1_.gs = o.gs, r1_.gs_win = o.gs_win, r1_.gconv = o.gconv, r1_.rec_in = o.rec_in, r1_.rec_conv = o.rec_conv,
-        r1_.rec_ab = o.rec_ab;
-        r1_.tap = o.tap, r1_.h_last = o.h_last, r1_.pick = o.pick;
+        gs = o.gs, gs_win = o.gs_win, gconv = o.gconv, rec_in = o.rec_in, rec_conv = o.rec_conv, rec_ab = o.rec_ab;
+        tap = o.tap, h_last = o.h_last, pick = o.pick;
+        return true;
+    };
+
+    // Audit C1: Rank 0 logits_ via cudaMalloc (not VMM PooledKv) so Rank 1 P2P writes into logits_ + r0 succeed.
+    if (!init_kv_fixed(0, pk_, cs_, cells_, caches_, mtp_cache_, ds_, gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_,
+                       tap_, h_last_, pick_, stage_ev_, err))
+        return false;
+    bool ok0 = true;
+    logits_ = (float*) alloc((size_t) kRows * (size_t) g_.n_vocab * sizeof(float), ok0);
+    keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
+    if (!ok0) { cudaGetLastError(); err = "out of VRAM for Rank 0 TP=2 logits"; return false; }
+
+    bool ok1 = true;
+    std::string e1;
+    m_.tp_worker().run([&] {
+        int64_t cs1 = 0;
+        ok1 = init_kv_fixed(1, r1_.pk, cs1, r1_.cells, r1_.caches, r1_.mtp_cache, r1_.ds, r1_.gs, r1_.gs_win, r1_.gconv,
+                            r1_.rec_in, r1_.rec_conv, r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, e1);
+        if (!ok1) return;
         bool mem_ok = true;
         r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) kRows * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
         keep_d_[1] = (int32_t*) core::device_take(r1_.bufs, sizeof(int32_t), mem_ok);
-        if (!mem_ok) {
-            cudaGetLastError();
-            e1 = "out of VRAM for Rank 1 TP=2 logits";
-            ok1 = false;
-        }
+        if (!mem_ok) { cudaGetLastError(); e1 = "out of VRAM for Rank 1 TP=2 logits"; ok1 = false; }
     });
-    if (!ok1) {
-        err = e1;
-        return false;
-    }
+    if (!ok1) { err = e1; return false; }
 
     // Audit M3: ALL shared host staging buffers use cudaHostAllocPortable.
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 36 * 4, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + 4 * kRows) * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "cannot pin TP=2 portable staging";
         return false;
     }
@@ -200,6 +154,7 @@ bool Session::init_tp2(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
     keep_h_ = pick_h_ + 32;
+    mtp_io_h_ = keep_h_ + 4;
     *keep_h_ = 0;
 
     if (mtp) {
@@ -222,21 +177,12 @@ bool Session::init_tp2(std::string& err) {
         }
         pinned_.push_back(r1_logits_host_);
         bool dp1_ok = false;
-        m_.tp_worker().run([&] {
-            dp1_ok = cudaHostGetDevicePointer((void**) &r1_logits_dev1_, r1_logits_host_, 0) == cudaSuccess;
-        });
-        if (!dp1_ok) {
-            err = "cannot get Rank 1 device pointer for host logits staging";
-            return false;
-        }
+        m_.tp_worker().run([&] { dp1_ok = cudaHostGetDevicePointer((void**) &r1_logits_dev1_, r1_logits_host_, 0) == cudaSuccess; });
+        if (!dp1_ok) { err = "cannot get Rank 1 device pointer for host logits staging"; return false; }
     }
 
-    draws_.init(g_.n_vocab, [this](size_t bytes) {
-        bool k = true;
-        return alloc(bytes, k);
-    });
+    draws_.init(g_.n_vocab, [this](size_t bytes) { bool k = true; return alloc(bytes, k); });
     prompt_ = &m_.prompt();
-
     bool s0 = false, s1 = false;
     m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
                             [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
@@ -360,30 +306,21 @@ void Session::kv_trim_tp2(int64_t positions) {
     if (positions == 0) stale_ = false;
 }
 
-bool Session::mtp_history_tp2(int rank, Work& w, int64_t pos0, int rows, const int32_t* next, const float* h,
+bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h,
                               std::string& err) {
     const MtpWeights& mt = *m_.mtp(rank);
     const int E = g_.n_embd;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
-    // Caller stages small decode rows into w.io before run_pair, or passes host `next` for multi-row slices.
-    for (int r0 = 0; r0 < rows; r0 += w.R) {
-        const int n = std::min(w.R, rows - r0);
-        if (next != nullptr) {
-            std::vector<int32_t> tmp((size_t) 2 * w.R, 0);
-            for (int i = 0; i < n; ++i) {
-                tmp[(size_t) i] = next[r0 + i];
-                tmp[(size_t) (w.R + i)] = (int32_t) (pos0 + r0 + i);
-            }
-            cudaMemcpyAsync(w.io, tmp.data(), tmp.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        }
-        embed_rows(m_.embedding(), w.io, n, E, w.xr, st);
-        mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, st);
-        bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, n, st);
-        bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, n, st);
-        bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, st);
-        sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, n, w.io + w.R, true, false);
-    }
+    // Caller pre-fills portable pinned `staged_io` ([2 * w.R]: tokens at 0, positions at w.R) before run_pair.
+    if (staged_io != nullptr)
+        cudaMemcpyAsync(w.io, staged_io, (size_t) 2 * w.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    embed_rows(m_.embedding(), w.io, rows, E, w.xr, st);
+    mtp_concat(w.xr, h, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, st);
+    bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
+    bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
+    bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, st);
+    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("TP=2 mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);
@@ -427,9 +364,26 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;
-    std::vector<int32_t> next;
+    // Stage MTP history tokens/positions into portable pinned mtp_io_h_ before run_pair (zero pageable sync).
+    // Slot 0 holds the optional 1-row bridge at win_pos_ - 1; slot 1 holds the remaining rows from rtap.
+    int32_t* mtp_io0 = mtp_io_h_;
+    int32_t* mtp_io1 = mtp_io_h_ + 2 * kRows;
     if (m_.mtp(0) && from < to) {
-        for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
+        if (from == win_pos_ - 1) {
+            mtp_io0[0] = win_tok_[0];
+            mtp_io0[kRows] = (int32_t) from;
+            for (int64_t i = from + 1; i < to; ++i) {
+                const int idx = (int) (i - (from + 1));
+                mtp_io1[idx] = win_tok_[(size_t) (i + 1 - win_pos_)];
+                mtp_io1[kRows + idx] = (int32_t) i;
+            }
+        } else {
+            for (int64_t i = from; i < to; ++i) {
+                const int idx = (int) (i - from);
+                mtp_io1[idx] = win_tok_[(size_t) (i + 1 - win_pos_)];
+                mtp_io1[kRows + idx] = (int32_t) i;
+            }
+        }
     }
     auto settle_rank = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
@@ -457,10 +411,10 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
                 const float* h = rtap + (size_t) (from - win_pos_) * g_.n_embd;
                 if (from == win_pos_ - 1) {
                     cudaMemcpyAsync(rds.w.hn, rh_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
-                    if (!mtp_history_tp2(rank, rw, from, 1, next.data(), rds.w.hn, er)) return false;
-                    if (to - from > 1 && !mtp_history_tp2(rank, rw, from + 1, (int) (to - from - 1), next.data() + 1, rtap, er))
+                    if (!mtp_history_tp2(rank, rw, 1, mtp_io0, rds.w.hn, er)) return false;
+                    if (to - from > 1 && !mtp_history_tp2(rank, rw, (int) (to - from - 1), mtp_io1, rtap, er))
                         return false;
-                } else if (!mtp_history_tp2(rank, rw, from, (int) (to - from), next.data(), h, er)) {
+                } else if (!mtp_history_tp2(rank, rw, (int) (to - from), mtp_io1, h, er)) {
                     return false;
                 }
             }
@@ -643,12 +597,11 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                                                         : &nb->sdsa.qkv;
             tp_ex->merge_r0(b.moe.layer, rows, w.ids, w.ex_rows, st, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
-        } else if (rank == 1 && tp_ex->off_card()) {
-            tp_ex->mark_done_r1(b.moe.layer, st);
         }
         // Fused latent combine + P2P all-reduce + RMSNorm -> w.latn [rows][LT]
         tp_latent_combine_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
                                          b.moe.lat_norm, eps, w.latn, sync, st);
+        if (rank == 1 && tp_ex->off_card()) tp_ex->mark_done_r1(b.moe.layer, st);
         // K-split lat_up [E][LT/2] reading half of w.latn (stride LT), fused with sh_down in w.upd + P2P all-reduce!
         const int half_lt = LT / 2;
         bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
@@ -699,10 +652,13 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
 
     // Unified control-flow predicate across both ranks (Audit C5).
+    // Capture on the first call (!tp_warmed_, or any decode/full-tail shape) so CUDA resolves lazy module loads while
+    // both GPUs are idle, preventing first-launch module loading from stalling a peer spinning in tp_allreduce.
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
     if (graphs_.count(key) && r1_.graphs.count(key)) mode = Mode::Replay;
-    else if (direct_.insert(key).second || nocapture_.count(key) != 0) mode = Mode::Direct;
+    else if (nocapture_.count(key) != 0 || (tp_warmed_ && head == 0 && rows != kRows && direct_.insert(key).second))
+        mode = Mode::Direct;
 
     // Capture phase separated from launch so a capture failure on either rank never hangs the peer (Audit M9).
     if (mode == Mode::Capture) {
@@ -724,6 +680,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             }
         };
         m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
+        tp_warmed_ = true;
         if (cap0 && cap1) {
             graphs_.emplace(key, std::move(gr0));
             r1_.graphs.emplace(key, std::move(gr1));
@@ -917,7 +874,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
     if (ds_.graphs.count(key) && r1_.ds.graphs.count(key)) mode = Mode::Replay;
-    else if (ds_.direct.insert(key).second) mode = Mode::Direct;
 
     if (mode == Mode::Capture) {
         core::CapturedGraph gr0, gr1;

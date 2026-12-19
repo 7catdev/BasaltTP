@@ -101,6 +101,8 @@ struct TpExpertStore::Impl {
     unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring = nullptr, *h_ring = nullptr;
     uint8_t *d_mask[2] = {}, *h_mask[2] = {};
     cudaEvent_t up_ev[2] = {};          // the last upload has read the staging
+    cudaEvent_t win_ev = nullptr;       // end of the last window on dev0 (doorbell rings done before mutating on_gpu)
+    bool win_armed = false;
     // the windows' choices: device [NL][pairs] on dev0, two pinned host buffers (one being written, one to learn)
     int32_t* d_log = nullptr;
     int32_t* h_log[2] = {};
@@ -146,7 +148,7 @@ struct TpExpertStore::Impl {
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
             for (cudaEvent_t e : done_ev[r])
                 if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {up_ev[r], log_ev[r]})
+            for (cudaEvent_t e : {up_ev[r], log_ev[r], r == 0 ? win_ev : nullptr})
                 if (e) cudaEventDestroy(e);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r], r == 0 ? (void*) d_ring : nullptr,
                             r == 0 ? (void*) d_log : nullptr, r == 0 ? (void*) seq : nullptr})
@@ -207,9 +209,14 @@ struct TpExpertStore::Impl {
     }
 
     // Every table from owner / slot at once (an expert in a slot past its cache's live count goes back to RAM first).
-    void place() {
+    void place(TpWorker& worker) {
+        // Wait for any prior dev0 window's doorbell rings to finish before mutating host on_gpu[] (read by serve()).
+        if (win_armed && win_ev) {
+            on_rank(0, worker, [&] { (void) cudaEventSynchronize(win_ev); });
+            win_armed = false;
+        }
         for (int r = 0; r < 2; ++r)
-            if (up_ev[r]) cudaEventSynchronize(up_ev[r]);
+            if (up_ev[r]) on_rank(r, worker, [&] { (void) cudaEventSynchronize(up_ev[r]); });
         for (size_t idx = 0; idx < tab_n(); ++idx) {
             int o = owner[idx];
             if (o != kCpu && !live(o, slot[idx])) evict((int) (idx / NE), (int) (idx % NE)), o = kCpu;
@@ -243,7 +250,7 @@ struct TpExpertStore::Impl {
 
     bool ready(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, bool force) {
         if (!dirty && !force) return true;
-        place();
+        place(worker);
         return upload(st0, st1, worker, err);
     }
 
@@ -635,7 +642,7 @@ struct TpExpertStore::Impl {
                     cuda_ok(cudaMalloc(&d_log, lb), "choice log", e[0]) && cuda_ok(cudaMemset(d_log, 0xff, lb), "choice log", e[0]) &&
                     cuda_ok(cudaMalloc(&seq, sizeof(uint32_t)), "bell sequence", e[0]) &&
                     cuda_ok(cudaMemset(seq, 0, sizeof(uint32_t)), "bell sequence", e[0]);
-            for (cudaEvent_t* ev : {&log_ev[0], &log_ev[1]})
+            for (cudaEvent_t* ev : {&log_ev[0], &log_ev[1], &win_ev})
                 ok[0] = ok[0] && cuda_ok(cudaEventCreateWithFlags(ev, cudaEventDisableTiming), "event", e[0]);
         });
         for (int r = 0; r < 2; ++r)
@@ -751,7 +758,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
             }
     }
     if (!p.fill(worker, filled, err)) return false;
-    p.place();
+    p.place(worker);
     if (!p.upload(nullptr, nullptr, worker, err)) return false;
     bool synced[2] = {true, true};
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
@@ -828,6 +835,8 @@ void TpExpertStore::end_window_r0(int rows, cudaStream_t st0) {
     p.log_on[b] = p.on_gpu;
     cudaError_t ce = cudaMemcpyAsync(p.h_log[b], p.d_log, (size_t) p.NL * p.pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, st0);
     if (ce == cudaSuccess) ce = record(p.log_ev[b], st0);
+    if (ce == cudaSuccess) ce = record(p.win_ev, st0);
+    if (ce == cudaSuccess) p.win_armed = true;
     if (ce != cudaSuccess) p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
 }
 
