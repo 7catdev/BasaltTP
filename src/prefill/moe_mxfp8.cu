@@ -33,9 +33,10 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 // low and high nibbles of the same 4 bytes, each moved into place by a shift and a mask.
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
-constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
-constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage + kB4Stage);   // 51200 B
+constexpr int kB4RowStride = 80;                         // 16B-aligned staging per MXFP4 row (covers pad <= 12 + 68)
+constexpr int kB4Stage = kBR * kB4RowStride;             // 10240 B
+constexpr int kNS4 = 3;                                  // 3-stage cp.async pipeline for W4
+constexpr int kSmemBytes4 = kNS4 * (kAStage + kB4Stage); // 81408 B (< 99 KiB)
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -254,10 +255,11 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         cp_async4(as + kACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
     if constexpr (W4) {
-        for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
-            const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
-            cp_async4(bs + row * kB4Row + 4 * w,
-                      w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row + 4 * w);
+        for (int i = threadIdx.x; i < kBR * 5; i += kThreads) {
+            const int row = i / 5, part = i - row * 5;
+            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row;
+            const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
+            cp_async16(bs + row * kB4RowStride + part * 16, src_al + part * 16);
         }
     } else {
         for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
@@ -274,7 +276,19 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBT];
 
-    const int y = blockIdx.y;
+    int rb = (int) blockIdx.x, y = (int) blockIdx.y;
+    if (a.n == 1) {
+        // 2D L2-friendly CTA swizzle for dense single-matrix GEMMs: keep an 8-tile N strip resident in L2 across M.
+        constexpr int kSwizzleN = 8;
+        const int gx = (int) gridDim.x, gy = (int) gridDim.y;
+        const int lin = y * gx + rb;
+        const int strip_blocks = kSwizzleN * gy;
+        const int strip = lin / strip_blocks;
+        const int rem = lin - strip * strip_blocks;
+        const int w = min(kSwizzleN, gx - strip * kSwizzleN);
+        y = rem / w;
+        rb = strip * kSwizzleN + (rem - y * w);
+    }
     if (y >= a.blk_off[a.n]) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
@@ -283,7 +297,6 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     }
     const int j = lo;
     const int tp = y - a.blk_off[lo];
-    const int rb = blockIdx.x;
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * kBT;
     if (first >= cnt) return;
@@ -312,7 +325,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     for (int r = 0; r < 4; ++r) {
         const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
         const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = W4 ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
     float acc[4][4][4] = {};
@@ -346,18 +359,18 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
             unsigned sfb[4];
             const uint8_t* bp[4];
-            const unsigned kt_pad = W4 ? 0u : (unsigned) (kt * kBlockBytes);
+            const unsigned kt_pad = (unsigned) (kt * (W4 ? kB4Row : kBlockBytes));
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
                 unsigned v;
                 if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
-                    const uint8_t* p = bs + sr * kB4Row;
+                    const uint8_t* p = bs + sr * kB4RowStride + pad;
                     bp[r] = p;
                     v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
                         (unsigned) p[3 * kB4Block] << 24;
                 } else {
-                    const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
                     const uint8_t* p = bs + sr * kBRowStride + pad;
                     bp[r] = p + 4;
                     v = *reinterpret_cast<const uint32_t*>(p);
@@ -440,7 +453,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         // A warp's 32 columns of a row are one MXFP8 block, spread over the 4 lanes of its group (8 values each):
         // the block's amax over those lanes, then each lane's codes, and lane 0 of the group the scale (the same
         // codes and scale as relu2 followed by quantize_tokens).
-        const float cap = a.relu2_cap;
+        const float cap = a.relu2_cap, inv_cap = 1.0f / cap;
         const int64_t F = (int64_t) gridDim.x * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
 #pragma unroll
@@ -455,7 +468,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
+                        const float c = fmaxf(cap * fast_tanh(acc[mt][r][2 * h + e] * inv_cap), 0.0f);
                         v[2 * r + e] = c * c;
                         amax = fmaxf(amax, v[2 * r + e]);
                     }
