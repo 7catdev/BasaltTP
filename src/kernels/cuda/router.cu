@@ -592,9 +592,6 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     else if (a.n_expert == 256)
         launch_pdl(router_select_warp_kernel<256>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
-    else if (a.n_expert == 512)
-        launch_pdl(router_select_warp_kernel<512>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);

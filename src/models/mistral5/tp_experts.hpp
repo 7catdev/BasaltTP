@@ -126,6 +126,11 @@ public:
     ///    done_ev[0][l] on dev0 and done_ev[1][l] on dev1 (via `worker`).
     void issue_copies(TpWorker& worker);
 
+    /// 5b. Called right after `draft_begin_tp2` launches the MTP draft chain (while both GPUs execute layer 28):
+    ///     rebuilds dirty main-layer (0..n_moe-1) host tables on CPU and uploads them on `copy_st[0/1]` behind
+    ///     in-flight promotion copies, eliminating CPU & table-H2D stalls before the next verify window.
+    bool prepare_behind_draft(TpWorker& worker, std::string& err);
+
     /// 6. Recorded at end of Rank 0 window (before sync): copies choice log D2H for next window's issue_copies.
     void end_window_r0(int rows, cudaStream_t st0);
 

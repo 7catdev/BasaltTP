@@ -260,6 +260,7 @@ private:
         int32_t* pick = nullptr;
         Drafts ds;
         std::map<uint64_t, core::CapturedGraph> graphs;
+        std::map<uint64_t, core::CapturedGraph> settle_graphs;
     };
     bool init_tp2(std::string& err);
     void destroy_tp2();
@@ -300,6 +301,8 @@ private:
     bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
     bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools
+    std::map<uint64_t, core::CapturedGraph> settle_graphs_;
+    std::set<uint64_t> settle_nocapture_;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

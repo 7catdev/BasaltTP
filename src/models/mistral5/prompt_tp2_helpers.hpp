@@ -49,6 +49,7 @@ struct TpRankPf {
     int plan_rows = 0;
     void* xq = nullptr;
     uint16_t* xb = nullptr;
+    uint16_t* xb_slice = nullptr;   // 1-slice BF16 staging [kSliceMaxRows][E] for fused stream_step -> gdp.ab
     void* xq_lat = nullptr;
     const void** up_ptrs = nullptr;
     const void** dn_ptrs = nullptr;
@@ -137,6 +138,9 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.ids_mine = (int32_t*) a((size_t) P * 4);
     p.pf_mask = (uint8_t*) a((size_t) g.n_moe * g.n_expert);
     p.xb = (uint16_t*) a((size_t) R * g.n_embd * 2);
+    // 1-slice BF16 buffer (max slice rows = (R + 1) / 2, capped at 4096) for fused stream_step -> preab_slice.
+    const int64_t sl_cap = std::min<int64_t>(R, 4096);
+    p.xb_slice = (uint16_t*) a((size_t) sl_cap * g.n_embd * 2);
     p.blas_ws = a(kBlasWorkspace);
 }
 
@@ -237,7 +241,11 @@ inline void gemm_xb_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K,
 }
 
 inline void bf16_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y,
-                    int64_t ld_y, cudaStream_t st, int64_t ldx = 0) {
+                    int64_t ld_y, cudaStream_t st, int64_t ldx = 0, const uint16_t* x_bf16 = nullptr) {
+    if (x_bf16) {
+        gemm_xb_pf(p, w, n_out, K, rows, y, ld_y, false, st, x_bf16);
+        return;
+    }
     if (ldx <= 0) ldx = K;
     if (ldx == K) bk::f32_to_bf16_bulk(x, p.xb, (int64_t) rows * K, st);
     else f32_to_bf16_strided(x, ldx, p.xb, rows, K, st);
@@ -246,13 +254,14 @@ inline void bf16_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, co
 
 inline void route_pf(const Geometry& g, TpRankPf& p, const float* x, int rows, const uint16_t* router,
                      const float* bias, const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
-                     float* rw, float* lat, cudaStream_t st) {
+                     float* rw, float* lat, cudaStream_t st, uint16_t* x_bf16_mut = nullptr) {
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
-    bk::f32_to_bf16_bulk(x, p.xb, n, st);
-    gemm_xb_pf(p, lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
-    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, p.xb, n, st);
-    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
+    uint16_t* xb = x_bf16_mut ? x_bf16_mut : p.xb;
+    if (!x_bf16_mut) bk::f32_to_bf16_bulk(x, xb, n, st);
+    gemm_xb_pf(p, lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st, xb);
+    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, false, st, xb);
+    bf16_lo(x, xb, n, st);
+    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, true, st, xb);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
@@ -290,15 +299,41 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
 }
 
 template <class Produce, class Between, class OnSlice>
-bool sliced_ar_step(const float* in_f32, float* scratch_xln, float* tmp_f32, float* streams,
+bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_xln, float* tmp_f32, float* streams,
                     const float* write, const float* retain, float max_forget, const StreamRead* reads, int n_reads,
-                    float eps, int rows, int E, bool f32_ag, const bk::TpSync& sync, cudaStream_t st,
-                    Produce&& produce, Between&& between, OnSlice&& on_slice) {
-    auto slice_reads = [&](int r0, StreamRead (&sr)[2]) {
-        for (int j = 0; j < n_reads; ++j) { sr[j] = reads[j]; sr[j].out = reads[j].out + (size_t) r0 * E; }
+                    float eps, int rows, int E, bool f32_ag, bool fp8_ag, const bk::TpSync& sync, cudaStream_t st,
+                    Produce&& produce, Between&& between, OnSlice&& on_slice, const uint16_t* slice_bf16_base = nullptr) {
+    auto slice_reads = [&](int r0, int sn, StreamRead (&sr)[2]) {
+        for (int j = 0; j < n_reads; ++j) {
+            sr[j] = reads[j];
+            sr[j].out = reads[j].out ? reads[j].out + (size_t) r0 * E : nullptr;
+            if (reads[j].out_bf16) {
+                // If out_bf16 points to the 1-slice buffer (slice_bf16_base), keep offset 0 when sn <= 4096; else offset by r0.
+                if (slice_bf16_base && reads[j].out_bf16 == slice_bf16_base)
+                    sr[j].out_bf16 = sn <= 4096 ? reads[j].out_bf16 : nullptr;
+                else
+                    sr[j].out_bf16 = reads[j].out_bf16 + (size_t) r0 * E;
+            }
+        }
     };
-    if (!f32_ag && bk::tp_sliced_bf16_fits(sync, rows, E)) {
-        bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(in_f32, rows, E, sync, st, std::forward<Produce>(produce));
+    if (fp8_ag && !f32_ag && bk::tp_sliced_fp8_fits(sync, rows, E)) {
+        bk::TpSlicedFp8 sl = bk::tp_sliced_begin_fp8(in_f32, rows, E, sync, st, std::forward<Produce>(produce), in_f32_2);
+        between();
+        for (int s = 0; s < sl.slices; ++s) {
+            int r0 = 0, sn = 0;
+            bk::tp_sliced_fp8_rows(sl, s, r0, sn);
+            const uint8_t *lc = nullptr, *ls = nullptr, *hc = nullptr, *hs = nullptr;
+            bk::tp_sliced_slice_fp8(sl, s, sync, st, lc, ls, hc, hs);
+            StreamRead sr[2];
+            slice_reads(r0, sn, sr);
+            stream_step_fp8_halves(streams + (size_t) r0 * kStreams * E, lc, ls, hc, hs, write, retain, max_forget, sr,
+                                   n_reads, eps, sn, E, st);
+            on_slice(r0, sn);
+        }
+        bk::tp_sliced_end_fp8(sl, sync, st);
+        return true;
+    } else if (!f32_ag && bk::tp_sliced_bf16_fits(sync, rows, E)) {
+        bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(in_f32, rows, E, sync, st, std::forward<Produce>(produce), in_f32_2);
         between();
         for (int s = 0; s < sl.slices; ++s) {
             int r0 = 0, sn = 0;
@@ -306,7 +341,7 @@ bool sliced_ar_step(const float* in_f32, float* scratch_xln, float* tmp_f32, flo
             const uint16_t *lo = nullptr, *hi = nullptr;
             bk::tp_sliced_slice_bf16(sl, s, sync, st, lo, hi);
             StreamRead sr[2];
-            slice_reads(r0, sr);
+            slice_reads(r0, sn, sr);
             stream_step_bf16_halves(streams + (size_t) r0 * kStreams * E, lo, hi, write, retain, max_forget, sr,
                                     n_reads, eps, sn, E, st);
             on_slice(r0, sn);
@@ -314,29 +349,39 @@ bool sliced_ar_step(const float* in_f32, float* scratch_xln, float* tmp_f32, flo
         bk::tp_sliced_end_bf16(sl, sync, st);
         return true;
     } else if (f32_ag) {
-        bk::TpSlicedF32 sl = bk::tp_sliced_begin_f32(in_f32, scratch_xln, rows, E, sync, st, std::forward<Produce>(produce));
+        auto prod_wrap = [&](int r0, int sn) {
+            produce(r0, sn);
+            if (in_f32_2) add(in_f32 + (size_t) r0 * E, in_f32_2 + (size_t) r0 * E,
+                              const_cast<float*>(in_f32) + (size_t) r0 * E, (int64_t) sn * E, st);
+        };
+        bk::TpSlicedF32 sl = bk::tp_sliced_begin_f32(in_f32, scratch_xln, rows, E, sync, st, prod_wrap);
         between();
         for (int s = 0; s < sl.slices; ++s) {
             int r0 = 0, sn = 0;
             bk::tp_sliced_f32_rows(sl, s, r0, sn);
             const float* o32 = bk::tp_sliced_slice_f32(sl, s, sync, st);
             StreamRead sr[2];
-            slice_reads(r0, sr);
+            slice_reads(r0, sn, sr);
             stream_step(streams + (size_t) r0 * kStreams * E, o32, nullptr, write, retain, max_forget, sr, n_reads,
                         eps, sn, E, st);
         }
         bk::tp_sliced_end_f32(sl, sync, st);
         return false;
     } else {
+        auto prod_wrap = [&](int r0, int sn) {
+            produce(r0, sn);
+            if (in_f32_2) add(in_f32 + (size_t) r0 * E, in_f32_2 + (size_t) r0 * E,
+                              const_cast<float*>(in_f32) + (size_t) r0 * E, (int64_t) sn * E, st);
+        };
         uint16_t* out16 = reinterpret_cast<uint16_t*>(scratch_xln);
-        bk::TpSliced sl = bk::tp_sliced_begin(in_f32, out16, rows, E, sync, st, std::forward<Produce>(produce));
+        bk::TpSliced sl = bk::tp_sliced_begin(in_f32, out16, rows, E, sync, st, prod_wrap);
         for (int s = 0; s < sl.slices; ++s) {
             int r0 = 0, sn = 0;
             bk::tp_sliced_rows(sl, s, r0, sn);
             const uint16_t* s16 = bk::tp_sliced_slice(sl, s, sync, st);
             bf16_to_f32_bulk(s16, tmp_f32 + (size_t) r0 * E, (int64_t) sn * E, st);
             StreamRead sr[2];
-            slice_reads(r0, sr);
+            slice_reads(r0, sn, sr);
             stream_step(streams + (size_t) r0 * kStreams * E, tmp_f32 + (size_t) r0 * E, nullptr, write, retain,
                         max_forget, sr, n_reads, eps, sn, E, st);
         }
