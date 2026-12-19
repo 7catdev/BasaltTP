@@ -64,10 +64,11 @@ public:
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
-    /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
-    /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
-    /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
+    /// A pass: up to pass_cap() chunks (chunk s holds up to pass_rows(s) rows), each with its own streams and rows (use),
+    /// run block by block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in
+    /// once a pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
+    int pass_rows(int s) const { return pass_rows_[(size_t) s]; }
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
@@ -98,7 +99,10 @@ public:
     const void* lat_planes() const { return xq_lat_; }
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    bool has_peer_sum(int l) const { return (size_t) l < layer_peer_.size() && layer_peer_[(size_t) l] >= 0; }
+    const int32_t* ids_main() const { return ids_main_; }
+    const float* peer_sum() const { return peer_sum_; }
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -158,6 +162,7 @@ private:
     static constexpr int kMaxPass = 64;
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
+    std::vector<int> pass_rows_;
     bool hold_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
@@ -166,6 +171,31 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // Peer-resident prefill: each second card with verified P2P runs its own resident experts in parallel with the main card,
+    // writing its disjoint (row, slot) outputs straight into the main card's `out` over P2P (0-ULP identical, zero weight copies).
+    struct PeerRun {
+        int dev = -1;
+        int max_rows = 0;               // rows per peer mini-batch (0: inactive, falls back to staging)
+        cudaEvent_t done = nullptr;     // on peer device
+        void* xq_lat = nullptr;         // MXFP8 latent planes [max_rows][n_latent] on peer
+        int32_t* ids = nullptr;         // [max_rows * n_used] on peer
+        float* rw = nullptr;            // [max_rows * n_used] on peer
+        float* ex_rows = nullptr;       // [max_rows * n_used][n_latent] local HBM on peer
+        float* sum = nullptr;           // [max_rows][n_latent] local reduced weighted sum on peer
+        ExpertBufs eb;                  // on peer, sized for max_rows * n_used pairs
+        const void** up_ptrs = nullptr; // [n_moe * n_expert] on peer
+        const void** dn_ptrs = nullptr; // [n_moe * n_expert] on peer
+        std::vector<void*> bufs;
+    };
+    void open_peers(int rows);
+    void free_peers();
+    std::vector<PeerRun> peer_runs_;    // [peers.size()]
+    cudaEvent_t peer_ready_ = nullptr;  // on main device
+    int32_t* ids_main_ = nullptr;       // on main device [rows_ * n_used]
+    int32_t* ids_peer_ = nullptr;       // on main device [rows_ * n_used]
+    float* peer_sum_ = nullptr;         // on main device [rows_][n_latent]
+    uint8_t* peer_mask_ = nullptr;      // on main device [n_moe * n_expert]
+    std::vector<int> layer_peer_;       // [n_moe] active peer card index for layer l, or -1
 };
 
 }  // namespace basalt::models::mistral5

@@ -26,12 +26,19 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
     }
-    // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
-    // chunk's rows, states and caches go as they would one chunk after the other
+    // a pass of S chunks (chunk s up to pass_rows(s) rows, at most R), run block by block so that each layer's staged
+    // experts serve every chunk of it; a chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
+    int S = 0, cap_rows = 0;
+    while (S < prompt_->pass_cap() && cap_rows < rows) {
+        const int take = std::min(R, rows - cap_rows);
+        if (S > 0 && take > prompt_->pass_rows(S)) break;
+        cap_rows += take;
+        ++S;
+    }
+    if (S == 0) S = 1;
     if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
-    rows = std::min(rows, S * R);
+    rows = std::min(rows, std::min(cap_rows, S * R));
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
@@ -112,7 +119,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        int n = std::min(PromptPath::kMaxChunk, r.n_tokens - t0);
+        int n = r.n_tokens - t0;
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -195,7 +202,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
-        int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
+        int n = n_rows - t0;
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};

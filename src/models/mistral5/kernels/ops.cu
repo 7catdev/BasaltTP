@@ -103,6 +103,16 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
         y[i] = a[i] + b[i];
 }
 
+__global__ void split_peer_ids_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ on_peer,
+                                      int32_t* __restrict__ ids_main, int32_t* __restrict__ ids_peer, int n) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    const bool p = e >= 0 && on_peer[e] != 0;
+    ids_main[i] = p ? -1 : e;
+    ids_peer[i] = p ? e : -1;
+}
+
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
@@ -136,6 +146,55 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+}
+
+__global__ void __launch_bounds__(kThreads) latent_combine_peer_kernel(
+    const float* __restrict__ e, const float* __restrict__ w, const int32_t* __restrict__ ids_main,
+    const float* __restrict__ peer_sum, int k, int width, const float* __restrict__ norm, float eps, float* __restrict__ out) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    float wj[kMaxSlots];
+    int32_t idj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) {
+        const bool ok = j < k;
+        idj[j] = ok ? ids_main[(size_t) r * k + j] : -1;
+        wj[j] = (ok && idj[j] >= 0) ? w[(size_t) r * k + j] : 0.f;
+    }
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v = peer_sum[(size_t) r * width + i];
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k && idj[j] >= 0) v += wj[j] * e[((size_t) r * k + j) * width + i];
+        o[i] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+}
+
+__global__ void __launch_bounds__(kThreads) latent_peer_sum_kernel(
+    const float* __restrict__ e, const float* __restrict__ w, const int32_t* __restrict__ ids_peer,
+    int k, int width, float* __restrict__ out) {
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    float wj[kMaxSlots];
+    int32_t idj[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) {
+        const bool ok = j < k;
+        idj[j] = ok ? ids_peer[(size_t) r * k + j] : -1;
+        wj[j] = (ok && idj[j] >= 0) ? w[(size_t) r * k + j] : 0.f;
+    }
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k && idj[j] >= 0) v += wj[j] * e[((size_t) r * k + j) * width + i];
+        o[i] = v;
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -745,6 +804,29 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
         eps, out);
     check("latent_combine");
+}
+
+void latent_combine_peer(const float* e, const float* w, const int32_t* ids_main, const float* peer_sum, int rows, int k,
+                         int width, const float* norm, float eps, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine_peer: more than 16 slots a row");
+    bk::launch_pdl(latent_combine_peer_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, ids_main, peer_sum,
+                   k, width, norm, eps, out);
+    check("latent_combine_peer");
+}
+
+void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
+                     void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_peer_sum: more than 16 slots a row");
+    latent_peer_sum_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, w, ids_peer, k, width, out);
+    check("latent_peer_sum");
+}
+
+void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n, void* stream) {
+    if (n <= 0) return;
+    split_peer_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, on_peer, ids_main, ids_peer, n);
+    check("split_peer_ids");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

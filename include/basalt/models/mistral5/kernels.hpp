@@ -56,6 +56,15 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Same as latent_combine, skipping pairs where ids_main[r * k + j] < 0 and adding peer_sum[r] before RMSNorm.
+void latent_combine_peer(const float* e, const float* w, const int32_t* ids_main, const float* peer_sum, int rows, int k,
+                         int width, const float* norm, float eps, float* out, void* stream);
+/// Peer card weighted latent sum: out[r] = sum_{j: ids_peer[r * k + j] >= 0} w[r][j] * e[r * k + j].
+void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
+                     void* stream);
+/// Split routed expert ids [n] by on_peer [n_expert] (0 = main card, non-zero = peer card): ids_main holds main ids (-1
+/// for peer), ids_peer holds peer ids (-1 for main).
+void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for

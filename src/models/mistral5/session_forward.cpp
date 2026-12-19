@@ -248,7 +248,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        prompt_->experts(mw.layer, w.ids, w.rw, rows, w.ex_rows, stream_);
     } else {
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
         bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
@@ -264,7 +264,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (prompt_rows(rows) && prompt_->has_peer_sum(mw.layer))
+        latent_combine_peer(w.ex_rows, w.rw, prompt_->ids_main(), prompt_->peer_sum(), rows, k, LT, mw.lat_norm, g_.rms_eps,
+                            w.latn, stream_);
+    else
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
@@ -382,7 +386,6 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
