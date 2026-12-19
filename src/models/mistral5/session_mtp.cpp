@@ -162,12 +162,12 @@ void Session::draft_chain(int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
+        // ring the peer doorbell BEFORE attention (CUDA graphs ignore stream priority), then overlap local experts beside attention
+        moe_route_ring(w, mt.moe, w.xr, 1, false);
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_local(w, mt.moe, 1);
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);

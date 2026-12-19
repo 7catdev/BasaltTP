@@ -361,7 +361,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = std::min(req.spec - 1, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;

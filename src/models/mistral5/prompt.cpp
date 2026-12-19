@@ -230,7 +230,7 @@ void PromptPath::open_peers(int rows) {
             cudaGetLastError();
             continue;
         }
-        constexpr uint64_t kPeerMargin = 96 * kMiB;
+        constexpr uint64_t kPeerMargin = 48 * kMiB;
         const uint64_t pavail = pfree > kPeerMargin ? pfree - kPeerMargin : 0;
         const auto peer_need = [&](int r) -> uint64_t {
             const int64_t P = (int64_t) r * g.n_used;
