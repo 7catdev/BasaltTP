@@ -29,6 +29,43 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
+        if (m_.tp2()) {
+            const bool want_greedy_only =
+                want && !(last && r.logits) && draws_.bias() == nullptr &&
+                (r.history == nullptr || r.history_len == 0) &&
+                (r.sampling == nullptr ||
+                 ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f &&
+                  r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
+                  r.sampling->top_ids == nullptr &&
+                  (r.sampling->penalty_last_n == 0 ||
+                   (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
+                    r.sampling->penalty_present == 0.0f))));
+            const int keep_mode = want_greedy_only ? 1 : 0;
+            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err))
+                return {model::Status::Error, "mistral5: " + err};
+            hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            head_rows_ = head;
+            if (!want) continue;
+            const int32_t* p = nullptr;
+            if (last_tp_greedy_) {
+                if (cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                    return {model::Status::Error, "mistral5: the pick failed"};
+                p = pick_h_;
+            } else {
+                p = draw(r, t0, head, stream_, err);
+            }
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the pick failed"};
+            if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
+            if (last && r.next_token) *r.next_token = p[head - 1];
+            if (last && r.logits) {
+                if (!ensure_full_logits_tp2(err)) return {model::Status::Error, "mistral5: " + err};
+                if (core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+                                      cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return {model::Status::Error, "mistral5: copying the logits failed"};
+            }
+            continue;
+        }
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
@@ -43,6 +80,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    if (m_.tp2()) {
+        bool ok1 = false;
+        m_.tp_worker().run([&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
+        if (!ok1 || m_.tp_timed_out_any()) {
+            std::string re;
+            (void) m_.tp_recover_all(2000, re);
+            return {model::Status::Error, "mistral5: TP=2 window sync failed" + (re.empty() ? "" : ": " + re)};
+        }
+    }
     stale_ = false;
     return {};
 }
@@ -56,6 +102,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    if (m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
@@ -66,6 +113,10 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    if (m_.tp2()) {
+        std::string e;
+        if (!ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
+    }
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
@@ -75,6 +126,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    if (m_.tp2()) {
+        std::string e;
+        if (!ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
+    }
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
@@ -86,17 +141,23 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
+    if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
     core::ExpertTier* t = m_.tier();
     return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
+    if (m_.tp2()) {
+        const TpExpertStore* t = m_.tp_experts();
+        return {t->hits(), t->lookups(), t->offloaded(), 0};
+    }
     const core::ExpertTier* t = m_.tier();
     if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
+    if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
 }
@@ -104,6 +165,7 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
     core::ExpertTier* t = m_.tier();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};

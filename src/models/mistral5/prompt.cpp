@@ -37,6 +37,10 @@ static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
+    if (m_.tp2()) {
+        destroy_tp2();
+        return;
+    }
     if (copy_) cudaStreamSynchronize(copy_);
     free_all();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, peer_ready_})
@@ -114,6 +118,7 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
+    if (m_.tp2()) return init_tp2(err);
     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
@@ -517,6 +522,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
+    if (m_.tp2()) return end_tp2(err);
     if (!began_) return true;
     began_ = false;
     cudaStreamSynchronize(st);
@@ -676,9 +682,11 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
-                      cudaStream_t st) {
+                      cudaStream_t st, int64_t ldx) {
+    if (ldx <= 0) ldx = K;
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
-    bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    if (ldx == K) bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    else f32_to_bf16_strided(x, ldx, xb_, rows, K, st);
     gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
 }
 

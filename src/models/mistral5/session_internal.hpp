@@ -114,7 +114,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -215,7 +215,7 @@ private:
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, int64_t ldx = 0);
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -242,8 +242,56 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
 
+    // session_tp2.cpp
+    struct TpRank1 {
+        cudaStream_t stream = nullptr, side = nullptr;
+        cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+        cudaEvent_t stage_ev[kStage] = {};
+        std::vector<void*> bufs;
+        Work w;
+        core::PooledKv pk;
+        uint8_t* cells = nullptr;
+        std::vector<SdsaCache> caches;
+        SdsaCache mtp_cache;
+        float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
+        float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
+        float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
+        int32_t* pick = nullptr;
+        Drafts ds;
+        std::map<uint64_t, core::CapturedGraph> graphs;
+    };
+    bool init_tp2(std::string& err);
+    void destroy_tp2();
+    bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
+    void kv_trim_tp2(int64_t positions);
+    bool settle_tp2(int64_t pos, std::string& err);
+    bool mtp_history_tp2(int rank, Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err);
+    void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
+                       const int32_t* pos, bool keys_only, bool xq = false);
+    void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false);
+    void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    bool ensure_full_logits_tp2(std::string& err);
+    model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
+    model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
+    void draft_chain_tp2(int rank, int n, int64_t keys);
+    bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
+
     Mistral5Model& m_;
     const Geometry& g_;
+    TpRank1 r1_;
+    int32_t* keep_d_[2] = {};                // device [1] per rank: tp_head keep mode (1=greedy, 0=full)
+    int32_t* keep_h_ = nullptr;              // portable pinned [1]
+    float* r1_logits_host_ = nullptr;        // TpLink::Host only: portable mapped [kRows][r1]
+    float* r1_logits_dev0_ = nullptr;
+    float* r1_logits_dev1_ = nullptr;
+    bool head_full_ = true;                  // Audit H4: false after keep_d=1 until lazily re-gathered
+    bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge

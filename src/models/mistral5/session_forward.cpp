@@ -108,12 +108,14 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
-void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
+void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                   int64_t ldx) {
+    if (ldx <= 0) ldx = K;
     if (prompt_rows(rows)) {
-        prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
+        prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_, ldx);
         return;
     }
-    bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
+    bk::bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ld_y, K, n_out, rows, stream_);
 }
 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its

@@ -28,6 +28,7 @@ namespace basalt::models::mistral5 {
 
 class Session;
 struct Work;
+struct TpPrompt;
 
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
@@ -88,7 +89,9 @@ public:
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    /// `ldx` (0: K) allows strided FP32 inputs (e.g. K-split lat_up).
+    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st,
+              int64_t ldx = 0);
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
@@ -106,6 +109,14 @@ public:
     const int32_t* ids_main() const { return ids_main_; }
     const float* peer_sum() const { return peer_sum_; }
 
+    // TP=2 prefill (prompt_tp2.cpp)
+    bool init_tp2(std::string& err);
+    void destroy_tp2();
+    bool begin_tp2(int rows, bool& windows, std::string& err);
+    bool end_tp2(std::string& err);
+    bool run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
+                      const std::function<bool()>& stop_fn, bool& windows, std::string& err);
+
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
@@ -119,6 +130,7 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    TpPrompt* tp_ = nullptr;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]

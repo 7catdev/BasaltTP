@@ -96,14 +96,14 @@ struct Own {
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, A&& a) {
+void lay_own(Own& o, const Geometry& g, A&& a, bool skip_logits = false) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
-    o.logits = f((int64_t) kRows * g.n_vocab);
+    o.logits = skip_logits ? nullptr : f((int64_t) kRows * g.n_vocab);
     o.tap = f(kRows * E), o.h_last = f(E);
     o.pick = (int32_t*) a(4 * 32);
 }
@@ -137,10 +137,10 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, bool skip_logits = false) {
     Bump b;
     Own o;
-    lay_own(o, g, b);
+    lay_own(o, g, b, skip_logits);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -176,8 +176,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp) {
-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, bool skip_logits) {
+    return fixed_bytes(g, mtp, skip_logits) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -283,23 +283,27 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream_[0], cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_[0], cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
-    if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
+    if (cudaEventCreateWithFlags(&fork_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&join_ev_[0], cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create an event";
         return false;
     }
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
-    batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+    batch_[0] = std::make_unique<BatchScratch>();
+    return batch_init(*batch_[0], geo(), batch_rows_, ctx_, slots_, mtp_, err);
 }
 
 Session::~Session() {
+    if (m_.tp2()) {
+        destroy_tp2();
+        return;
+    }
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
@@ -313,6 +317,7 @@ Session::~Session() {
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 bool Session::init(std::string& err) {
+    if (m_.tp2()) return init_tp2(err);
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
     for (cudaEvent_t& e : stage_ev_)
@@ -383,6 +388,7 @@ int64_t Session::keys_of(int64_t last) const {
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
+    if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;

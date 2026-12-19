@@ -19,6 +19,7 @@ constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's ce
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+    if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
@@ -102,6 +103,10 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 void Session::kv_trim(int64_t positions) {
+    if (m_.tp2()) {
+        kv_trim_tp2(positions);
+        return;
+    }
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
@@ -123,7 +128,8 @@ std::string Session::kv_pool_line() const {
 // kept rows.
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    return m_.tp2() ? (4 + 2 * one) : one;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -135,20 +141,32 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
+    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+    st.regions.push_back({gconv_, conv});
     if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
     st.stream = stream_;
+    if (m_.tp2()) {
+        st.head = {'T', 'P', '2', 1};
+        st.peer_regions.push_back({r1_.gs, gs_floats_ * 4});
+        st.peer_regions.push_back({r1_.gconv, conv});
+        if (m_.mtp()) st.peer_regions.push_back({r1_.h_last, (size_t) g_.n_embd * 4});
+        st.peer_stream = r1_.stream;
+        st.peer_device = m_.device(1);
+    }
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
+        return {model::Status::Error, "mistral5: checkpoint is not a TP=2 running state"};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
+    head_full_ = true;
     stale_ = false;
     return {};
 }
@@ -178,8 +196,21 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    if (m_.tp2()) {
+        bool ok1 = false;
+        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!ok1) return {model::Status::Error, "mistral5: rank 1 stream failed"};
+    }
     if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (m_.tp2()) {
+                bool ok1 = false;
+                m_.tp_worker().run([&] {
+                    ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                });
+                if (!ok1) return false;
+            }
+            return true;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
     return {};

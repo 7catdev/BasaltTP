@@ -100,7 +100,8 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    const bool off = m_.tp2() ? m_.tp_experts()->off_card() : m_.experts()->off_card();
+    return off ? kCopiedFrom : 2 * kRows;
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
@@ -110,6 +111,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
+    if (m_.tp2()) {
+        stale_ = true;
+        if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -191,6 +197,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor does not support image embeddings"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
