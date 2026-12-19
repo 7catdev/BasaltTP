@@ -9,6 +9,7 @@
 #include "q8_1_put.cuh"
 
 #include <cooperative_groups.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -129,7 +130,8 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
             if (threadIdx.x + k * kThreads >= n) break;
             const int i = base + threadIdx.x + k * kThreads;
             const float y = o[j][k] * inv[j] * nrm[j][k];
-            rd.out[(size_t) r * W + i] = y;
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
+            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
     }
@@ -224,20 +226,27 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
+            if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
     }
 }
 
-// y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
+// y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values.  x <= 0 (or NaN) is 0 without the
+// tanh; above 0 the arithmetic is relu2's, so y keeps its bits.  y null: the codes alone.
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
     bk::pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;   // n is a multiple of 32: only whole warps return
-    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
-    y[i] = r;
+    const float xi = x[i];
+    float r = 0.0f;
+    if (xi > 0.0f) {
+        const float v = fmaxf(cap * tanhf(xi / cap), 0.0f);
+        r = v * v;
+    }
+    if (y) y[i] = r;
     q8_1_put(r, yq, i);
 }
 
