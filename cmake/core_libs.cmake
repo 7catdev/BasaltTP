@@ -129,6 +129,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
+                        src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_head.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)

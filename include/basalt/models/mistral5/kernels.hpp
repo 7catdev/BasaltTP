@@ -38,12 +38,14 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
-/// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out).
+/// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out). With `out_bf16` (prompt path), also writes
+/// BF16 values directly so callers skip a separate to_bf16 pass.
 struct StreamRead {
     const float* logit = nullptr;
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
+    uint16_t* out_bf16 = nullptr;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -60,6 +62,7 @@ void stream_step_bf16_halves(float* streams, const uint16_t* u_lo, const uint16_
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
+/// `y` may be null to skip writing FP32 outputs when only `yq` is consumed.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
@@ -328,5 +331,26 @@ void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
 /// RMSNorm over split BF16 halves `lo`/`hi` (`rows` x `width`), writing rank's `width/2` half directly as BF16.
 void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
                                  int rank, float eps, uint16_t* out_bf16, void* stream);
+
+/// 2-GPU P2P reduction of sharded draft-head `MxScreenPartial` (16 bytes per rank) into identical `(out_id, out_prob)`
+/// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.
+void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
+                            const basalt::kernels::TpSync& sync, void* stream);
+
+/// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
+/// sharded head counts like 12 heads on 70 SMs).
+void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                         int rows, const GdpShape& s, float* out, void* stream);
+
+/// Same as `stream_step_bf16_halves`, reading split block-scaled FP8 E4M3 halves (32-elem blocks: codes [rows][W/2],
+/// UE8M0 scales [rows][W/64]).
+void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
+                            const uint8_t* hi_scales, const float* write, const float* retain, float max_forget,
+                            const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+
+/// RMSNorm over split block-scaled FP8 E4M3 halves (`rows` x `width`), writing rank's `width/2` half directly as BF16.
+void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
+                                const uint8_t* hi_scales, const float* norm, int rows, int width, int rank, float eps,
+                                uint16_t* out_bf16, void* stream);
 
 }  // namespace basalt::models::mistral5
