@@ -608,16 +608,11 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
             ra.gate = bk::RouterGate::Sigmoid;
-            // Overlap lat_down (side) with router_bf16 (st) — both read w.xr -> ring_r0 starts ~9 us earlier/layer!
-            cudaEventRecord(fork_ev, st);
-            cudaStreamWaitEvent(side, fork_ev, 0);
-            bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.lat_down.w, w.lat, LT, E, LT, rows, side);
-            bk::router_bf16(w.xr, b.moe.router.w, b.moe.bias, rows, ra, w.rlog, w.ids, w.rw, st);
-            if (rank == 0 && tp_ex->off_card()) {
-                cudaEventRecord(join_ev, side);
-                cudaStreamWaitEvent(st, join_ev, 0);
-                tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, st);
-            }
+            // Fused x-stationary router + lat_down in one launch (reads w.xr once, removes fork/join overhead).
+            bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
+                                         w.lat, LT, LT, E, rows, st);
+            bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
+            if (rank == 0 && tp_ex->off_card()) tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, st);
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
             if (rank == 0 && tp_ex->off_card()) tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);

@@ -69,8 +69,9 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::RouterArgs ra;
         ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
         ra.gate = bk::RouterGate::Sigmoid;
-        bk::router_bf16(w.xr, mt.moe.router.w, mt.moe.bias, 1, ra, w.rlog, w.ids, w.rw, st);
-        bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, mt.moe.lat_down.w, w.lat, LT, E, LT, 1, st);
+        bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
+                                     w.lat, LT, LT, E, 1, st);
+        bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
         cudaEventRecord(fork_ev, st);
         cudaStreamWaitEvent(side, fork_ev, 0);
         {

@@ -7,6 +7,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -28,7 +29,7 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 64 * kMiB;
-constexpr int kTpMaxChunk = 8192;
+constexpr int kTpMaxChunk = 16384;
 
 struct TpStaged {
     int k = 0;
@@ -296,6 +297,158 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
     cudaEventRecord(p.done[0], st);
     cudaEventRecord(p.done[1], st);
     for (int l = 0; l < std::min(2, m.local_geo().n_moe); ++l) issue_rank_pf(m, p, l);
+}
+
+// Warm ALL prefill CUDA kernels & cuBLAS on a tiny temporary 256-row arena (freed immediately) so Rep 1 hits
+// zero lazy-load context syncs behind start_rank_pf H2D.
+inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
+    const cudaStream_t st = m.stream(r);
+    const Geometry& g = m.local_geo();
+    const int E = g.n_embd, W = 256;
+    TpRankPf tmp;
+    tmp.blas = rk.blas;
+    if (alloc_rank_pf(m, tmp, W, 0, false) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    Work& w = tmp.w;
+    cudaMemsetAsync(tmp.bufs[0], 0, 16 * kMiB, st);
+    cudaMemsetAsync(w.streams, 0, (size_t) W * kStreams * E * 4, st);
+    cudaMemsetAsync(w.xa, 0, (size_t) W * E * 4, st);
+    cudaMemsetAsync(tmp.xb, 0, (size_t) W * E * 2, st);
+    cudaMemsetAsync(w.ids, 0xff, (size_t) g.n_used * 4, st);
+    const BlockWeights& b0 = m.blocks(r)[0];
+    const StreamRead rd{m.readout(r), m.output_norm(r), w.hn, nullptr};
+    cudaMemsetAsync(w.io, 0, 64, st);
+    embed_streams(m.embedding(), w.io, 1, E, w.streams, st);
+    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, g.rms_eps, W, E, st);
+    stream_step_bf16_halves(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
+                            g.rms_eps, 1, E, st);
+    const auto* fp8_z = reinterpret_cast<const uint8_t*>(tmp.xb);
+    stream_step_fp8_halves(w.streams, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
+                           g.rms_eps, 1, E, st);
+    f32_to_bf16_strided(w.xa, E, tmp.xb, 1, E, st);
+    bf16_lo(w.xa, tmp.xb, E, st);
+    add(w.xa, w.xa, w.upd, E, st);
+    mtp_concat(w.xa, w.xa, m.output_norm(r), m.output_norm(r), g.rms_eps, 1, E, w.upd, st);
+    bk::rms_norm_rows(w.xa, m.output_norm(r), 1, E, g.rms_eps, w.upd, st);
+    const BlockWeights *b_gdp = nullptr, *b_moe = nullptr, *b_sdsa = nullptr;
+    if (b0.b.kind == Kind::Gdp) {
+        b_gdp = &b0;
+        const GdpShape& gs = g.gdp;
+        const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
+        mx8_pf(tmp, b0.gdp.in, w.xa, W, w.proj, st);
+        bf16_pf(tmp, b0.gdp.ab.w, abw, E, w.xa, W, w.ab, lab, st);
+        cudaMemsetAsync(w.upd, 0, (size_t) gs.heads * kGdpV * kGdpK * 4, st);
+        cudaMemsetAsync(w.proj, 0, (size_t) W * b0.gdp.in.rows * 4, st);
+        cudaMemsetAsync(w.ab, 0, (size_t) W * lab * 4, st);
+        gdp_conv_prep(w.proj, b0.gdp.in.rows, b0.gdp.conv, w.upd, W, gs, w.conv, nullptr, w.ab, lab, b0.gdp.a_log,
+                      b0.gdp.dt_bias, st);
+        gdp_conv_commit(w.proj, b0.gdp.in.rows, 0, w.upd, 1, 1, gs, st);
+        gdp_gram(w.conv, w.ab, lab, 1, gs, st);
+        gdp_scan_prompt_tp2(w.conv, w.ab, lab, w.upd, w.upd, 1, gs, w.go, st);
+        gdp_gate_norm(w.go, w.proj + gs.conv_cols(), b0.gdp.in.rows, b0.gdp.norm, g.rms_eps, 1, gs, w.gn, nullptr, st);
+        mx8_pf(tmp, b0.gdp.out, w.gn, W, w.upd, st);
+    }
+    for (const BlockWeights& bk_w : m.blocks(r)) {
+        if (bk_w.b.kind == Kind::Mlp) {
+            mlp_pf(m, tmp, bk_w.up, bk_w.down, w.xa, W, w.upd, st);
+            break;
+        }
+    }
+    for (const BlockWeights& bk_w : m.blocks(r)) {
+        if (bk_w.moe.layer < 0) continue;
+        b_moe = &bk_w;
+        bk::RouterArgs ra;
+        ra.n_expert = g.n_expert, ra.n_embd = E, ra.k = g.n_used, ra.weight_scale = g.routed_scale,
+        ra.gate = bk::RouterGate::Sigmoid;
+        route_pf(g, tmp, w.xa, W, bk_w.moe.router.w, bk_w.moe.bias, ra, bk_w.moe.lat_down.w, w.rlog, w.ids, w.rw,
+                 w.lat, st);
+        gemm_xb_pf(tmp, bk_w.moe.lat_up.w, E, g.n_latent / 2, W, w.routed, E, false, st,
+                   reinterpret_cast<const uint16_t*>(w.latn));
+        mlp_pf(m, tmp, bk_w.moe.sh_up, bk_w.moe.sh_down, w.xa, W, w.upd, st);
+        break;
+    }
+    for (const BlockWeights& bk_w : m.blocks(r)) {
+        if (bk_w.b.kind != Kind::Sdsa) continue;
+        b_sdsa = &bk_w;
+        bf16_pf(tmp, bk_w.sdsa.idx_kw.w, bk_w.sdsa.idx_kw.rows, E, w.xa, W, w.kw, bk_w.sdsa.idx_kw.rows, st);
+        mx8_pf(tmp, bk_w.sdsa.qkv, w.xa, W, w.proj, st);
+        const int64_t warm_kb = 8448;
+        const int warm_r = 16;
+        const size_t kv_bytes = (size_t) warm_kb * kv_row_bytes(m.kv_fmt());
+        const size_t idx_bytes = (size_t) warm_kb * kIdxRowBytes;
+        const size_t sc_bytes = (size_t) warm_r * warm_kb * sizeof(float);
+        uint8_t* dummy_kv = nullptr;
+        if (cudaMalloc(&dummy_kv, kv_bytes + idx_bytes + sc_bytes) == cudaSuccess) {
+            cudaMemsetAsync(dummy_kv, 0, kv_bytes + idx_bytes + sc_bytes, st);
+            SdsaCache sc{dummy_kv, dummy_kv + kv_bytes, m.kv_fmt(), 0};
+            float* d_scores = reinterpret_cast<float*>(dummy_kv + kv_bytes + idx_bytes);
+            const int64_t qd = (int64_t) g.n_head * g.head_dim;
+            int32_t pos_h[16];
+            for (int i = 0; i < warm_r; ++i) pos_h[i] = (int32_t) (warm_kb - 1);
+            cudaMemcpyAsync(w.io, pos_h, sizeof(pos_h), cudaMemcpyHostToDevice, st);
+            cudaMemsetAsync(w.sel, 0, (size_t) warm_r * g.top_k * 4, st);
+            bk::layernorm_rows(w.xa, bk_w.sdsa.q_norm, bk_w.sdsa.q_norm_b, 1, E, g.idx_eps, w.xln, st);
+            kv_store(w.proj + qd, w.proj + qd + g.head_dim, bk_w.sdsa.qkv.rows, w.io, 1, sc, st);
+            idx_prepare(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, w.io, 1,
+                        g.idx_heads, 0.1f, sc, w.qf, w.qw, st);
+            idx_scores(w.qf, w.qw, w.io, warm_r, g.idx_heads, g.top_k, sc, warm_kb, d_scores, warm_kb, st);
+            idx_topk(d_scores, warm_kb, w.io, warm_r, g.top_k, warm_kb, w.sel, nullptr, st);
+            sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);
+            cudaStreamSynchronize(st);
+            cudaFree(dummy_kv);
+        }
+        break;
+    }
+    cudaMemsetAsync(tmp.up_ptrs, 0, (size_t) g.n_expert * sizeof(void*), st);
+    cudaMemsetAsync(tmp.dn_ptrs, 0, (size_t) g.n_expert * sizeof(void*), st);
+    cudaMemsetAsync(w.ids, 0xff, (size_t) W * g.n_used * 4, st);
+    cudaMemsetAsync(tmp.pf_mask, 0, (size_t) g.n_expert, st);
+    split_peer_ids(w.ids, tmp.pf_mask, tmp.ids_skip, tmp.ids_mine, g.n_used, st);
+    mx::quantize_tokens(w.lat, W, g.n_latent, g.n_latent, tmp.xq_lat, st);
+    expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
+                    reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
+                    (int64_t) W * g.n_used, w.ex_rows, st);
+    latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
+    rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
+                                reinterpret_cast<uint16_t*>(w.upd), st);
+    rms_norm_fp8_halves_kshard(fp8_z, fp8_z, fp8_z, fp8_z, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
+                               reinterpret_cast<uint16_t*>(w.upd), st);
+    cudaStreamSynchronize(st);
+    free_rank_pf(tmp);
+    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 224 MiB scratch buffer.
+    uint8_t* scratch = nullptr;
+    if (cudaMalloc(&scratch, 224 * kMiB) == cudaSuccess) {
+        cudaMemsetAsync(scratch, 0, 224 * kMiB, st);
+        tmp.blas_ws = scratch + 192 * kMiB;
+        const uint16_t* xb_big = reinterpret_cast<const uint16_t*>(scratch);
+        float* out_big = reinterpret_cast<float*>(scratch + 96 * kMiB);
+        if (b_gdp) {
+            const GdpShape& gs = g.gdp;
+            const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
+            for (int nr : {1856, 2048, 16384})
+                gemm_xb_pf(tmp, b_gdp->gdp.ab.w, abw, E, nr, out_big, lab, false, st, xb_big);
+        }
+        if (b_moe) {
+            for (int nr : {1856, 2048, 16384}) {
+                gemm_xb_pf(tmp, b_moe->moe.router.w, g.n_expert, E, nr, out_big, g.n_expert, false, st, xb_big);
+                gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
+            }
+            const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
+            float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
+            gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, 16384, out_lat, E, false, st, xb_lat);
+        }
+        if (b_sdsa)
+            gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, 16384, out_big,
+                       b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
+        cudaStreamSynchronize(st);
+        cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
+        tmp.blas_ws = nullptr;
+        cudaFree(scratch);
+    } else {
+        (void) cudaGetLastError();
+    }
 }
 
 template <class Produce, class Between, class OnSlice>
