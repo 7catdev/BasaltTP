@@ -210,15 +210,19 @@ tp_sliced_sum_f32_kernel(const float* __restrict__ in_local, const float* __rest
 
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_pack_bf16_half_kernel(const float* __restrict__ in_local, uint16_t* __restrict__ out16,
-                         int nr, int row_elems, int c0, int h) {
+tp_pack_bf16_half_kernel(const float* __restrict__ in_local, const float* __restrict__ in_local2,
+                         uint16_t* __restrict__ out16, int nr, int row_elems, int c0, int h) {
     const int hv = h >> 2;
     for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
         const int64_t src_off = (int64_t) row * row_elems + c0;
         const int64_t dst_off = (int64_t) row * h;
         for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
             const int col = vi << 2;
-            const float4 a = *reinterpret_cast<const float4*>(in_local + src_off + col);
+            float4 a = *reinterpret_cast<const float4*>(in_local + src_off + col);
+            if (in_local2) {
+                const float4 a2 = *reinterpret_cast<const float4*>(in_local2 + src_off + col);
+                a.x += a2.x; a.y += a2.y; a.z += a2.z; a.w += a2.w;
+            }
             const __nv_bfloat162 lo = __floats2bfloat162_rn(a.x, a.y);
             const __nv_bfloat162 hi = __floats2bfloat162_rn(a.z, a.w);
             *reinterpret_cast<uint2*>(out16 + dst_off + col) =
@@ -229,15 +233,20 @@ tp_pack_bf16_half_kernel(const float* __restrict__ in_local, uint16_t* __restric
 
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_sliced_sum_bf16_kernel(const float* __restrict__ in_local, const uint16_t* __restrict__ recv16,
-                          uint16_t* __restrict__ out16, int nr, int row_elems, int c0, int h, int rank) {
+tp_sliced_sum_bf16_kernel(const float* __restrict__ in_local, const float* __restrict__ in_local2,
+                          const uint16_t* __restrict__ recv16, uint16_t* __restrict__ out16,
+                          int nr, int row_elems, int c0, int h, int rank) {
     const int hv = h >> 2;
     for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
         const int64_t row_off = (int64_t) row * row_elems + c0;
         const int64_t half_off = (int64_t) row * h;
         for (int vi = (int) threadIdx.x; vi < hv; vi += kThreads) {
             const int col = vi << 2;
-            const float4 a = *reinterpret_cast<const float4*>(in_local + row_off + col);
+            float4 a = *reinterpret_cast<const float4*>(in_local + row_off + col);
+            if (in_local2) {
+                const float4 a2 = *reinterpret_cast<const float4*>(in_local2 + row_off + col);
+                a.x += a2.x; a.y += a2.y; a.z += a2.z; a.w += a2.w;
+            }
             const uint2 rb = *reinterpret_cast<const uint2*>(recv16 + half_off + col);
             const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rb.x));
             const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rb.y));
@@ -798,7 +807,7 @@ void tp_sliced_bf16_rows(const TpSlicedBf16& p, int s, int& r0, int& nr) {
 }
 
 TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
-                                  const std::function<void(int r0, int nr)>& produce) {
+                                  const std::function<void(int r0, int nr)>& produce, const float* in_local2) {
     if (!tp_sliced_bf16_fits(sync, rows, row_elems)) {
         basalt::log::error("basalt tp", "tp_sliced_begin_bf16: %d rows of %d unsupported", rows, row_elems);
         std::exit(1);
@@ -813,7 +822,7 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
 
     int slices = tp_sliced_count(rows);
     if (row_elems <= 1024) slices = std::min(slices, 2);
-    TpSlicedBf16 p{in_local, my_send_ag, my_recv_ag, rows, row_elems, slices, sync.rank, false};
+    TpSlicedBf16 p{in_local, in_local2, my_send_ag, my_recv_ag, rows, row_elems, slices, sync.rank, false};
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     cudaStream_t cp = static_cast<cudaStream_t>(sync.sl_copy);
     cudaStream_t ss = static_cast<cudaStream_t>(sync.sl_sum);
@@ -828,8 +837,9 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
         tp_sliced_bf16_rows(p, s, r0, nr);
         if (produce) produce(r0, nr);
         const int blocks = std::max(1, std::min(256, nr));
+        const float* in2_s = in_local2 ? in_local2 + (size_t) r0 * row_elems : nullptr;
         tp_pack_bf16_half_kernel<256><<<blocks, 256, 0, cs>>>(
-            in_local + (size_t) r0 * row_elems, my_send_sl + (size_t) r0 * h, nr, row_elems, peer_c0, h);
+            in_local + (size_t) r0 * row_elems, in2_s, my_send_sl + (size_t) r0 * h, nr, row_elems, peer_c0, h);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_in_ev[s]), cs);
     }
     if (!rendezvous(*bar, &TpDmaBarrier::Rank::sent, sync.rank, ep, sync.h_abort)) return p;
@@ -857,8 +867,9 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaStreamWaitEvent(ss, static_cast<cudaEvent_t>(sync.peer_sl_sent_ev[s]), 0);
         const int blocks = std::max(1, std::min(256, nr));
+        const float* in2_s = in_local2 ? in_local2 + (size_t) r0 * row_elems : nullptr;
         tp_sliced_sum_bf16_kernel<256><<<blocks, 256, 0, ss>>>(
-            in_local + (size_t) r0 * row_elems, my_recv_sl + half_off, my_send_ag + half_off,
+            in_local + (size_t) r0 * row_elems, in2_s, my_recv_sl + half_off, my_send_ag + half_off,
             nr, row_elems, my_c0, h, sync.rank);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), 0);
@@ -869,6 +880,16 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
     p.live = true;
     return p;
 }
+
+namespace detail {
+bool tp_dma_rendezvous(const TpSync& sync, int which, uint64_t ep) noexcept {
+    auto* bar = static_cast<TpDmaBarrier*>(sync.dma_bar);
+    auto field = which == 0 ? &TpDmaBarrier::Rank::sent
+               : which == 1 ? &TpDmaBarrier::Rank::posted
+                            : &TpDmaBarrier::Rank::summed;
+    return rendezvous(*bar, field, sync.rank, ep, sync.h_abort);
+}
+}  // namespace detail
 
 void tp_sliced_slice_bf16(const TpSlicedBf16& p, int s, const TpSync& sync, void* stream,
                           const uint16_t*& lo_bf16, const uint16_t*& hi_bf16) {

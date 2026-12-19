@@ -143,8 +143,10 @@ void tp_sliced_end_f32(const TpSlicedF32& p, const TpSync& sync, void* stream);
 
 /// Sliced prompt all-reduce (contiguous 1D BF16 reduce-scatter + BF16 all-gather, zero D2D unpack copy).
 /// Requires P2P link and sliced_f32=true allocation (reuses my_recv_sl / my_recv_ag_f32 halves with zero extra VRAM).
+/// When `in_local2` is non-null, packs and sums `in_local[i] + in_local2[i]` without an extra add launch.
 struct TpSlicedBf16 {
     const float* in = nullptr;
+    const float* in2 = nullptr;
     uint16_t* my_ag = nullptr;
     uint16_t* peer_ag = nullptr;
     int rows = 0, row_elems = 0, slices = 0, rank = 0;
@@ -153,10 +155,38 @@ struct TpSlicedBf16 {
 bool tp_sliced_bf16_fits(const TpSync& sync, int rows, int row_elems);
 void tp_sliced_bf16_rows(const TpSlicedBf16& p, int s, int& r0, int& nr);
 TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
-                                  const std::function<void(int r0, int nr)>& produce = nullptr);
+                                  const std::function<void(int r0, int nr)>& produce = nullptr,
+                                  const float* in_local2 = nullptr);
 void tp_sliced_slice_bf16(const TpSlicedBf16& p, int s, const TpSync& sync, void* stream,
                           const uint16_t*& lo_bf16, const uint16_t*& hi_bf16);
 void tp_sliced_end_bf16(const TpSlicedBf16& p, const TpSync& sync, void* stream);
+
+/// Sliced prompt all-reduce (contiguous 1D block-scaled FP8 E4M3 reduce-scatter + all-gather).
+/// 32 floats -> 32B E4M3 codes + 1B UE8M0 scale (1.03125 B/elem), reusing the existing P2P sliced buffers with
+/// zero extra VRAM. Per half-slice: codes[half_elems] (16B aligned) followed at scale_off = (half_elems + 15) & ~15
+/// by scales[half_elems / 32]. Requires P2P link, sliced_f32=true allocation, and row_elems % 64 == 0.
+struct TpSlicedFp8 {
+    const float* in = nullptr;
+    const float* in2 = nullptr;
+    uint8_t* my_ag = nullptr;
+    uint8_t* peer_ag = nullptr;
+    int rows = 0, row_elems = 0, slices = 0, rank = 0;
+    bool live = false;
+};
+bool tp_sliced_fp8_fits(const TpSync& sync, int rows, int row_elems) noexcept;
+void tp_sliced_fp8_rows(const TpSlicedFp8& p, int s, int& r0, int& nr) noexcept;
+TpSlicedFp8 tp_sliced_begin_fp8(const float* in_local, int rows, int row_elems, const TpSync& sync, void* stream,
+                                const std::function<void(int r0, int nr)>& produce = nullptr,
+                                const float* in_local2 = nullptr);
+void tp_sliced_slice_fp8(const TpSlicedFp8& p, int s, const TpSync& sync, void* stream,
+                         const uint8_t*& lo_codes, const uint8_t*& lo_scales,
+                         const uint8_t*& hi_codes, const uint8_t*& hi_scales);
+void tp_sliced_end_fp8(const TpSlicedFp8& p, const TpSync& sync, void* stream);
+
+namespace detail {
+/// Internal 2-rank host rendezvous helper shared by sliced all-reduce implementations (0=sent, 1=posted, 2=summed).
+bool tp_dma_rendezvous(const TpSync& sync, int which, uint64_t ep) noexcept;
+}  // namespace detail
 
 /// Rank 1 pushes [T x r1] FP32 logits into Rank 0's peer_logits_dst[t * ld_dst + 0..r1-1] and signals peer_head_sig.
 /// r1 and ld_dst must be divisible by 4.
