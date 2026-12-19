@@ -264,11 +264,13 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    if (prompt_rows(rows) && prompt_->has_peer_sum(mw.layer))
+    if (prompt_rows(rows) && prompt_->has_peer_sum(mw.layer)) {
+        prompt_->wait_peer(mw.layer, stream_);
         latent_combine_peer(w.ex_rows, w.rw, prompt_->ids_main(), prompt_->peer_sum(), rows, k, LT, mw.lat_norm, g_.rms_eps,
                             w.latn, stream_);
-    else
+    } else {
         latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 

@@ -804,7 +804,11 @@ void PromptPath::experts(int l, const int32_t* ids, const float* rw, int rows, f
         cudaEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }
-    cudaStreamWaitEvent(st, pr.done, 0);
+}
+
+void PromptPath::wait_peer(int l, cudaStream_t st) {
+    const int pc = (size_t) l < layer_peer_.size() ? layer_peer_[(size_t) l] : -1;
+    if (pc >= 0) cudaStreamWaitEvent(st, peer_runs_[(size_t) pc].done, 0);
 }
 
 }  // namespace basalt::models::mistral5

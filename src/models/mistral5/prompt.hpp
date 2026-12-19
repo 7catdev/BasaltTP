@@ -99,7 +99,9 @@ public:
     const void* lat_planes() const { return xq_lat_; }
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// Any peer-card work for layer `l` keeps running in parallel until wait_peer(l, st) before latent_combine_peer.
     void experts(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    void wait_peer(int l, cudaStream_t st);
     bool has_peer_sum(int l) const { return (size_t) l < layer_peer_.size() && layer_peer_[(size_t) l] >= 0; }
     const int32_t* ids_main() const { return ids_main_; }
     const float* peer_sum() const { return peer_sum_; }
