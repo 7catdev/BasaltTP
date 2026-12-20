@@ -109,9 +109,6 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
     p.server = std::thread([&p] { p.serve(); });
-    // rank 0's doorbell thread on the host core, the workers split by their L3 caches
-    if (p.pool->split_for_driver(p.server))
-        basalt::log::info("basalt mistral5", "TP=2 expert workers grouped by %d L3 caches", p.pool->groups());
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "TP=2 experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "

@@ -457,30 +457,16 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
                                const uint32_t* k_panels, const float* qw, const int32_t* pos, int row_off, int nn,
                                int heads, int top_k, int64_t pos_end, int nr, int64_t kb, float* scores,
                                cudaStream_t st) {
-    // sdsa_pass_rows trims to 1960 (= 7*280, mod 32 = 8); split off the 0..31 leading unaligned rows so the middle
-    // 32-row-aligned span of every group still runs idx_panel_scores instead of falling back to idx_scores.
-    const int lead = (k_panels && q_panels) ? std::min(nn, (32 - (row_off & 31)) & 31) : nn;
-    const int p_off = row_off + lead;
-    const int nr_panel = (nr / 32) * 32;
-    const int n_panel = (k_panels && q_panels && p_off < nr_panel)
-                            ? (std::min(nn - lead, nr_panel - p_off) / 32) * 32
-                            : 0;
-    if (n_panel <= 0) {
-        idx_scores(qf + (size_t) row_off * heads * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off, nn, heads,
-                   top_k, sc, kb, scores, kb, st);
-        return;
+    const int n_panel = (k_panels && q_panels && (row_off % 32 == 0)) ? (nn / 32) * 32 : 0;
+    if (n_panel > 0) {
+        const int live = (int) std::min<int64_t>(pos_end, pos_end - nr + row_off + n_panel);
+        idx_panel_scores(q_panels + (size_t) row_off * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off,
+                         n_panel, top_k, k_panels, live, scores, kb, st);
     }
-    if (lead > 0) {
-        idx_scores(qf + (size_t) row_off * heads * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off, lead, heads,
-                   top_k, sc, kb, scores, kb, st);
-    }
-    const int live = (int) std::min<int64_t>(pos_end, pos_end - nr + p_off + n_panel);
-    idx_panel_scores(q_panels + (size_t) p_off * g.idx_dim, qw + (size_t) p_off * heads, pos + p_off, n_panel, top_k,
-                     k_panels, live, scores + (size_t) lead * kb, kb, st);
-    const int done = lead + n_panel;
-    if (done < nn) {
-        idx_scores(qf + (size_t) (row_off + done) * heads * g.idx_dim, qw + (size_t) (row_off + done) * heads,
-                   pos + row_off + done, nn - done, heads, top_k, sc, kb, scores + (size_t) done * kb, kb, st);
+    if (n_panel < nn) {
+        idx_scores(qf + (size_t) (row_off + n_panel) * heads * g.idx_dim, qw + (size_t) (row_off + n_panel) * heads,
+                   pos + row_off + n_panel, nn - n_panel, heads, top_k, sc, kb, scores + (size_t) n_panel * kb, kb,
+                   st);
     }
 }
 
