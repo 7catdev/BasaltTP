@@ -19,6 +19,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -146,13 +147,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     }
 }
 
+// Rows [r0, r1) of a down product whose tokens are already in `tb`; the next pass's rows are prefetched up to row
+// pf_end (exclusive), so a caller that walks a range in stretches keeps the prefetch running across them.
 template <int NT>
-void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
-    const block_q8_0* y[NT];
-    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-    const int npairs = n / (2 * QK_MXFP4);
-    TokPair512* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+void down_rows_prepped(const uint8_t* w0, size_t row_bytes, int npairs, const TokPair512* tb, float* const* out, int r0,
+                       int r1, int pf_end) {
     // R rows a pass (4 for up to 4 tokens, else 2), the next pass's rows prefetched (the last pass's re-touch its own)
     constexpr int R = NT <= 4 ? 4 : 2;
     const auto row = [&](int i) { return (const block_mxfp4*) (w0 + (size_t) i * row_bytes); };
@@ -163,7 +162,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
         const block_mxfp4* pf[R];
         for (int k = 0; k < R; ++k) {
             w[k] = row(r + k);
-            pf[k] = row(r + R + k < r1 ? r + R + k : r1 - 1);
+            pf[k] = row(r + R + k < pf_end ? r + R + k : pf_end - 1);
         }
         rows_dot<R, NT, true>(w, npairs, tb, res, pf);
         for (int t = 0; t < NT; ++t)
@@ -181,6 +180,323 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
         const block_mxfp4* w[1] = {row(r)};
         rows_dot<1, NT>(w, npairs, tb, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
+    }
+}
+
+template <int NT>
+void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    const block_q8_0* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+    const int npairs = n / (2 * QK_MXFP4);
+    TokPair512* tb = tok_buf();
+    prep_tokens<NT>(y, npairs, tb);
+    down_rows_prepped<NT>(w0, row_bytes, npairs, tb, out, r0, r1, r1);
+}
+
+// relu(cap * tanh(x / cap))^2 for 16 lanes: tanh(z) = (1 - e^-2z) / (1 + e^-2z) with a degree-6 exp (an odd Taylor
+// polynomial below |z| < 1/16, where that quotient cancels); lanes <= 0 give 0 and a vector without a positive lane
+// skips the exp altogether (ReLU2 experts leave most of their hidden values there).
+struct Relu2Cap16 {
+    __m512 vcap, inv_c;
+    explicit Relu2Cap16(float cap) : vcap(_mm512_set1_ps(cap)), inv_c(_mm512_set1_ps(1.0f / cap)) {}
+    __m512 operator()(__m512 x) const {
+        const __m512 zero = _mm512_setzero_ps();
+        const __m512 one = _mm512_set1_ps(1.0f);
+        const __mmask16 pos = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
+        if (pos == 0) return zero;
+        const __m512 z = _mm512_mul_ps(x, inv_c);
+        const __m512 t = _mm512_max_ps(_mm512_mul_ps(z, _mm512_set1_ps(-2.0f)), _mm512_set1_ps(-20.0f));
+        const __m512 rn = _mm512_roundscale_ps(_mm512_mul_ps(t, _mm512_set1_ps(1.4426950408889634f)),
+                                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 r = _mm512_fnmadd_ps(rn, _mm512_set1_ps(0.693359375f), t);
+        r = _mm512_fnmadd_ps(rn, _mm512_set1_ps(-2.12194440e-4f), r);
+        __m512 poly = _mm512_fmadd_ps(r, _mm512_set1_ps(0.0013888889f), _mm512_set1_ps(0.0083333338f));
+        poly = _mm512_fmadd_ps(r, poly, _mm512_set1_ps(0.0416666679f));
+        poly = _mm512_fmadd_ps(r, poly, _mm512_set1_ps(0.1666666716f));
+        poly = _mm512_fmadd_ps(r, poly, _mm512_set1_ps(0.5f));
+        poly = _mm512_fmadd_ps(r, poly, one);
+        poly = _mm512_fmadd_ps(r, poly, one);
+        const __m512 e = _mm512_scalef_ps(poly, rn);
+        const __m512 th_exp = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+        const __mmask16 sm = _mm512_cmp_ps_mask(z, _mm512_set1_ps(0.0625f), _CMP_LT_OQ);
+        __m512 th = th_exp;
+        if (sm != 0) {
+            const __m512 z2 = _mm512_mul_ps(z, z);
+            const __m512 th_sm = _mm512_mul_ps(
+                z, _mm512_fmadd_ps(z2, _mm512_fmadd_ps(z2, _mm512_set1_ps(0.133333340f), _mm512_set1_ps(-0.333333343f)),
+                                   one));
+            th = _mm512_mask_mov_ps(th_exp, sm, th_sm);
+        }
+        const __m512 v = _mm512_maskz_mul_ps(pos, vcap, th);
+        return _mm512_mul_ps(v, v);
+    }
+    void apply(float* p, int n) const {
+        int i = 0;
+        for (; i + 16 <= n; i += 16) _mm512_storeu_ps(p + i, (*this)(_mm512_loadu_ps(p + i)));
+        if (i < n) {
+            const __mmask16 m = (uint16_t) ((1u << (n - i)) - 1u);
+            _mm512_mask_storeu_ps(p + i, m, (*this)(_mm512_maskz_loadu_ps(m, p + i)));
+        }
+    }
+};
+
+// Gateless up rows then the squared ReLU, a 64-row stretch at a time while the stretch's outputs are in L1: bitwise
+// equal to down_rows followed by mxfp4_512_relu2_cap over the range (each row's dot does not depend on its pass).
+template <int NT>
+void up_relu2_rows(const uint8_t* w0, size_t row_bytes, int n, float cap, const void* const* act, float* const* ff,
+                   int r0, int r1) {
+    const block_q8_0* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+    const int npairs = n / (2 * QK_MXFP4);
+    TokPair512* tb = tok_buf();
+    prep_tokens<NT>(y, npairs, tb);
+    const Relu2Cap16 relu2(cap);
+    constexpr int kStretch = 64;
+    for (int s0 = r0; s0 < r1; s0 += kStretch) {
+        const int s1 = s0 + kStretch < r1 ? s0 + kStretch : r1;
+        down_rows_prepped<NT>(w0, row_bytes, npairs, tb, ff, s0, s1, r1);
+        for (int t = 0; t < NT; ++t) relu2.apply(ff[t] + s0, s1 - s0);
+    }
+}
+
+// ---- sparse W_down over the column-major layout (mxfp4_permute_down_colmajor) ----
+// A W_down [n_embd][n_ff] in groups of 32 columns, each n_embd * 17 bytes: the n_embd rows' E8M0 scales of the group's
+// block, then its 32 columns of n_embd / 2 bytes. In column j, byte ch * 32 + k holds the 4-bit code of row ch * 64 + k
+// (low nibble) and of row ch * 64 + 32 + k (high). A token's ReLU2 hidden values are mostly exact zeros, so the product
+// reads only the columns some token in the batch needs, in FP32 (the h values are not quantized).
+constexpr int kMaxGroups = kMaxN / 32;
+
+inline __m512 decode_e8m0_half_16(const uint8_t* p) {
+    const __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) p));
+    const __m512i normal = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
+    const __mmask16 sub_m = _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2));
+    if (sub_m == 0) [[likely]] return _mm512_castsi512_ps(normal);
+    const __m512i sub = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
+    return _mm512_castsi512_ps(_mm512_mask_mov_epi32(normal, sub_m, sub));
+}
+
+template <int NT>
+void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
+                     int r0, int r1) {
+    const int n_groups = n_ff / 32;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    const __m512i m4b = _mm512_set1_epi8(0x0f);
+    const __m512 z = _mm512_setzero_ps();
+
+    uint32_t masks[kMaxGroups];
+    int active_cg[kMaxGroups];
+    int n_active = 0;
+    for (int cg = 0; cg < n_groups; ++cg) {
+        uint32_t mask = 0;
+        for (int t = 0; t < NT; ++t) {
+            const float* fp = ff[t] + cg * 32;
+            const uint32_t m0 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp), z, _CMP_NEQ_OQ);
+            const uint32_t m1 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp + 16), z, _CMP_NEQ_OQ);
+            mask |= m0 | (m1 << 16);
+        }
+        if (mask != 0) {
+            masks[n_active] = mask;
+            active_cg[n_active] = cg;
+            ++n_active;
+        }
+    }
+
+    constexpr int kPfAhead = 3;
+    for (int r_base = r0; r_base < r1; r_base += 128) {
+        const size_t ch0_byte = (size_t) (r_base >> 6) * 32u;
+        __m512 acc[NT][8];
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < 8; ++k) acc[t][k] = z;
+
+        const auto pf_group = [&](int idx) {
+            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
+            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+            _mm_prefetch((const char*) (pg + (size_t) r_base + 64), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd + ch0_byte;
+            uint32_t pm = masks[idx];
+            while (pm) {
+                const int pj = std::countr_zero(pm);
+                pm &= pm - 1;
+                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+            }
+        };
+        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+        for (int pi = 0; pi < prime; ++pi) pf_group(pi);
+
+        for (int ai = 0; ai < n_active; ++ai) {
+            if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
+            const int cg = active_cg[ai];
+            uint32_t mask = masks[ai];
+
+            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+            const uint8_t* cols = g_ptr + (size_t) n_embd + ch0_byte;
+            __m512 g[NT][8];
+            for (int t = 0; t < NT; ++t)
+                for (int k = 0; k < 8; ++k) g[t][k] = z;
+
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
+                const __m512i lo = _mm512_and_si512(q, m4b);
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b);
+                const __m512i w_lo = _mm512_shuffle_epi8(values, lo);
+                const __m512i w_hi = _mm512_shuffle_epi8(values, hi);
+
+                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo)));
+                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1)));
+                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi)));
+                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1)));
+                const __m512 w4 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2)));
+                const __m512 w5 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3)));
+                const __m512 w6 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2)));
+                const __m512 w7 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3)));
+
+                const int col = cg * 32 + j;
+                for (int t = 0; t < NT; ++t) {
+                    const __m512 a = _mm512_set1_ps(ff[t][col]);
+                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                    g[t][4] = _mm512_fmadd_ps(w4, a, g[t][4]);
+                    g[t][5] = _mm512_fmadd_ps(w5, a, g[t][5]);
+                    g[t][6] = _mm512_fmadd_ps(w6, a, g[t][6]);
+                    g[t][7] = _mm512_fmadd_ps(w7, a, g[t][7]);
+                }
+            }
+
+            const uint8_t* sc = g_ptr + (size_t) r_base;
+            const __m512 s0 = decode_e8m0_half_16(sc + 0);
+            const __m512 s1 = decode_e8m0_half_16(sc + 16);
+            const __m512 s2 = decode_e8m0_half_16(sc + 32);
+            const __m512 s3 = decode_e8m0_half_16(sc + 48);
+            const __m512 s4 = decode_e8m0_half_16(sc + 64);
+            const __m512 s5 = decode_e8m0_half_16(sc + 80);
+            const __m512 s6 = decode_e8m0_half_16(sc + 96);
+            const __m512 s7 = decode_e8m0_half_16(sc + 112);
+            for (int t = 0; t < NT; ++t) {
+                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                acc[t][4] = _mm512_fmadd_ps(g[t][4], s4, acc[t][4]);
+                acc[t][5] = _mm512_fmadd_ps(g[t][5], s5, acc[t][5]);
+                acc[t][6] = _mm512_fmadd_ps(g[t][6], s6, acc[t][6]);
+                acc[t][7] = _mm512_fmadd_ps(g[t][7], s7, acc[t][7]);
+            }
+        }
+
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out[t] + r_base;
+            for (int k = 0; k < 8; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+        }
+    }
+}
+
+template <int NT>
+void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
+                    int r0, int r1) {
+    const int n_groups = n_ff / 32;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m512 z = _mm512_setzero_ps();
+
+    uint32_t masks[kMaxGroups];
+    int active_cg[kMaxGroups];
+    int n_active = 0;
+    for (int cg = 0; cg < n_groups; ++cg) {
+        uint32_t mask = 0;
+        for (int t = 0; t < NT; ++t) {
+            const float* fp = ff[t] + cg * 32;
+            const uint32_t m0 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp), z, _CMP_NEQ_OQ);
+            const uint32_t m1 = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(fp + 16), z, _CMP_NEQ_OQ);
+            mask |= m0 | (m1 << 16);
+        }
+        if (mask != 0) {
+            masks[n_active] = mask;
+            active_cg[n_active] = cg;
+            ++n_active;
+        }
+    }
+
+    constexpr int kPfAhead = 2;
+    for (int r_base = r0; r_base < r1; r_base += 64) {
+        const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+        __m512 acc[NT][4];
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < 4; ++k) acc[t][k] = z;
+
+        const auto pf_group = [&](int idx) {
+            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
+            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
+            uint32_t pm = masks[idx];
+            while (pm) {
+                const int pj = std::countr_zero(pm);
+                pm &= pm - 1;
+                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+            }
+        };
+        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+        for (int pi = 0; pi < prime; ++pi) pf_group(pi);
+
+        for (int ai = 0; ai < n_active; ++ai) {
+            if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
+            const int cg = active_cg[ai];
+            uint32_t mask = masks[ai];
+
+            const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
+            const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
+            __m512 g[NT][4];
+            for (int t = 0; t < NT; ++t)
+                for (int k = 0; k < 4; ++k) g[t][k] = z;
+
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
+                const __m256i lo = _mm256_and_si256(q, m4b);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+                const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
+
+                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
+                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
+                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
+                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
+
+                const int col = cg * 32 + j;
+                for (int t = 0; t < NT; ++t) {
+                    const __m512 a = _mm512_set1_ps(ff[t][col]);
+                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                }
+            }
+
+            const uint8_t* sc = g_ptr + (size_t) r_base;
+            const __m512 s0 = decode_e8m0_half_16(sc + 0);
+            const __m512 s1 = decode_e8m0_half_16(sc + 16);
+            const __m512 s2 = decode_e8m0_half_16(sc + 32);
+            const __m512 s3 = decode_e8m0_half_16(sc + 48);
+            for (int t = 0; t < NT; ++t) {
+                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+            }
+        }
+
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out[t] + r_base;
+            for (int k = 0; k < 4; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+        }
     }
 }
 
@@ -231,58 +547,95 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     }
 }
 
-void mxfp4_512_relu2_cap(float* p, int n, float cap) noexcept {
-    const __m512 zero = _mm512_setzero_ps();
-    const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512 vcap = _mm512_set1_ps(cap);
-    const __m512 inv_c = _mm512_set1_ps(1.0f / cap);
-    const __m512 neg2 = _mm512_set1_ps(-2.0f);
-    const __m512 tmin = _mm512_set1_ps(-20.0f);
-    const __m512 log2e = _mm512_set1_ps(1.4426950408889634f);
-    const __m512 ln2_hi = _mm512_set1_ps(0.693359375f);
-    const __m512 ln2_lo = _mm512_set1_ps(-2.12194440e-4f);
-    const __m512 c2 = _mm512_set1_ps(0.5f);
-    const __m512 c3 = _mm512_set1_ps(0.1666666716f);
-    const __m512 c4 = _mm512_set1_ps(0.0416666679f);
-    const __m512 c5 = _mm512_set1_ps(0.0083333338f);
-    const __m512 c6 = _mm512_set1_ps(0.0013888889f);
-    const __m512 small_th = _mm512_set1_ps(0.0625f);
-    const __m512 third = _mm512_set1_ps(-0.333333343f);
-    const __m512 two15 = _mm512_set1_ps(0.133333340f);
+void mxfp4_512_relu2_cap(float* p, int n, float cap) noexcept { Relu2Cap16(cap).apply(p, n); }
 
-    auto eval16 = [&](__m512 x) -> __m512 {
-        const __mmask16 pos = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
-        if (pos == 0) return zero;
-        const __m512 z = _mm512_mul_ps(x, inv_c);
-        const __m512 t = _mm512_max_ps(_mm512_mul_ps(z, neg2), tmin);
-        const __m512 rn = _mm512_roundscale_ps(_mm512_mul_ps(t, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m512 r = _mm512_fnmadd_ps(rn, ln2_hi, t);
-        r = _mm512_fnmadd_ps(rn, ln2_lo, r);
-        __m512 poly = _mm512_fmadd_ps(r, c6, c5);
-        poly = _mm512_fmadd_ps(r, poly, c4);
-        poly = _mm512_fmadd_ps(r, poly, c3);
-        poly = _mm512_fmadd_ps(r, poly, c2);
-        poly = _mm512_fmadd_ps(r, poly, one);
-        poly = _mm512_fmadd_ps(r, poly, one);
-        const __m512 e = _mm512_scalef_ps(poly, rn);
-        const __m512 th_exp = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
-        const __mmask16 sm = _mm512_cmp_ps_mask(z, small_th, _CMP_LT_OQ);
-        __m512 th = th_exp;
-        if (sm != 0) {
-            const __m512 z2 = _mm512_mul_ps(z, z);
-            const __m512 th_sm = _mm512_mul_ps(z, _mm512_fmadd_ps(z2, _mm512_fmadd_ps(z2, two15, third), one));
-            th = _mm512_mask_mov_ps(th_exp, sm, th_sm);
+bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {
+    return n_embd > 0 && n_ff > 0 && n_embd % 64 == 0 && n_ff % 32 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
+}
+
+void mxfp4_512_up_relu2_rows(const uint8_t* w, size_t row_bytes, int n, float cap, const void* const* act, int nt,
+                             float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
+        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
+        const void* const* a = act + t0;
+        float* const* o = ff + t0;
+        switch (k) {
+            case 1: up_relu2_rows<1>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 2: up_relu2_rows<2>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 3: up_relu2_rows<3>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 4: up_relu2_rows<4>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 5: up_relu2_rows<5>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 6: up_relu2_rows<6>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            case 7: up_relu2_rows<7>(w, row_bytes, n, cap, a, o, r0, r1); break;
+            default: up_relu2_rows<8>(w, row_bytes, n, cap, a, o, r0, r1); break;
         }
-        const __m512 v = _mm512_maskz_mul_ps(pos, vcap, th);
-        return _mm512_mul_ps(v, v);
-    };
-
-    int i = 0;
-    for (; i + 16 <= n; i += 16) _mm512_storeu_ps(p + i, eval16(_mm512_loadu_ps(p + i)));
-    if (i < n) {
-        const __mmask16 m = (uint16_t) ((1u << (n - i)) - 1u);
-        _mm512_mask_storeu_ps(p + i, m, eval16(_mm512_maskz_loadu_ps(m, p + i)));
     }
 }
 
+void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+    const int n_groups = n_ff / 32;
+    const int n_chunks = n_embd / 64;
+    const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < total) tmp.resize(total);
+    std::memcpy(tmp.data(), down_blob, total);
+
+    const uint8_t* src = tmp.data();
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t row_bytes = (size_t) n_groups * 17u;
+
+    for (int cg = 0; cg < n_groups; ++cg) {
+        uint8_t* g_dst = down_blob + (size_t) cg * group_bytes;
+        uint8_t* cols = g_dst + (size_t) n_embd;
+        for (int r = 0; r < n_embd; ++r) {
+            g_dst[r] = src[(size_t) r * row_bytes + (size_t) cg * 17u];
+        }
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const int r_lo_base = ch * 64;
+            const int r_hi_base = r_lo_base + 32;
+            const size_t ch_off = (size_t) ch * 32u;
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t* b_lo = src + (size_t) (r_lo_base + k) * row_bytes + (size_t) cg * 17u + 1u;
+                const uint8_t* b_hi = src + (size_t) (r_hi_base + k) * row_bytes + (size_t) cg * 17u + 1u;
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t vlo = b_lo[m];
+                    const uint8_t vhi = b_hi[m];
+                    cols[(size_t) m * col_stride + ch_off + (size_t) k] =
+                        (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+                    cols[(size_t) (m + 16) * col_stride + ch_off + (size_t) k] =
+                        (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
+                }
+            }
+        }
+    }
+}
+
+void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    constexpr int kSparseMaxT = 6;
+    const bool align128 = ((r1 - r0) % 128) == 0 && (r0 % 128) == 0;
+    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT) {
+        const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
+        const float* const* f = ff + t0;
+        float* const* o = out + t0;
+        if (align128 && k == 1) {
+            sparse_down_128<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+        } else if (align128 && k == 2) {
+            sparse_down_128<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+        } else {
+            switch (k) {
+                case 1: sparse_down_64<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 2: sparse_down_64<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 3: sparse_down_64<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 4: sparse_down_64<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 5: sparse_down_64<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                default: sparse_down_64<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+            }
+        }
+    }
+}
 }  // namespace basalt::kernels::cpu

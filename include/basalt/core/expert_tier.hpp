@@ -132,6 +132,12 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// Gateless MXFP4 (ReLU2) experts on an AVX-512 CPU, every expert in pinned RAM on one card: attach() permutes the RAM
+    /// W_down rows into the column-major layout (kernels::cpu::mxfp4_permute_down_colmajor) so the CPU pool skips the
+    /// zero columns of h, and every copy of a RAM expert to the card is un-permuted there (unpermute_mxfp4_down_*_gpu).
+    /// Opt-in: a model sets it only when everything else that copies the RAM experts to a card (its prompt staging)
+    /// un-permutes them too (ExpertTier::sparse_down() says whether it took). False: the RAM experts are left as read.
+    bool sparse_down = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -393,6 +399,9 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// True when the RAM experts' W_down are column-major (ExpertTierSpec::sparse_down took): a copy of one to a card
+    /// needs unpermute_mxfp4_down_*_gpu over its fmt(layer).down_off bytes on.
+    bool sparse_down() const { return sparse_down_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -691,6 +700,10 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool sparse_down_ = false;
+    uint8_t* sparse_down_copy_scratch_ = nullptr;    ///< one W_down, for copies on copy_stream_
+    uint8_t* sparse_down_fetch_scratch_ = nullptr;   ///< one W_down, for copies on fetch_stream_
+    void init_sparse_down();
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
@@ -728,5 +741,31 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
     }
     return used;
 }
+
+// ---- the column-major MXFP4 W_down (kernels::cpu::mxfp4_permute_down_colmajor) back to block_mxfp4 rows on a card ----
+// A W_down is [n_out][n_in] (n_out = the expert's n_embd rows, a multiple of 64; n_in = its n_ff, a multiple of 32). Each
+// call launches on `stream` on the current device (any card: no per-device state, nothing synchronous, so a CUDA graph
+// can capture it) and returns the launch's error, cudaErrorInvalidValue for a shape the layout does not take.
+
+/// Bytes of one MXFP4 W_down [n_out][n_in]: n_out * (n_in / 32) * 17.
+size_t mxfp4_down_bytes(int64_t n_out, int64_t n_in);
+/// dst_rowmajor = the row-major form of src_colmajor (both on the card, not overlapping).
+cudaError_t unpermute_mxfp4_down_gpu(const uint8_t* src_colmajor, uint8_t* dst_rowmajor, int n_embd, int n_ff,
+                                     cudaStream_t stream);
+/// In place through `scratch_dev` (mxfp4_down_bytes of card memory).
+cudaError_t unpermute_mxfp4_down_inplace_gpu(uint8_t* down_dev, uint8_t* scratch_dev, int n_embd, int n_ff,
+                                             cudaStream_t stream);
+/// In place, the scratch taken from the stream's memory pool (cudaMallocAsync) and given back behind the launch.
+cudaError_t unpermute_mxfp4_down_inplace_gpu(void* down_dev, int64_t n_out, int64_t n_in, cudaStream_t stream);
+/// In place for `n_experts` W_down at down_base + i * slot_stride (>= mxfp4_down_bytes apart), `scratch_slots` of them at
+/// a time through `scratch_dev` (scratch_slots * mxfp4_down_bytes): per batch, one kernel over all their tiles and one
+/// strided copy back, so n_experts <= scratch_slots is two launches whatever the count.
+cudaError_t unpermute_mxfp4_down_batch_inplace_gpu(uint8_t* down_base, size_t slot_stride, int n_experts,
+                                                   uint8_t* scratch_dev, int scratch_slots, int n_embd, int n_ff,
+                                                   cudaStream_t stream);
+/// The batch above with its scratch from the stream's memory pool, min(count, max_slots) W_down of it (max_slots 0: 32),
+/// given back behind the copies.
+cudaError_t unpermute_mxfp4_down_strided_inplace_gpu(void* base, int count, size_t stride_bytes, int64_t n_out,
+                                                     int64_t n_in, cudaStream_t stream, int max_slots = 0);
 
 }  // namespace basalt::core

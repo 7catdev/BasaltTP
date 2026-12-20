@@ -47,8 +47,20 @@ bool ExpertTier::bulk_place(int layer, int e) {
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
-        ce != cudaSuccess) {
+    const uint8_t* src = blob_of(layer, e);
+    cudaError_t ce = cudaSuccess;
+    if (!sparse_down_) {
+        ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, copy_stream_);
+    } else {   // the column-major W_down through the copy scratch, back to rows on the way into the slot
+        const size_t down_off = fmt_[(size_t) layer].down_off;
+        ce = cudaMemcpyAsync(dst, src, down_off, cudaMemcpyHostToDevice, copy_stream_);
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(sparse_down_copy_scratch_, src + down_off, (size_t) bytes - down_off,
+                                 cudaMemcpyHostToDevice, copy_stream_);
+        if (ce == cudaSuccess)
+            ce = unpermute_mxfp4_down_gpu(sparse_down_copy_scratch_, dst + down_off, s_.n_embd, s_.n_ff, copy_stream_);
+    }
+    if (ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
         bulk_submit_failed_ = true;
         return false;

@@ -307,6 +307,277 @@ int check_dispatch() {
     return bad;
 }
 
+// The scalar inverse of mxfp4_permute_down_colmajor (the layout its header describes), for the round trip.
+std::vector<uint8_t> unpermute_ref(const std::vector<uint8_t>& cm, int H, int FF) {
+    const int G = FF / 32;
+    const size_t row_bytes = (size_t) G * 17, group_bytes = (size_t) H * 17, col_stride = (size_t) H / 2;
+    std::vector<uint8_t> rm(cm.size());
+    for (int cg = 0; cg < G; ++cg) {
+        const uint8_t* g = cm.data() + (size_t) cg * group_bytes;
+        for (int r = 0; r < H; ++r) {
+            uint8_t* blk = rm.data() + (size_t) r * row_bytes + (size_t) cg * 17;
+            blk[0] = g[r];
+            const size_t byte = (size_t) (r / 64) * 32 + (size_t) (r % 32);
+            const int shift = (r % 64) >= 32 ? 4 : 0;
+            for (int m = 0; m < 16; ++m) {
+                const int lo = (g[H + (size_t) m * col_stride + byte] >> shift) & 15;
+                const int hi = (g[H + (size_t) (m + 16) * col_stride + byte] >> shift) & 15;
+                blk[1 + m] = (uint8_t) (lo | hi << 4);
+            }
+        }
+    }
+    return rm;
+}
+
+void random_mxfp4(std::vector<uint8_t>& w, std::mt19937& rng) {
+    for (size_t i = 0; i < w.size(); i += 17) {
+        w[i] = (uint8_t) (118 + rng() % 14);
+        for (int k = 1; k < 17; ++k) w[i + k] = (uint8_t) rng();
+    }
+}
+
+// The gateless ReLU2 expert's AVX-512 rows (#3406): the fused up + squared ReLU against the two-step path (bitwise) and
+// std::tanh in double; the column-major W_down's round trip; the sparse FP32 down rows on ~82%-zero h against double
+// precision, the dense Q8_0 rows (reported), and themselves alone and in any batch or row split (bitwise).
+int check_relu2_and_sparse(int H, int FF) {
+    if constexpr (basalt::platform::kArm64) {
+        (void) H, (void) FF;
+        return 0;
+    } else {
+    if (!cpu::cpu_avx512_ok()) return 0;
+    constexpr int T = 8;
+    constexpr float cap = 7.0f;
+    const size_t up_row = ggml_row_size(GGML_TYPE_MXFP4, H);
+    const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
+    std::vector<uint8_t> w_up(up_row * FF), w_dn(dn_row * H);
+    std::mt19937 rng(2026 + H);
+    random_mxfp4(w_up, rng);
+    random_mxfp4(w_dn, rng);
+    const auto* q = ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0);
+    const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    const auto* dx = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    std::vector<std::vector<uint8_t>> packed(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, H)));
+    std::vector<std::vector<float>> x(T, std::vector<float>(H));
+    std::vector<std::vector<float>> two(T, std::vector<float>(FF)), got(T, std::vector<float>(FF));
+    std::vector<std::vector<double>> up_exp(T, std::vector<double>(FF));
+    const void* act[T];
+    float *two_p[T], *got_p[T];
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    for (int t = 0; t < T; ++t) {
+        for (float& v : x[t]) v = nd(rng);
+        q->from_float(x[t].data(), packed[t].data(), H);
+        dx->to_float(packed[t].data(), x[t].data(), H);
+        act[t] = packed[t].data();
+        two_p[t] = two[t].data();
+        got_p[t] = got[t].data();
+    }
+    // the two-step path native_gu_rows took before the fused rows
+    cpu::mxfp4_512_down_rows(w_up.data(), up_row, H, act, T, two_p, 0, FF);
+    for (int t = 0; t < T; ++t) cpu::mxfp4_512_relu2_cap(two_p[t], FF, cap);
+    std::vector<float> wrow(std::max(H, FF));
+    for (int r = 0; r < FF; ++r) {
+        dw->to_float(w_up.data() + up_row * (size_t) r, wrow.data(), H);
+        for (int t = 0; t < T; ++t) {
+            double da = 0.0;
+            for (int i = 0; i < H; ++i) da += (double) wrow[i] * (double) x[t][i];
+            const double vd = da > 0.0 ? (double) cap * std::tanh(da / (double) cap) : 0.0;
+            up_exp[t][r] = vd * vd;
+        }
+    }
+    int bad = 0;
+    size_t up_bits = 0, zeros = 0, seen = 0;
+    double up_abs = 0.0, up_rel = 0.0;
+    for (int nt : {1, 2, 3, 4, 6, 8}) {
+        for (int off = 0; off + nt <= T; off += std::max(1, T - nt)) {
+            cpu::mxfp4_512_up_relu2_rows(w_up.data(), up_row, H, cap, act + off, nt, got_p, 0, FF);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r) {
+                    const float g = got[t][r];
+                    up_bits += std::memcmp(&g, &two[t + off][r], 4) != 0;
+                    zeros += g == 0.f;
+                    ++seen;
+                    const double e = std::abs((double) g - up_exp[t + off][r]);
+                    up_abs = std::max(up_abs, e);
+                    if (up_exp[t + off][r] > 1e-3) up_rel = std::max(up_rel, e / up_exp[t + off][r]);
+                    if (!std::isfinite(g) || e > 1e-3 + 1e-3 * up_exp[t + off][r]) ++bad;
+                }
+        }
+    }
+    {   // a split at an odd row: the same bits as the whole range
+        std::vector<std::vector<float>> sl(4, std::vector<float>(FF, -99.f));
+        float* sp[4] = {sl[0].data(), sl[1].data(), sl[2].data(), sl[3].data()};
+        cpu::mxfp4_512_up_relu2_rows(w_up.data(), up_row, H, cap, act, 4, sp, 0, 513);
+        cpu::mxfp4_512_up_relu2_rows(w_up.data(), up_row, H, cap, act, 4, sp, 513, FF);
+        for (int t = 0; t < 4; ++t)
+            if (std::memcmp(sp[t], two_p[t], (size_t) FF * sizeof(float)) != 0) ++bad;
+    }
+    bad += up_bits != 0;
+    std::printf("  AVX512    up_relu2 (%dx%d): vs two-step bit_diff=%zu | vs f64 abs=%.3e rel(>1e-3)=%.3e | zero %.1f%% %s\n",
+                H, FF, up_bits, up_abs, up_rel, 100.0 * (double) zeros / (double) seen, bad ? "FAIL" : "ok");
+
+    // the column-major layout: a byte-exact round trip
+    std::vector<uint8_t> w_perm = w_dn;
+    cpu::mxfp4_permute_down_colmajor(w_perm.data(), H, FF);
+    const bool moved = w_perm != w_dn, round = unpermute_ref(w_perm, H, FF) == w_dn;
+    int bad_sp = (!moved || !round) ? 1 : 0;
+    std::printf("  AVX512    permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", H, FF, w_perm.size(),
+                moved && round ? "byte-exact" : "FAIL");
+
+    std::vector<std::vector<float>> ff(T, std::vector<float>(FF, 0.f));
+    std::vector<std::vector<uint8_t>> ff_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    const float* ffp[T];
+    const void* q8p[T];
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < FF; ++c)
+            if (ud(rng) < 0.18f) ff[t][c] = std::abs(nd(rng));
+        q->from_float(ff[t].data(), ff_q8[t].data(), FF);
+        ffp[t] = ff[t].data();
+        q8p[t] = ff_q8[t].data();
+    }
+    std::vector<std::vector<float>> dn_dense(T, std::vector<float>(H)), dn_got(T, std::vector<float>(H)),
+        dn_single(T, std::vector<float>(H));
+    std::vector<std::vector<double>> dn_exp(T, std::vector<double>(H));
+    float *dn_out[T], *dn_dp[T];
+    for (int t = 0; t < T; ++t) {
+        dn_out[t] = dn_got[t].data();
+        dn_dp[t] = dn_dense[t].data();
+    }
+    cpu::mxfp4_512_down_rows(w_dn.data(), dn_row, FF, q8p, T, dn_dp, 0, H);
+    for (int r = 0; r < H; ++r) {
+        dw->to_float(w_dn.data() + dn_row * (size_t) r, wrow.data(), FF);
+        for (int t = 0; t < T; ++t) {
+            double sum = 0.0;
+            for (int c = 0; c < FF; ++c) sum += (double) wrow[c] * (double) ff[t][c];
+            dn_exp[t][r] = sum;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float* f1[1] = {ffp[t]};
+        float* o1[1] = {dn_single[t].data()};
+        cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+    }
+    double sp_abs = 0.0, sp_rel = 0.0, q8_abs = 0.0, q8_rel = 0.0;
+    size_t batch_bits = 0;
+    for (int nt : {1, 2, 3, 4, 6, 8}) {
+        for (int off = 0; off + nt <= T; off += std::max(1, T - nt)) {
+            cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp + off, nt, dn_out, 0, H);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < H; ++r) {
+                    const double v = dn_out[t][r], ref = dn_exp[t + off][r];
+                    batch_bits += std::memcmp(&dn_out[t][r], &dn_single[t + off][r], 4) != 0;
+                    const double ef = std::abs(v - ref), eq = std::abs((double) dn_dense[t + off][r] - ref);
+                    sp_abs = std::max(sp_abs, ef);
+                    sp_rel = std::max(sp_rel, ef / std::max(1e-3, std::abs(ref)));
+                    q8_abs = std::max(q8_abs, eq);
+                    q8_rel = std::max(q8_rel, eq / std::max(1e-3, std::abs(ref)));
+                    if (!std::isfinite(v) || ef > 1e-4 + 1e-4 * std::abs(ref)) ++bad_sp;
+                }
+            if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
+                std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
+                float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
+                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 0, 128);
+                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 128, 320);
+                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
+                for (int t = 0; t < 3; ++t)
+                    if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
+            }
+        }
+    }
+    bad_sp += batch_bits != 0;
+    std::printf("  AVX512    sparse_down (%dx%d, 82%% zero): vs f64 abs=%.3e rel=%.3e | dense q8 vs f64 abs=%.3e "
+                "rel=%.3e | batch bit_diff=%zu %s\n",
+                H, FF, sp_abs, sp_rel, q8_abs, q8_rel, batch_bits, bad_sp ? "FAIL" : "ok");
+    return bad + bad_sp;
+    }
+}
+
+// The gateless ReLU2 expert rows (#3406) at a layer's real size, over an arena past the caches: the up rows as before
+// (dense rows, then the vectorized squared ReLU) and fused, the down rows dense on Q8_0 h and sparse on FP32 h.
+void bench_relu2_sparse(int H, int FF, int threads) {
+    if constexpr (basalt::platform::kArm64) {
+        (void) H, (void) FF, (void) threads;
+    } else {
+    if (!cpu::cpu_avx512_ok()) return;
+    constexpr int n_exp = 128, T = 4;
+    const size_t up_row = ggml_row_size(GGML_TYPE_MXFP4, H), dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
+    const size_t up_bytes = up_row * FF, dn_bytes = dn_row * H;
+    std::mt19937 rng(7);
+    std::vector<uint8_t> up_arena((size_t) n_exp * up_bytes), dn_arena((size_t) n_exp * dn_bytes);
+    random_mxfp4(up_arena, rng);
+    random_mxfp4(dn_arena, rng);
+    std::vector<uint8_t> dn_perm = dn_arena;
+    for (int e = 0; e < n_exp; ++e) cpu::mxfp4_permute_down_colmajor(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
+    std::vector<std::vector<uint8_t>> a_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, H)));
+    std::vector<std::vector<uint8_t>> h_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));
+    std::vector<std::vector<float>> h_f(T, std::vector<float>(FF, 0.f));
+    const auto* q = ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    std::vector<float> xv(H);
+    const void *ap[T], *hp[T];
+    const float* fp[T];
+    for (int t = 0; t < T; ++t) {
+        for (float& v : xv) v = nd(rng);
+        for (int c = 0; c < FF; ++c)
+            if (ud(rng) < 0.18f) h_f[t][c] = std::abs(nd(rng));
+        q->from_float(xv.data(), a_q8[t].data(), H);
+        q->from_float(h_f[t].data(), h_q8[t].data(), FF);
+        ap[t] = a_q8[t].data();
+        hp[t] = h_q8[t].data();
+        fp[t] = h_f[t].data();
+    }
+    auto one = [&](const char* label, int mode, int nt, int nthr) {
+        const int rows = mode < 2 ? FF : H;
+        const size_t bytes = mode < 2 ? up_bytes : dn_bytes;
+        constexpr int reps = 4;
+        std::vector<std::vector<float>> out((size_t) nthr * nt, std::vector<float>(rows));
+        std::atomic<int> ready{0}, go{0};
+        const int per = ((rows / 64 + nthr - 1) / nthr) * 64;
+        std::vector<std::thread> th;
+        std::vector<double> secs(nthr);
+        for (int tid = 0; tid < nthr; ++tid)
+            th.emplace_back([&, tid] {
+                const int r0 = std::min(rows, tid * per), r1 = std::min(rows, r0 + per);
+                float* op[T];
+                for (int t = 0; t < nt; ++t) op[t] = out[(size_t) tid * nt + t].data();
+                ready.fetch_add(1);
+                while (!go.load()) {}
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int rep = 0; rep < reps && r0 < r1; ++rep)
+                    for (int e = 0; e < n_exp; ++e) {
+                        const uint8_t* up = up_arena.data() + (size_t) e * up_bytes;
+                        if (mode == 0) {
+                            cpu::mxfp4_512_down_rows(up, up_row, H, ap, nt, op, r0, r1);
+                            for (int t = 0; t < nt; ++t) cpu::mxfp4_512_relu2_cap(op[t] + r0, r1 - r0, 7.f);
+                        } else if (mode == 1) {
+                            cpu::mxfp4_512_up_relu2_rows(up, up_row, H, 7.f, ap, nt, op, r0, r1);
+                        } else if (mode == 2) {
+                            cpu::mxfp4_512_down_rows(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
+                        } else {
+                            cpu::mxfp4_512_sparse_down_rows(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
+                        }
+                    }
+                secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            });
+        while (ready.load() < nthr) {}
+        go.store(1);
+        for (auto& x : th) x.join();
+        double mx = 0.0;
+        for (double v : secs) mx = std::max(mx, v);
+        std::printf("  %dx%d %-16s nt=%d %2dT: %7.1f us/expert  %6.2f GB/s (dense bytes)\n", H, FF, label, nt, nthr,
+                    mx * 1e6 / ((double) n_exp * reps), (double) bytes * n_exp * reps / mx / 1e9);
+    };
+    const int nthr = std::min(10, threads);
+    for (int nt : {1, 2, 4}) {
+        one("up+relu2 2-step", 0, nt, nthr);
+        one("up_relu2 fused", 1, nt, nthr);
+        one("down dense q8", 2, nt, nthr);
+        one("down sparse f32", 3, nt, nthr);
+    }
+    }
+}
+
 void run_bench() {
     const int hw = std::max(1, (int) std::thread::hardware_concurrency());
     const int threads = std::min(24, hw);
@@ -389,6 +660,8 @@ void run_bench() {
             }
         }
     }
+    bench_relu2_sparse(1024, 2048, threads);
+    bench_relu2_sparse(768, 4096, threads);
 }
 
 }  // namespace
@@ -452,6 +725,8 @@ int main(int argc, char** argv) {
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }
     bad += check_dispatch();
+    bad += check_relu2_and_sparse(1024, 2048);
+    bad += check_relu2_and_sparse(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

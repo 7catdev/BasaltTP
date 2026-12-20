@@ -376,6 +376,12 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
+        static const bool avx512_up = cpu_avx512_ok();
+        if (avx512_up && f.up_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_ff, (int) f.n_embd)) {
+            // the same bits as the two steps below, a 64-row stretch at a time while its outputs are in L1
+            mxfp4_512_up_relu2_rows(blob + f.up_off, f.up_row, (int) f.n_embd, f.relu2_cap, act, nt, ff, r0, r1);
+            return;
+        }
         NativeFmt u = f;
         u.relu2_cap = 0.f;
         u.d_type = f.up_type;
