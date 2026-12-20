@@ -336,7 +336,7 @@ public:
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                       std::vector<ImgKey> imgs, ConvCheckpoint& c);
+                       std::vector<ImgKey> imgs, ConvCheckpoint& c, const basalt::core::RunningState* ready = nullptr);
     /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
     /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
     /// failing the request, and the conversation is read again when it returns.
