@@ -55,12 +55,21 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     // The payload is published at system scope (relaxed), ahead of the system fence and the ring's release.
     for (int i = threadIdx.x; i < n; i += kRingThreads)
         cuda::atomic_ref<int32_t, cuda::thread_scope_system>(ids_m[i]).store(ids[i], cuda::memory_order_relaxed);
-    for (int r = 0; r < rows; ++r)
-        if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) {
-                const size_t i = (size_t) r * width + c;
-                cuda::atomic_ref<float, cuda::thread_scope_system>(x_m[i]).store(x[i], cuda::memory_order_relaxed);
-            }
+    for (int r = 0; r < rows; ++r) {
+        if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
+        const float* src = x + (size_t) r * width;
+        float* dst = x_m + (size_t) r * width;
+        if (width == 3 * kRingThreads) {
+            const int t = threadIdx.x;
+            const float a = src[t], b = src[t + kRingThreads], c = src[t + 2 * kRingThreads];
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t]).store(a, cuda::memory_order_relaxed);
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t + kRingThreads]).store(b, cuda::memory_order_relaxed);
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t + 2 * kRingThreads]).store(c, cuda::memory_order_relaxed);
+        } else {
+            for (int c = threadIdx.x; c < width; c += kRingThreads)
+                cuda::atomic_ref<float, cuda::thread_scope_system>(dst[c]).store(src[c], cuda::memory_order_relaxed);
+        }
+    }
     // One system fence, by thread 0 after the barrier: bar.sync orders every thread's payload stores before thread 0's
     // fence at CTA scope, and fence.sc.sys is cumulative over what thread 0 has observed (the PTX model's causality
     // order), so it covers the whole block's payload as 256 fences would.
