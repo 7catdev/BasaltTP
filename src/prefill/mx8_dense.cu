@@ -369,11 +369,14 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t width, int64_t p
     CUtensorMap m{};
     const cuuint64_t dim[2] = {(cuuint64_t) width, (cuuint64_t) rows}, str[1] = {(cuuint64_t) pitch};
     const cuuint32_t box[2] = {(cuuint32_t) box_w, (cuuint32_t) box_rows}, es[2] = {1, 1};
-    if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
-                          CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "prefill mxfp8 dense: tensor map for a [%lld x %lld] matrix", (long long) rows,
-                           (long long) width);
+    const CUresult cr = f == nullptr
+                            ? CUDA_ERROR_NOT_FOUND
+                            : f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (cr != CUDA_SUCCESS) {
+        basalt::log::error("basalt", "prefill mxfp8 dense: tensor map for a [%lld x %lld] matrix (err=%d base=%p)",
+                           (long long) rows, (long long) width, (int) cr, base);
         std::exit(1);
     }
     std::memcpy(out, &m, sizeof m);
