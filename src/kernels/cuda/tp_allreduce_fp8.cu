@@ -1,13 +1,11 @@
-// src/kernels/cuda/tp_allreduce_fp8.cu - block-scaled FP8 E4M3 sliced 2-GPU P2P all-reduce for prefill.
+// src/kernels/cuda/tp_allreduce_fp8.cu - block-scaled INT8 (Q8_0, BF16 scale) sliced 2-GPU P2P all-reduce for prefill.
 //
-// Each 32-element block along a row encodes as 32 E4M3 codes (32 B) + 1 UE8M0 power-of-two scale (1 B), cutting
-// P2P traffic by 1.94x relative to BF16 (1.03125 vs 2 B/elem) while reusing the existing TpSync sliced receive
-// buffers with zero extra VRAM.
+// Each 32-element block along a row encodes as 32 signed INT8 codes (32 B) + 1 BF16 exact scale (2 B), cutting
+// P2P traffic by 1.88x relative to BF16 (1.0625 vs 2 B/elem) while preserving full 7-bit mantissa precision
+// (~45 dB SNR vs ~25 dB for FP8+UE8M0) and reusing the existing TpSync sliced receive buffers with zero extra VRAM.
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -43,7 +41,7 @@ Fp8SliceLayout fp8_slice_layout(int rows, int row_elems, int slices, int s) noex
         slice_bounds(rows, slices, i, r0, nr);
         const size_t half_elems = (size_t) nr * h;
         const size_t scale_off = (half_elems + 15u) & ~(size_t) 15u;
-        const size_t scale_bytes = half_elems >> 5;
+        const size_t scale_bytes = (half_elems >> 5) * sizeof(uint16_t);
         const size_t half_bytes = scale_off + ((scale_bytes + 15u) & ~(size_t) 15u);
         out = {cur, scale_off, half_bytes};
         cur += half_bytes;
@@ -56,43 +54,39 @@ size_t fp8_total_bytes(int rows, int row_elems, int slices) noexcept {
     return last.off + last.bytes;
 }
 
-__device__ __forceinline__ float ue8m0_to_f32(uint8_t sb) {
-    uint32_t bits = (uint32_t) sb << 23;
-    bits = (sb == 0u) ? 0x00400000u : bits;
-    bits = (sb == 255u) ? 0u : bits;
-    return __uint_as_float(bits);
+__device__ __forceinline__ float bf16_scale_to_f32(uint16_t sb) {
+    return __uint_as_float((uint32_t) sb << 16);
 }
 
-__device__ __forceinline__ void encode_ue8m0(float amax, uint8_t& sb, float& inv) {
-    if (amax == 0.0f) {
+__device__ __forceinline__ void encode_q8_bf16(float amax, uint16_t& sb, float& inv) {
+    if (!(amax > 0.0f) || !isfinite(amax)) {
         sb = 0u;
         inv = 0.0f;
         return;
     }
-    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-    if (e < -127) e = -127;
-    if (e > 127) e = 127;
-    sb = (uint8_t) (e + 127);
-    inv = (sb == 0u)   ? __uint_as_float(0x7F000000u)
-        : (sb == 254u) ? __uint_as_float(0x00400000u)
-                       : __uint_as_float((uint32_t) (254 - sb) << 23);
+    const float raw = amax * (1.0f / 127.0f);
+    uint32_t u = __float_as_uint(raw);
+    if (u < 0x7F7F0000u && (u & 0xFFFFu)) u += 0x00010000u;   // ceil to BF16 so |x| / scale <= 127
+    sb = (uint16_t) (u >> 16);
+    const float s = __uint_as_float((uint32_t) sb << 16);
+    inv = s > 0.0f ? (1.0f / s) : 0.0f;
 }
 
-__device__ __forceinline__ uint32_t f32x4_to_fp8x4(float4 v, float inv) {
-    const __nv_fp8x2_storage_t lo =
-        __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const __nv_fp8x2_storage_t hi =
-        __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
-    return (uint32_t) lo | ((uint32_t) hi << 16);
+__device__ __forceinline__ uint32_t f32x4_to_q8x4(float4 v, float inv) {
+    auto q = [inv](float x) -> uint32_t {
+        int i = __float2int_rn(x * inv);
+        i = i < -127 ? -127 : (i > 127 ? 127 : i);
+        return (uint32_t) (i & 0xFF);
+    };
+    return q(v.x) | (q(v.y) << 8) | (q(v.z) << 16) | (q(v.w) << 24);
 }
 
-__device__ __forceinline__ float4 fp8x4_to_f32x4(uint32_t packed, float scale) {
-    const __half2_raw h0r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (packed & 0xFFFFu), __NV_E4M3);
-    const __half2_raw h1r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (packed >> 16), __NV_E4M3);
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0r));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1r));
-    return make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
+__device__ __forceinline__ float4 q8x4_to_f32x4(uint32_t packed, float scale) {
+    const float b0 = (float) static_cast<int8_t>(packed & 0xFFu);
+    const float b1 = (float) static_cast<int8_t>((packed >> 8) & 0xFFu);
+    const float b2 = (float) static_cast<int8_t>((packed >> 16) & 0xFFu);
+    const float b3 = (float) static_cast<int8_t>(packed >> 24);
+    return make_float4(b0 * scale, b1 * scale, b2 * scale, b3 * scale);
 }
 
 // Each warp of 32 lanes covers 4 independent 32-element blocks (8 lanes per block, 1 float4 per lane).
@@ -110,7 +104,7 @@ tp_pack_fp8_half_kernel(const float* __restrict__ in_local, const float* __restr
     for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
         const int64_t src_off = (int64_t) row * row_elems + c0;
         uint32_t* dst_c = reinterpret_cast<uint32_t*>(out_codes + (size_t) row * h);
-        uint8_t* dst_s = out_scales + (size_t) row * hs;
+        uint16_t* dst_s = reinterpret_cast<uint16_t*>(out_scales) + (size_t) row * hs;
         for (int vi = (int) threadIdx.x; vi < hv_pad; vi += kThreads) {
             float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
             float amax = 0.f;
@@ -125,11 +119,11 @@ tp_pack_fp8_half_kernel(const float* __restrict__ in_local, const float* __restr
             }
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-            uint8_t sb = 0u;
+            uint16_t sb = 0u;
             float inv = 0.f;
-            encode_ue8m0(amax, sb, inv);
+            encode_q8_bf16(amax, sb, inv);
             if (vi < hv) {
-                dst_c[vi] = f32x4_to_fp8x4(a, inv);
+                dst_c[vi] = f32x4_to_q8x4(a, inv);
                 if (part == 0) dst_s[vi >> 3] = sb;
             }
         }
@@ -149,9 +143,9 @@ tp_sliced_sum_fp8_kernel(const float* __restrict__ in_local, const float* __rest
     for (int row = (int) blockIdx.x; row < nr; row += (int) gridDim.x) {
         const int64_t row_off = (int64_t) row * row_elems + c0;
         const uint32_t* rc = reinterpret_cast<const uint32_t*>(recv_codes + (size_t) row * h);
-        const uint8_t* rs = recv_scales + (size_t) row * hs;
+        const uint16_t* rs = reinterpret_cast<const uint16_t*>(recv_scales) + (size_t) row * hs;
         uint32_t* dst_c = reinterpret_cast<uint32_t*>(out_codes + (size_t) row * h);
-        uint8_t* dst_s = out_scales + (size_t) row * hs;
+        uint16_t* dst_s = reinterpret_cast<uint16_t*>(out_scales) + (size_t) row * hs;
         for (int vi = (int) threadIdx.x; vi < hv_pad; vi += kThreads) {
             float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
             float amax = 0.f;
@@ -162,18 +156,18 @@ tp_sliced_sum_fp8_kernel(const float* __restrict__ in_local, const float* __rest
                     const float4 a2 = *reinterpret_cast<const float4*>(in_local2 + row_off + col);
                     a.x += a2.x; a.y += a2.y; a.z += a2.z; a.w += a2.w;
                 }
-                const float4 b = fp8x4_to_f32x4(rc[vi], ue8m0_to_f32(rs[vi >> 3]));
+                const float4 b = q8x4_to_f32x4(rc[vi], bf16_scale_to_f32(rs[vi >> 3]));
                 const float4 r0 = rank == 0 ? a : b, r1 = rank == 0 ? b : a;
                 sum = make_float4(r0.x + r1.x, r0.y + r1.y, r0.z + r1.z, r0.w + r1.w);
                 amax = fmaxf(fmaxf(fabsf(sum.x), fabsf(sum.y)), fmaxf(fabsf(sum.z), fabsf(sum.w)));
             }
 #pragma unroll
             for (int off = 4; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-            uint8_t sb = 0u;
+            uint16_t sb = 0u;
             float inv = 0.f;
-            encode_ue8m0(amax, sb, inv);
+            encode_q8_bf16(amax, sb, inv);
             if (vi < hv) {
-                dst_c[vi] = f32x4_to_fp8x4(sum, inv);
+                dst_c[vi] = f32x4_to_q8x4(sum, inv);
                 if (part == 0) dst_s[vi >> 3] = sb;
             }
         }

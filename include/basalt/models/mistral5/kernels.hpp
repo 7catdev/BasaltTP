@@ -375,13 +375,13 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, void* stream);
 
-/// Same as `stream_step_bf16_halves`, reading split block-scaled FP8 E4M3 halves (32-elem blocks: codes [rows][W/2],
-/// UE8M0 scales [rows][W/64]).
+/// Same as `stream_step_bf16_halves`, reading split block-scaled INT8 halves (32-elem blocks: signed int8 codes
+/// [rows][W/2], uint16_t BF16 scales [rows][W/64] passed as 16B-aligned uint8_t*).
 void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
                             const uint8_t* hi_scales, const float* write, const float* retain, float max_forget,
                             const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
-/// RMSNorm over split block-scaled FP8 E4M3 halves (`rows` x `width`), writing rank's `width/2` half directly as BF16.
+/// RMSNorm over split block-scaled INT8 halves (`rows` x `width`), writing rank's `width/2` half directly as BF16.
 void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
                                 const uint8_t* hi_scales, const float* norm, int rows, int width, int rank, float eps,
                                 uint16_t* out_bf16, void* stream);

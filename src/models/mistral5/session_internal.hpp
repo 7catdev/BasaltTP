@@ -261,28 +261,21 @@ private:
         Drafts ds;
         std::map<uint64_t, core::CapturedGraph> graphs;
         std::map<uint64_t, core::CapturedGraph> settle_graphs;
-        std::map<int, core::CapturedGraph> spec_graphs;
-        std::set<int> spec_direct;
     };
     bool init_tp2(std::string& err);
     void destroy_tp2();
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
-    /// `pos`: the rows' positions (null: w.io's); `on`: the stream it runs on (null: the rank's).
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
-                         int mtp_slot = -1, const int32_t* pos = nullptr, cudaStream_t on = nullptr);
-    /// W11: a decode window's MTP history of all its rows, on the side stream behind the window (session_tp2_draft.cpp).
-    bool spec_mtp_tp2(int rank, int rows, std::string& err);
-    /// The rank streams wait for a speculative MTP history still running beside them.
-    void join_spec_tp2();
+                         int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                      bool exact_logits = false);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, bool keys_only, bool xq = false, cudaStream_t on = nullptr);
+                       const int32_t* pos, bool keys_only, bool xq = false);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
@@ -309,17 +302,6 @@ private:
     bool head_exact_ = true;                 // false when mx_vhead ran (lazy exact mmvq on copy_logits/logprobs/resample)
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
     void* vhead_scr_[2] = {};                // zeroed once per rank for mx_vhead (#3508)
-    // W11: a steady decode window's MTP history (every row, positions pos0 - 1 ..) runs on each rank's side stream
-    // behind the window while the host reads its picks; settle keeps it for the accepted rows (the rows past them sit
-    // at positions past mtp_next_, which the next history or draft writes again) instead of running its own.
-    int32_t* spec_pos_d_[2] = {};            // device [kRows] per rank: the history's positions
-    int32_t* spec_pos_h_ = nullptr;          // portable pinned [kStage][kRows], guarded by stage_ev_
-    cudaEvent_t spec_fork_ev_[2] = {}, spec_done_ev_[2] = {};
-    std::map<int, core::CapturedGraph> spec_graphs_;   // rank 0's by rows (rank 1's: r1_.spec_graphs)
-    std::set<int> spec_direct_;
-    bool spec_pending_ = false;              // launched and not yet waited for by the rank streams
-    int spec_rows_ = 0;                      // the rows of the window at spec_pos0_ it holds (0: none)
-    int64_t spec_pos0_ = -1;
     bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
     bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools

@@ -31,7 +31,7 @@ namespace {
 std::vector<uint64_t> tp_cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});   // the MTP block's too
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
     return per;
 }
 
@@ -105,7 +105,7 @@ bool Session::init_tp2(std::string& err) {
         cells = (uint8_t*) *std::min_element(at.begin(), at.end());
         caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
-        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], m_.kv_fmt(), cs};
+        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
         TpBump b{fixed, 0};
@@ -136,11 +136,6 @@ bool Session::init_tp2(std::string& err) {
     }
     for (int s = 0; s < kStage; ++s)
         ok0 = ok0 && cudaEventCreateWithFlags(&mtp_io_ev_[0][s], cudaEventDisableTiming) == cudaSuccess;
-    if (mtp) {
-        spec_pos_d_[0] = (int32_t*) alloc((size_t) kRows * sizeof(int32_t), ok0);
-        ok0 = ok0 && cudaEventCreateWithFlags(&spec_fork_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
-              cudaEventCreateWithFlags(&spec_done_ev_[0], cudaEventDisableTiming) == cudaSuccess;
-    }
     if (!ok0) { cudaGetLastError(); err = "out of VRAM for Rank 0 TP=2 logits"; return false; }
 
     bool ok1 = true;
@@ -159,18 +154,13 @@ bool Session::init_tp2(std::string& err) {
         }
         for (int s = 0; s < kStage; ++s)
             mem_ok = mem_ok && cudaEventCreateWithFlags(&mtp_io_ev_[1][s], cudaEventDisableTiming) == cudaSuccess;
-        if (mtp) {
-            spec_pos_d_[1] = (int32_t*) core::device_take(r1_.bufs, (size_t) kRows * sizeof(int32_t), mem_ok);
-            mem_ok = mem_ok && cudaEventCreateWithFlags(&spec_fork_ev_[1], cudaEventDisableTiming) == cudaSuccess &&
-                     cudaEventCreateWithFlags(&spec_done_ev_[1], cudaEventDisableTiming) == cudaSuccess;
-        }
         if (!mem_ok) { cudaGetLastError(); e1 = "out of VRAM for Rank 1 TP=2 logits"; ok1 = false; }
     });
     if (!ok1) { err = e1; return false; }
 
     // Audit M3: ALL shared host staging buffers use cudaHostAllocPortable.
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + kStage * 5 * kRows) * 4, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + kStage * 4 * kRows) * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "cannot pin TP=2 portable staging";
         return false;
     }
@@ -180,7 +170,6 @@ bool Session::init_tp2(std::string& err) {
     static_assert(kStage <= 4, "keep_h_ staging slots");
     keep_h_ = pick_h_ + 32;
     mtp_io_h_ = keep_h_ + 4;
-    spec_pos_h_ = mtp_io_h_ + (size_t) kStage * 4 * kRows;
     *keep_h_ = 0;
 
     if (mtp) {
@@ -220,7 +209,6 @@ bool Session::init_tp2(std::string& err) {
 }
 
 void Session::destroy_tp2() {
-    if (m_.tp_worker().active()) join_spec_tp2();
     if (stream_) cudaStreamSynchronize(stream_);
     if (m_.tp_worker().active()) {
         m_.tp_worker().run([this] {
@@ -230,10 +218,7 @@ void Session::destroy_tp2() {
                 if (e) cudaEventDestroy(e);
             for (cudaEvent_t& e : mtp_io_ev_[1])
                 if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {spec_fork_ev_[1], spec_done_ev_[1]})
-                if (e) cudaEventDestroy(e);
             r1_.graphs.clear();
-            r1_.spec_graphs.clear();
             r1_.ds.graphs.clear();
             r1_.settle_graphs.clear();
             for (void* p : r1_.bufs) cudaFree(p);
@@ -245,10 +230,7 @@ void Session::destroy_tp2() {
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t& e : mtp_io_ev_[0])
         if (e) cudaEventDestroy(e);
-    for (cudaEvent_t e : {spec_fork_ev_[0], spec_done_ev_[0]})
-        if (e) cudaEventDestroy(e);
     graphs_.clear();
-    spec_graphs_.clear();
     ds_.graphs.clear();
     settle_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -257,7 +239,6 @@ void Session::destroy_tp2() {
 
 // Audit C5: 2-rank transaction with rollback on refusal/failure so both ranks always back identical positions.
 bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
-    join_spec_tp2();   // a restore writes the cells and states on the rank streams next
     refused = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
@@ -332,8 +313,6 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
-    join_spec_tp2();
-    spec_rows_ = 0;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
         [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
@@ -342,8 +321,6 @@ void Session::kv_trim_tp2(int64_t positions) {
 }
 
 bool Session::settle_tp2(int64_t pos, std::string& err) {
-    join_spec_tp2();
-    const int spec_rows = std::exchange(spec_rows_, 0);
     if (pos == 0) {
         win_rows_ = 0; mtp_next_ = 0;
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
@@ -373,10 +350,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;
-    const int m_all = (m_.mtp(0) && from < to) ? (int) (to - from) : 0;
-    // W11: the window's speculative history wrote these rows already (the same tokens, positions and states)
-    const bool spec_hit = m_all > 0 && from == win_pos_ - 1 && spec_pos0_ == win_pos_ && m_all <= spec_rows;
-    const int m = spec_hit ? 0 : m_all;
+    const int m = (m_.mtp(0) && from < to) ? (int) (to - from) : 0;
     const bool starts_hlast = (m > 0 && from == win_pos_ - 1);
 
     // Merge ALL m MTP history rows (h_last + tap[0..m-2]) into ONE contiguous staging slot & ONE mtp_history_tp2 call!
@@ -533,8 +507,8 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
 }
 
 void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                            const int32_t* pos, bool keys_only, bool xq, cudaStream_t on) {
-    const cudaStream_t st = on ? on : rank == 0 ? stream_ : r1_.stream;
+                            const int32_t* pos, bool keys_only, bool xq) {
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
@@ -722,7 +696,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const int r0 = (int) m_.head(0).rows;
         const int r1 = (int) m_.head(1).rows;
         bk::native_quantize_q8_1(hx, w.xq, E, head, st);
-        // use_vhead holds on both ranks or neither (forward_tp2), so both run the all-max's epoch.  Each shard's cutoff
+        // use_vhead holds on both ranks or neither (forward_tp2), so both run the all-max's epoch. Each shard's cutoff
         // bounds the whole vocabulary's 64th approximate logit: the larger one spares GPU 1's lower-logit half most of
         // its rescoring and still rescores every row the whole head's top 64 can come from.
         static_assert(bk::kMxVheadMaxCols <= bk::kTpAllmaxMax, "a verify head's cutoffs fit one all-max");
@@ -748,8 +722,6 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                           bool exact_logits) {
-    join_spec_tp2();
-    spec_rows_ = 0;
     TpExpertStore* ex = m_.tp_experts();
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
 
@@ -765,13 +737,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         io_slot[w_.R + i] = (int32_t) (pos0 + i);
     }
     keep_h_[slot] = keep_mode;
-    // W11 on a steady decode window: the MTP holds the positions before pos0 - 1 and h_last_ is pos0 - 1's state.
-    // BASALT_M5_TP_NO_W11=1 runs the history in settle instead (A/B: the same drafts either way).
-    static const bool w11_off = [] { const char* e = std::getenv("BASALT_M5_TP_NO_W11"); return e && e[0] == '1'; }();
-    const bool spec = !w11_off && head > 0 && tokens != nullptr && pos0 > 0 && win_rows_ == 0 && mtp_next_ == pos0 - 1 &&
-                      m_.mtp(0) && m_.mtp(1) && spec_pos_d_[0] && spec_pos_d_[1];
-    int32_t* spec_pos = spec_pos_h_ + (size_t) slot * kRows;
-    for (int i = 0; spec && i < rows; ++i) spec_pos[i] = (int32_t) (pos0 - 1 + i);
 
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -853,7 +818,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         cudaEvent_t& sev = rank == 0 ? stage_ev_[slot] : r1_.stage_ev[slot];
         cudaMemcpyAsync(w.io, io_slot, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, st);
         if (head > 0) cudaMemcpyAsync(keep_d_[rank], keep_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        if (spec) cudaMemcpyAsync(spec_pos_d_[rank], spec_pos, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(sev, st);
         if (!m_.tp_gate().arrive(rank)) { er = "TP=2 launch gate aborted"; return false; }
         try {
@@ -865,7 +829,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
             }
-            if (spec && !spec_mtp_tp2(rank, rows, er)) { m_.tp_abort_all(); return false; }
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
             m_.tp_abort_all();
@@ -874,7 +837,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         }
         return true;
     };
-    spec_pending_ = spec;
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
     // Audit C4: BOTH ranks have launched before issue_copies binds Rank 1 copy stream waits to done_ev[1][l]!
     ex->issue_copies(m_.tp_worker());
@@ -886,7 +848,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         return false;
     }
 
-    if (spec) spec_rows_ = rows, spec_pos0_ = pos0;
     head_full_ = (head == 0 || keep_mode == 0);
     head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
@@ -899,7 +860,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
 // Audit H4 + #3508: lazily recompute exact full-vocab logits (if mx_vhead ran) or re-gather Rank 1's half (if keep_d=1).
 bool Session::ensure_full_logits_tp2(std::string& err) {
     if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
-    join_spec_tp2();   // the recompute reuses w.xq
     const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
     const bool recompute = !head_exact_;
     const int row_off = std::max(0, win_rows_ - T);

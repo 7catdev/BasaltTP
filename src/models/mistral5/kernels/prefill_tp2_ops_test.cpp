@@ -330,7 +330,7 @@ void test_tp_sliced_fp8_halves() {
             }
         }
         const double cos_s = cosine_sim(ref_v.data(), got_v.data(), ref_v.size());
-        expect(ds == 0 && do_ == 0 && db == 0 && cos_s >= 0.999,
+        expect(ds == 0 && do_ == 0 && db == 0 && cos_s >= 0.9999,
                "tp_sliced_fp8 + stream_step_fp8_halves R=%d W=%d (diffs=%zu/%zu/%zu cos=%.6f)", rows, W, ds, do_, db,
                cos_s);
 
@@ -779,12 +779,16 @@ void test_pf_turbo_and_moe_sort() {
         const int h = W / 2, hs_n = h / 32;
         lc.resize((size_t) rows * h);
         hc.resize((size_t) rows * h);
-        ls.resize((size_t) rows * hs_n);
-        hs.resize((size_t) rows * hs_n);
-        for (auto& v : lc) v = (uint8_t) (rng.next() & 0x7eu);
-        for (auto& v : hc) v = (uint8_t) (rng.next() & 0x7eu);
-        for (auto& v : ls) v = (uint8_t) (120u + (rng.next() % 10u));
-        for (auto& v : hs) v = (uint8_t) (120u + (rng.next() % 10u));
+        ls.resize((size_t) rows * hs_n * 2);
+        hs.resize((size_t) rows * hs_n * 2);
+        for (auto& v : lc) v = (uint8_t) ((int8_t) ((int) (rng.next() % 255u) - 127));
+        for (auto& v : hc) v = (uint8_t) ((int8_t) ((int) (rng.next() % 255u) - 127));
+        auto* ls16 = reinterpret_cast<uint16_t*>(ls.data());
+        auto* hs16 = reinterpret_cast<uint16_t*>(hs.data());
+        for (size_t i = 0; i < (size_t) rows * hs_n; ++i) {
+            ls16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(rng.uni(0.002f, 0.02f)));
+            hs16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(rng.uni(0.002f, 0.02f)));
+        }
     };
     constexpr int W = 3072;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
@@ -900,8 +904,8 @@ void test_pf_turbo_and_moe_sort() {
         const int h = W / 2, hs_n = h / 32;
         DBuf<float> ds_f32(0, st_n), dy(0, (size_t) rows * W);
         DBuf<uint16_t> ds_bf16(0, st_n);
-        DBuf<uint8_t> dlc(0, (size_t) rows * h), dls(0, (size_t) rows * hs_n);
-        DBuf<uint8_t> dhc(0, (size_t) rows * h), dhs(0, (size_t) rows * hs_n), d_act(0, act_b);
+        DBuf<uint8_t> dlc(0, (size_t) rows * h), dls(0, (size_t) rows * hs_n * 2);
+        DBuf<uint8_t> dhc(0, (size_t) rows * h), dhs(0, (size_t) rows * hs_n * 2), d_act(0, act_b);
         m5::StreamRead r_f32{d_log.p, d_norm.p, dy.p, nullptr, nullptr};
         m5::PfStreamRead r_bf16{{d_log.p, d_norm.p, nullptr, nullptr, nullptr}, d_act.p};
         const float ms_ref = bench([&] {

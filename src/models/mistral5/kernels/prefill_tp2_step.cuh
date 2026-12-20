@@ -187,9 +187,9 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
             const bool is_lo = (i < h);
             const int li = is_lo ? i : (i - h);
             const uint8_t* cp = is_lo ? (a.lo_codes + (size_t) r * h + li) : (a.hi_codes + (size_t) r * h + li);
-            const uint8_t sb =
-                is_lo ? a.lo_scales[(size_t) r * hs + (li >> 5)] : a.hi_scales[(size_t) r * hs + (li >> 5)];
-            u = fp8x4_to_f32x4(*reinterpret_cast<const uint32_t*>(cp), ue8m0_to_f32(sb));
+            const uint16_t* sp = reinterpret_cast<const uint16_t*>(is_lo ? a.lo_scales : a.hi_scales);
+            const uint16_t sb = sp[(size_t) r * hs + (li >> 5)];
+            u = q8x4_to_f32x4(*reinterpret_cast<const uint32_t*>(cp), bf16_scale_to_f32(sb));
         }
     } else if constexpr (kUpd == PfUpdateKind::Bf16Halves) {
         if (a.write) {
@@ -338,9 +338,9 @@ __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) 
             if (a.write) {
                 const int hi_i = i - h;
                 const uint8_t code = (i < h) ? a.lo_codes[(size_t) r * h + i] : a.hi_codes[(size_t) r * h + hi_i];
-                const uint8_t sb =
-                    (i < h) ? a.lo_scales[(size_t) r * hs + (i >> 5)] : a.hi_scales[(size_t) r * hs + (hi_i >> 5)];
-                u = fp8_to_f32(code, ue8m0_to_f32(sb));
+                const uint16_t* sp = reinterpret_cast<const uint16_t*>(i < h ? a.lo_scales : a.hi_scales);
+                const uint16_t sb = sp[(size_t) r * hs + ((i < h ? i : hi_i) >> 5)];
+                u = q8_to_f32(code, bf16_scale_to_f32(sb));
             }
         } else if constexpr (kUpd == PfUpdateKind::Bf16Halves) {
             if (a.write) {

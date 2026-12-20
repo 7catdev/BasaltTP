@@ -38,7 +38,7 @@ constexpr int kTpMaxChunk = 16384;
 inline bool pf_bf16_streams_env() {
     static const bool v = [] {
         const char* e = std::getenv("BASALT_M5_TP_PF_BF16_STREAMS");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     return v;
 }

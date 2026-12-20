@@ -682,7 +682,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     if (rows <= 0 || s.heads <= 0) return;
     static const int mode = []() -> int {
         const char* e = std::getenv("BASALT_M5_GDP_SCAN_TC");
-        if (!e || !*e) return 2;
+        if (!e || !*e) return 1;
         return std::atoi(e);
     }();
     const bool aligned = ((ld_ab & 3) == 0) && (ld_ab >= (int64_t) s.heads * (1 + s.n + s.rec_n())) &&

@@ -47,24 +47,20 @@ __device__ __forceinline__ float block_sum(float v) {
     return tot;
 }
 
-__device__ __forceinline__ float ue8m0_to_f32(uint8_t sb) {
-    uint32_t bits = (uint32_t) sb << 23;
-    bits = (sb == 0u) ? 0x00400000u : bits;
-    bits = (sb == 255u) ? 0u : bits;
-    return __uint_as_float(bits);
+__device__ __forceinline__ float bf16_scale_to_f32(uint16_t sb) {
+    return __uint_as_float((uint32_t) sb << 16);
 }
 
-__device__ __forceinline__ float fp8_to_f32(uint8_t code, float scale) {
-    const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3);
-    return __half2float(*reinterpret_cast<const __half*>(&hr)) * scale;
+__device__ __forceinline__ float q8_to_f32(uint8_t code, float scale) {
+    return (float) static_cast<int8_t>(code) * scale;
 }
 
-__device__ __forceinline__ float4 fp8x4_to_f32x4(uint32_t packed, float scale) {
-    const __half2_raw h0r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (packed & 0xFFFFu), __NV_E4M3);
-    const __half2_raw h1r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (packed >> 16), __NV_E4M3);
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0r));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1r));
-    return make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
+__device__ __forceinline__ float4 q8x4_to_f32x4(uint32_t packed, float scale) {
+    const float b0 = (float) static_cast<int8_t>(packed & 0xFFu);
+    const float b1 = (float) static_cast<int8_t>((packed >> 8) & 0xFFu);
+    const float b2 = (float) static_cast<int8_t>((packed >> 16) & 0xFFu);
+    const float b3 = (float) static_cast<int8_t>(packed >> 24);
+    return make_float4(b0 * scale, b1 * scale, b2 * scale, b3 * scale);
 }
 
 // ---- SM-balanced gdp_scan_prompt_tp2 --------------------------------------------------------------------------------
@@ -334,9 +330,9 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
         if (a.write) {
             const int hi_i = i - h;
             const uint8_t code = (i < h) ? a.lo_codes[(size_t) r * h + i] : a.hi_codes[(size_t) r * h + hi_i];
-            const uint8_t sb =
-                (i < h) ? a.lo_scales[(size_t) r * hs + (i >> 5)] : a.hi_scales[(size_t) r * hs + (hi_i >> 5)];
-            u = fp8_to_f32(code, ue8m0_to_f32(sb));
+            const uint16_t* sc_p = reinterpret_cast<const uint16_t*>(i < h ? a.lo_scales : a.hi_scales);
+            const uint16_t sb = sc_p[(size_t) r * hs + ((i < h ? i : hi_i) >> 5)];
+            u = q8_to_f32(code, bf16_scale_to_f32(sb));
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -416,15 +412,15 @@ rms_norm_fp8_halves_kshard_kernel(const uint8_t* __restrict__ lo_codes, const ui
     const int64_t r = blockIdx.x;
     const int half = width >> 1, nv = width >> 2, nvh = half >> 2, hs = half >> 5;
     const uint32_t* lc = reinterpret_cast<const uint32_t*>(lo_codes + (size_t) r * half);
-    const uint8_t* ls = lo_scales + (size_t) r * hs;
+    const uint16_t* ls = reinterpret_cast<const uint16_t*>(lo_scales) + (size_t) r * hs;
     const uint32_t* hc = reinterpret_cast<const uint32_t*>(hi_codes + (size_t) r * half);
-    const uint8_t* hs_p = hi_scales + (size_t) r * hs;
+    const uint16_t* hs_p = reinterpret_cast<const uint16_t*>(hi_scales) + (size_t) r * hs;
     const float4* nm4 = reinterpret_cast<const float4*>(norm);
     uint2* dst2 = reinterpret_cast<uint2*>(out_bf16 + (size_t) r * half);
     auto load_x = [&](int v) -> float4 {
-        if (v < nvh) return fp8x4_to_f32x4(lc[v], ue8m0_to_f32(ls[v >> 3]));
+        if (v < nvh) return q8x4_to_f32x4(lc[v], bf16_scale_to_f32(ls[v >> 3]));
         const int hv = v - nvh;
-        return fp8x4_to_f32x4(hc[hv], ue8m0_to_f32(hs_p[hv >> 3]));
+        return q8x4_to_f32x4(hc[hv], bf16_scale_to_f32(hs_p[hv >> 3]));
     };
     auto pack = [](float4 v) -> uint2 {
         const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);

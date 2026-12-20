@@ -19,10 +19,10 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h,
-                              std::string& err, int mtp_slot, const int32_t* pos, cudaStream_t on) {
+                              std::string& err, int mtp_slot) {
     const MtpWeights& mt = *m_.mtp(rank);
     const int E = g_.n_embd;
-    const cudaStream_t st = on ? on : rank == 0 ? stream_ : r1_.stream;
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
     if (staged_io != nullptr) {
         cudaMemcpyAsync(w.io, staged_io, (size_t) 2 * w.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
@@ -33,57 +33,13 @@ bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, st);
-    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, pos ? pos : w.io + w.R, true, false, st);
+    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("TP=2 mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);
         return false;
     }
     return true;
-}
-
-// W11: the history settle would run for the window's accepted rows, for every row: tokens w.io[0..rows) (the window's),
-// positions pos0 - 1 + i (spec_pos_d_), states h_last then the window's taps (as settle's starts_hlast case).  It forks
-// to the side stream after the window's graph, so the host's wait on the rank stream does not wait for it; the rank
-// streams wait for spec_done_ev_ (join_spec_tp2) before anything reuses the window's scratch.
-bool Session::spec_mtp_tp2(int rank, int rows, std::string& err) {
-    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
-    Work& w = rank == 0 ? w_ : r1_.w;
-    const float* rtap = rank == 0 ? tap_ : r1_.tap;
-    const float* rh_last = rank == 0 ? h_last_ : r1_.h_last;
-    const size_t E = (size_t) g_.n_embd;
-    auto emit = [&](std::string& er) -> bool {
-        cudaMemcpyAsync(w.hn, rh_last, E * 4, cudaMemcpyDeviceToDevice, side);
-        if (rows > 1) cudaMemcpyAsync(w.hn + E, rtap, (size_t) (rows - 1) * E * 4, cudaMemcpyDeviceToDevice, side);
-        return mtp_history_tp2(rank, w, rows, nullptr, w.hn, er, -1, spec_pos_d_[rank], side);
-    };
-    auto& graphs = rank == 0 ? spec_graphs_ : r1_.spec_graphs;
-    std::set<int>& direct = rank == 0 ? spec_direct_ : r1_.spec_direct;
-    if (!graphs.count(rows) && !direct.count(rows)) {
-        core::CapturedGraph gr;
-        std::string ce;
-        bool ok = gr.begin(side, ce);
-        if (ok && !emit(ce)) { std::string ig; (void) gr.end(side, ig); ok = false; }
-        if (ok && gr.end(side, ce)) graphs.emplace(rows, std::move(gr));
-        else { (void) cudaGetLastError(); direct.insert(rows); }
-    }
-    cudaEventRecord(spec_fork_ev_[rank], st);
-    cudaStreamWaitEvent(side, spec_fork_ev_[rank], 0);
-    const auto g = graphs.find(rows);
-    const bool ok = g != graphs.end() ? g->second.launch(side, err) : emit(err);
-    cudaEventRecord(spec_done_ev_[rank], side);
-    if (const cudaError_t ce = cudaGetLastError(); ok && ce != cudaSuccess) {
-        err = std::string("TP=2 speculative MTP history: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    return ok;
-}
-
-void Session::join_spec_tp2() {
-    if (!spec_pending_) return;
-    m_.tp_worker().run_pair([&] { cudaStreamWaitEvent(stream_, spec_done_ev_[0], 0); },
-                            [&] { cudaStreamWaitEvent(r1_.stream, spec_done_ev_[1], 0); });
-    spec_pending_ = false;
 }
 
 void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
@@ -258,7 +214,6 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
 }
 
 model::Result Session::set_low_memory_tp2(bool low, int64_t& expert_slots) {
-    join_spec_tp2();
     std::string e;
     TpExpertStore* ex = m_.tp_experts();
     auto sync2 = [&] { m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); }); };

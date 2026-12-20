@@ -168,10 +168,10 @@ void tp_sliced_slice_bf16(const TpSlicedBf16& p, int s, const TpSync& sync, void
                           const uint16_t*& lo_bf16, const uint16_t*& hi_bf16);
 void tp_sliced_end_bf16(const TpSlicedBf16& p, const TpSync& sync, void* stream);
 
-/// Sliced prompt all-reduce (contiguous 1D block-scaled FP8 E4M3 reduce-scatter + all-gather).
-/// 32 floats -> 32B E4M3 codes + 1B UE8M0 scale (1.03125 B/elem), reusing the existing P2P sliced buffers with
+/// Sliced prompt all-reduce (contiguous 1D block-scaled INT8 reduce-scatter + all-gather).
+/// 32 floats -> 32B signed INT8 codes + 2B BF16 scale (1.0625 B/elem), reusing the existing P2P sliced buffers with
 /// zero extra VRAM. Per half-slice: codes[half_elems] (16B aligned) followed at scale_off = (half_elems + 15) & ~15
-/// by scales[half_elems / 32]. Requires P2P link, sliced_f32=true allocation, and row_elems % 64 == 0.
+/// by uint16_t BF16 scales[half_elems / 32]. Requires P2P link, sliced_f32=true allocation, and row_elems % 64 == 0.
 struct TpSlicedFp8 {
     const float* in = nullptr;
     const float* in2 = nullptr;
