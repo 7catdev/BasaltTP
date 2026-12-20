@@ -434,6 +434,171 @@ int run(bool bench_full) {
                     g_old / g_new);
     return fails;
 }
+
+int run_relu2_tests(bool bench_full) {
+    int fails = 0;
+    alignas(16) static uint8_t w16[16], o16[16];
+    struct FitCase {
+        const char* what;
+        bool got, want;
+    } fcs[] = {
+        {"sh_up (2048,3072)", mx::dense_relu2_fits(3072, w16, 2048, o16), true},
+        {"mlp.up (6144,3072)", mx::dense_relu2_fits(3072, w16, 6144, o16), true},
+        {"K 768 (not mult 512)", mx::dense_relu2_fits(768, w16, 2048, o16), false},
+        {"N 200 (not mult 128)", mx::dense_relu2_fits(3072, w16, 200, o16), false},
+        {"w 8B off 16", mx::dense_relu2_fits(3072, w16 + 8, 2048, o16), false},
+        {"out 8B off 16", mx::dense_relu2_fits(3072, w16, 2048, o16 + 8), false},
+    };
+    if (!bench_full) {
+        for (const FitCase& c : fcs) {
+            fails += c.got != c.want;
+            std::printf("dense_relu2_fits %-22s %s (%s)\n", c.what, c.got ? "accept" : "refuse",
+                        c.got == c.want ? "OK" : "FAIL");
+        }
+    }
+    struct R2Shape {
+        const char* name;
+        int64_t N, K;
+    };
+    const R2Shape shapes[] = {{"sh_up", 2048, 3072}, {"mlp.up", 6144, 3072}};
+    const std::vector<int64_t> parity_m = {1, 17, 192, 2048, 4096};
+    const std::vector<int64_t> bench_m = {2048, 16384};
+    constexpr int64_t Tmax = 16384;
+    constexpr float kCap = 2.0f;
+    std::mt19937 rng(0x52454c55u);
+
+    std::printf("\n| relu2 shape | N | K | M | moe_relu2 us | TMA_relu2 us | speedup |\n"
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for (const R2Shape& s : shapes) {
+        std::vector<uint8_t> hw((size_t) s.N * (s.K / 128) * 132);
+        fill_blocks(hw, rng);
+        std::vector<uint16_t> hx((size_t) Tmax * s.K);
+        fill_x(hx, rng);
+        uint8_t *dw = nullptr, *d_ref = nullptr, *d_got = nullptr;
+        uint16_t* dx = nullptr;
+        void* d_act = nullptr;
+        int32_t* d_bounds = nullptr;
+        ck(cudaMalloc(&dw, hw.size()), "r2 w");
+        ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "r2 w h2d");
+        ck(cudaMalloc(&dx, hx.size() * 2), "r2 x");
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "r2 x h2d");
+        ck(cudaMalloc(&d_act, mx::act_bytes(Tmax, s.K)), "r2 act");
+        ck(cudaMalloc(&d_ref, mx::act_bytes(Tmax, s.N)), "r2 ref");
+        ck(cudaMalloc(&d_got, mx::act_bytes(Tmax, s.N)), "r2 got");
+        ck(cudaMalloc(&d_bounds, 16 * 4), "r2 bounds");
+
+        auto run_moe_r2 = [&](int64_t T) {
+            mx::Product p;
+            p.base = dw;
+            p.w_rows = s.N;
+            p.w_cols = s.K;
+            p.n = 1;
+            p.act = d_act;
+            p.act_rows = T;
+            p.bounds = d_bounds;
+            p.blk_off = d_bounds + 2;
+            p.blocks = mx::max_blocks(T, 1);
+            p.relu2_act = d_ref;
+            p.relu2_rows = T;
+            p.relu2_cap = kCap;
+            mx::run(p, nullptr);
+        };
+        auto check_eq = [&](const char* tag, int64_t T) {
+            const size_t nbytes = mx::act_bytes(T, s.N);
+            const size_t soff = mx::scale_off(T, s.N);
+            const size_t sbytes = (size_t) T * (s.N / 32);
+            std::vector<uint8_t> hr(nbytes), hg(nbytes);
+            ck(cudaMemcpy(hr.data(), d_ref, nbytes, cudaMemcpyDeviceToHost), "r2 d2h ref");
+            ck(cudaMemcpy(hg.data(), d_got, nbytes, cudaMemcpyDeviceToHost), "r2 d2h got");
+            size_t cdiff = 0, sdiff = 0;
+            for (size_t i = 0; i < (size_t) T * s.N; ++i) cdiff += (hr[i] != hg[i]);
+            for (size_t i = 0; i < sbytes; ++i) sdiff += (hr[soff + i] != hg[soff + i]);
+            const bool ok = cdiff == 0 && sdiff == 0;
+            fails += !ok;
+            std::printf("relu2 %-7s %-10s T=%5lld: code_diff=%zu scale_diff=%zu %s\n", s.name, tag, (long long) T,
+                        cdiff, sdiff, ok ? "OK" : "FAIL");
+        };
+
+        if (!bench_full) {
+            for (int64_t T : parity_m) {
+                const int32_t hb[2] = {0, (int32_t) T};
+                ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "r2 bounds");
+                mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+                mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr);
+                ck(cudaMemset(d_ref, 0xA5, mx::act_bytes(T, s.N)), "r2 clr ref");
+                ck(cudaMemset(d_got, 0x5A, mx::act_bytes(T, s.N)), "r2 clr got");
+                run_moe_r2(T);
+                mx::dense_relu2_mxfp8(dw, s.N, s.K, d_act, T, kCap, d_got, nullptr);
+                ck(cudaDeviceSynchronize(), "r2 sync");
+                check_eq("random", T);
+            }
+            // Edge cases: all-zero, negative, large positive, NaN/inf inputs
+            const int64_t Te = 256;
+            const int32_t hb[2] = {0, (int32_t) Te};
+            ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "r2e bounds");
+            mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+            std::vector<uint16_t> he((size_t) Te * s.K, 0);
+            const uint16_t h_pos = 0x5640 /*100.0*/, h_neg = 0xD640 /*-100.0*/, h_big = 0x7BFF /*65504*/;
+            const uint16_t h_nan = 0x7E00, h_pinf = 0x7C00, h_ninf = 0xFC00;
+            for (int64_t t = 0; t < Te; ++t) {
+                uint16_t fill = 0;
+                if (t < 32) fill = 0;                          // zero
+                else if (t < 96) fill = (t & 1) ? h_neg : h_pos;  // neg/pos alternating
+                else if (t < 160) fill = h_big;                // huge -> saturates tanh
+                else fill = hx[(size_t) t * s.K];
+                for (int64_t k = 0; k < s.K; ++k) he[(size_t) t * s.K + k] = (t >= 160) ? hx[(size_t) t * s.K + k] : fill;
+            }
+            he[(size_t) 160 * s.K + 7] = h_nan;
+            he[(size_t) 161 * s.K + 511] = h_pinf;
+            he[(size_t) 162 * s.K + s.K - 1] = h_ninf;
+            uint16_t* dxe = nullptr;
+            ck(cudaMalloc(&dxe, he.size() * 2), "r2e x");
+            ck(cudaMemcpy(dxe, he.data(), he.size() * 2, cudaMemcpyHostToDevice), "r2e h2d");
+            mx::quantize_f16(dxe, Te, s.K, s.K, d_act, nullptr);
+            ck(cudaMemset(d_ref, 0xA5, mx::act_bytes(Te, s.N)), "r2e clr ref");
+            ck(cudaMemset(d_got, 0x5A, mx::act_bytes(Te, s.N)), "r2e clr got");
+            run_moe_r2(Te);
+            mx::dense_relu2_mxfp8(dw, s.N, s.K, d_act, Te, kCap, d_got, nullptr);
+            ck(cudaDeviceSynchronize(), "r2e sync");
+            check_eq("edge+nan", Te);
+            cudaFree(dxe);
+        }
+
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        ck(cudaEventCreate(&e0), "r2 ev0");
+        ck(cudaEventCreate(&e1), "r2 ev1");
+        const int reps = bench_full ? 20 : 10;
+        for (int64_t T : bench_m) {
+            const int32_t hb[2] = {0, (int32_t) T};
+            ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "r2b bounds");
+            mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+            mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr);
+            const auto time_us = [&](auto&& f) {
+                for (int i = 0; i < 3; ++i) f();
+                ck(cudaEventRecord(e0), "r2 rec0");
+                for (int i = 0; i < reps; ++i) f();
+                ck(cudaEventRecord(e1), "r2 rec1");
+                ck(cudaEventSynchronize(e1), "r2 sync ev");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "r2 el");
+                return 1000.0 * ms / reps;
+            };
+            const double us_old = time_us([&] { run_moe_r2(T); });
+            const double us_new = time_us([&] { mx::dense_relu2_mxfp8(dw, s.N, s.K, d_act, T, kCap, d_got, nullptr); });
+            std::printf("| %-11s | %4lld | %4lld | %5lld | %12.1f | %12.1f | %6.2fx |\n", s.name, (long long) s.N,
+                        (long long) s.K, (long long) T, us_old, us_new, us_old / us_new);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(dw);
+        cudaFree(dx);
+        cudaFree(d_act);
+        cudaFree(d_ref);
+        cudaFree(d_got);
+        cudaFree(d_bounds);
+    }
+    return fails;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -443,7 +608,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
-    const int fails = run(bench_full);
+    const int fails = run(bench_full) + run_relu2_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

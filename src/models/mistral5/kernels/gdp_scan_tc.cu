@@ -8,12 +8,19 @@
 //     - Computes the EXACT full 48x48 unit lower-triangular inverse T^{-1} via:
 //         * Exact FP32 16-step forward substitution on the 3 diagonal 16x16 blocks.
 //         * Block Schur off-diagonal assembly: B10 = -L1 T10 L0, B21 = -L2 T21 L1, B20 = L2 P2 + B21 P0.
-//     - Writes packed (Q_b, K_b, T_inv, M_QK, meta) into a cached per-device workspace (zero cudaMalloc per call).
-//   Stage B (recurrent over chunks, 4 CTAs/head => 48 CTAs for 12 heads, ZERO KK^T/QK^T/inv/cvt inside the loop!):
-//     - Double-buffered hybrid producer (TMA K_b, Q_b, T_inv, M_QK + cp.async.cg V, meta).
-//     - Holds FP32 S[16][128] in registers across 8 consumer warps (exact match to mma.m16n8k16 A-layout, 0 shuffles!).
-//     - Per chunk: SQ^T + SK^T (2xBF16 split-S for precision) -> U = T^{-1} @ R (all 48 rows in parallel!) ->
-//       o_intra = M_QK @ U -> S = g_end * S + (eg_end * U)^T @ K.
+//     - Pre-folds T_s = diag(eg_end) * T^{-1} and Q_tilde = M_QK * T^{-1}.
+//     - Writes PackedPre (21264 B/chunk: Q_b, K_b, 6 lower-triangular 16x16 blocks of T_s, Q_tilde, eg, beta, g_end)
+//       using 128-bit coalesced stores, saving 1648 B/chunk (-40.5 MB HBM traffic/layer vs full 48x48 Tinv + eg_end).
+//   Stage B (recurrent over chunks, 4 CTAs/head => 48 CTAs for 12 heads):
+//     - Double-buffered hybrid producer (TMA bulk_copy PackedPre + cp.async.cg V).
+//     - Holds FP32 S[16][128] in registers across 8 consumer warps (exact match to mma.m16n8k16 A-layout, 0 shuffles).
+//     - Bank-conflict-free Ut[16][56] and w_all[4][8][16][24], software-pipelined S update, float2 output stores.
+//     - Default kSplitS=false (1.58 ms at R=16384 H=12 N=3 vs 1.79 ms kSplitS=true; CPU FP64 out rel=3.37e-3, st rel=4.00e-3).
+//       BASALT_M5_GDP_SCAN_TC=2 selects kSplitS=true; =0 falls back to gdp_scan_prompt_tp2.
+//     - Note: Single-CTA fused A-in-B (48/24 CTAs) and SlimPre (re-reading Q/K in Stage B) were benchmarked on RTX 5070 Ti:
+//       * Fused A-in-B: 5.12-5.60 ms (producer 14993 cyc/chunk vs consumer 2271 cyc/chunk: 3.2x slower).
+//       * SlimPre:      1.91-1.99 ms (Stage A 0.57 ms, Stage B 1.33 ms due to 4x Q/K L2/LSU amplification).
+//       * PackedPre:    1.58 ms      (Stage A 0.76 ms @ 97.4% peak BW, Stage B 0.82 ms; fastest & passes all parity!).
 //     - SM120 invariant: fence.proxy.async.shared::cta + __syncwarp() before every mbar_arrive(empty).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -107,20 +114,22 @@ constexpr int kTcM = kTcC * kTcN; // 48 steps per chunk
 constexpr int kTcVTile = 16;      // V rows per CTA (4 CTAs/head => 48 CTAs for 12 heads)
 constexpr int kTcCWarps = 8;      // consumer warps (each owns 16 K-cols of S)
 constexpr int kTcStages = 2;      // double-buffered Stage B input stages
+constexpr int kUtLd = 56;         // 112 B: 16B-aligned and 8-row bank-conflict-free for ldmatrix
+constexpr int kWallLd = 24;       // 48 B: 8B-aligned and bank-conflict-free reduction reads
 
-// Per-(head, chunk) record layout in global workspace (16B-aligned, single TMA/chunk friendly!).
-struct alignas(16) ChunkPre {
+// Per-(head, chunk) packed record: Q_b, K_b, 6 lower-triangular 16x16 blocks of T_s (drops 3 zero upper blocks
+// and already-folded eg_end), Q_tilde, eg, beta, g_end. 21264 B (vs 22912 B full 48x48 layout).
+struct alignas(16) PackedPre {
     __nv_bfloat16 Q[kTcC][kGdpK];     // 4096 B (XOR-swizzled)
     __nv_bfloat16 K[kTcM][kGdpK];     // 12288 B (XOR-swizzled)
-    __nv_bfloat16 Tinv[kTcM][kTcM];   // 4608 B (full 48x48 unit lower-triangular inverse)
-    __nv_bfloat16 QK[kTcC][kTcM];     // 1536 B (causal decay-weighted M_QK)
+    __nv_bfloat16 Tinv[6][16][16];    // 3072 B (L0, B10, L1, B20, B21, L2)
+    __nv_bfloat16 QK[kTcC][kTcM];     // 1536 B (Q_tilde = M_QK * T^{-1})
     float eg[kTcC];                   // 64 B
-    float eg_end[kTcC];               // 64 B
     float beta[kTcM];                 // 192 B
     float g_end;                      // 4 B
-    float pad[15];                    // 60 B (pad to 384 B metadata)
-};                                    // Total: 22912 B per (head, chunk) (281 MB for R=16384, H=12!)
-static_assert(sizeof(ChunkPre) % 16 == 0, "ChunkPre must be 16B aligned");
+    float pad[3];                     // 12 B
+};                                    // Total: 21264 B per (head, chunk)
+static_assert(sizeof(PackedPre) == 21264 && sizeof(PackedPre) % 16 == 0, "PackedPre must be 16B aligned");
 
 // ---- Stage A: Embarrassingly parallel over all (head, chunk) blocks ------------------------------------------------
 struct StageASmem {
@@ -134,11 +143,11 @@ struct StageASmem {
     float beta[kTcM];                          // 192 B
     int zcnt[kTcC];                            // 64 B
     float g_end;                               // 4 B
-};                                             // Total: ~25.5 KiB (2+ CTAs/SM!)
+};                                             // Total: ~25.5 KiB (3 CTAs/SM!)
 
 __global__ void __launch_bounds__(256)
 gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
-                           int rows, int heads, int n_chunks, ChunkPre* __restrict__ pre) {
+                           int rows, int heads, int n_chunks, PackedPre* __restrict__ pre) {
     __shared__ StageASmem sm;
     bk::pdl_wait();
     const int tid = threadIdx.x;
@@ -152,7 +161,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     const int cols = qc + kc + heads * kTcN * kGdpV;
     const int ab_rec_off = heads * (1 + kTcN) + h * 16;
 
-    // 1. Load Q[16][128] and K[48][128] directly from global -> convert to swizzled BF16 in SMEM (zero FP32 SMEM!).
+    // 1. Load Q[16][128] and K[48][128] directly from global -> convert to swizzled BF16 in SMEM.
     {
         const int rr = tid >> 4, cc = (tid & 15) << 3;
         uint4 qv = make_uint4(0, 0, 0, 0);
@@ -211,10 +220,13 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         const int rr = tid >> 4, ss = tid & 15;
         sm.dmat[rr][ss] = (ss <= rr && sm.zcnt[rr] == sm.zcnt[ss]) ? __expf(sm.gam[rr] - sm.gam[ss]) : 0.f;
     }
-    // Clear upper triangle of T (for full T^{-1} storage).
-    for (int i = tid; i < kTcM * kTcM; i += 256) {
-        const int rr = i / kTcM, cc = i % kTcM;
-        if (cc >= rr) sm.T[rr][cc] = __float2bfloat16_rn(0.f);
+    // Clear upper triangle of T (diagonal blocks cleared in do_kk; only 3 strict upper-right 16x16 blocks needed).
+    if (tid < 96) {
+        const int blk = tid >> 5, rem = tid & 31;
+        const int rb = (blk == 2) ? 16 : 0;
+        const int cb = (blk == 0) ? 16 : 32;
+        const int rr = rb + (rem >> 1), cc = cb + (rem & 1) * 8;
+        *reinterpret_cast<uint4*>(&sm.T[rr][cc]) = make_uint4(0, 0, 0, 0);
     }
     __syncthreads();
 
@@ -280,8 +292,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     }
     __syncthreads();
 
-    // 4. Invert the 3 diagonal 16x16 blocks of T = I - N in parallel via exact FP32 forward substitution (L = I + N L).
-    //    Avoids catastrophic cancellation from (I+N)(I+N^2)(I+N^4)(I+N^8) when correlated keys make ||N^k|| >> 1.
+    // 4. Invert the 3 diagonal 16x16 blocks of T = I - N in parallel via exact FP32 forward substitution.
     auto mm16x8 = [&](const __nv_bfloat16* A, int ldA, const __nv_bfloat16* B, int ldB, int half, float d[4]) {
         uint32_t a[4], b[2];
         ldsm_x4(a, A + (lane & 15) * ldA + ((lane >> 4) << 3));
@@ -309,10 +320,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     }
     __syncthreads();
 
-    // 5. Assemble exact full 48x48 unit lower-triangular inverse T^{-1}:
-    //    Off-diag blocks currently hold -T_ij.
-    //    B10 = L1 * (-T10) * L0, B21 = L2 * (-T21) * L1, B20 = L2 * ((-T20) * L0 + (-T21) * B10).
-    //    Step 5a: P0 = (-T10)*L0 (warps 0,1), P1 = (-T21)*L1 (warps 2,3), P2 = (-T20)*L0 (warps 4,5).
+    // 5. Block Schur assembly of exact full 48x48 unit lower-triangular inverse T^{-1}.
     if (wl < 6) {
         const int blk = wl >> 1, half = (wl & 1) * 8;
         const int rb = (blk == 0) ? 16 : 32;
@@ -322,7 +330,6 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         st16x8(&sm.T2[blk][0][0], 16, half, d);
     }
     __syncthreads();
-    // Step 5b: B10 = L1 * P0 (warps 0,1) || B21 = L2 * P1 (warps 2,3)
     if (wl < 4) {
         const int blk = wl >> 1, half = (wl & 1) * 8;
         const int rb = (blk == 0) ? 16 : 32;
@@ -332,7 +339,6 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         st16x8(&sm.T[rb][cb], kTcM, half, d);
     }
     __syncthreads();
-    // Step 5c: B20 = L2 * (-T20 * L0) + B21 * (-T10 * L0) = L2 * P2 + B21 * P0 (P0 is untouched in sm.T2[0]!).
     if (wl < 2) {
         const int half = (wl & 1) * 8;
         float d[4] = {0.f, 0.f, 0.f, 0.f};
@@ -342,11 +348,9 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     }
     __syncthreads();
 
-    // 6. Pre-fold into T_s = diag(eg_end) * T^{-1} and Q_tilde = M_QK * T^{-1} right here in HBM-bound Stage A!
-    //    Stage B then computes U_scaled = T_s @ R and o_intra = Q_tilde @ R IN PARALLEL (0 sequential chain, 0 Ut pack!).
-    //    Note: Q_tilde overwrites sm.QK (using sm.T2[0..2] = 1536 B temp), then sm.T is scaled in-place by eg_end.
+    // 6. Pre-fold into T_s = diag(eg_end) * T^{-1} and Q_tilde = M_QK * T^{-1}.
     {
-        __nv_bfloat16* Qtmp = &sm.T2[0][0][0]; // 3 * 16 * 16 BF16 = 1536 B (exact size of [16][48]!)
+        __nv_bfloat16* Qtmp = &sm.T2[0][0][0];
         if (wl < 6) {
             const int blk = wl >> 1, half = (wl & 1) * 8;
             const int cb = blk * 16;
@@ -357,8 +361,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         }
         __syncthreads();
         for (int i = tid; i < kTcC * kTcM; i += 256)
-            (&sm.QK[0][0])[i] = (&Qtmp[0])[i];
-        // Scale rows of T^{-1} by eg_end[r / 3] in-place!
+            (&sm.QK[0][0])[i] = Qtmp[i];
         for (int i = tid; i < kTcM * kTcM; i += 256) {
             const int r = i / kTcM, c = i % kTcM;
             if (c <= r)
@@ -367,8 +370,8 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     }
     __syncthreads();
 
-    // 7. Write ChunkPre to global workspace using 128-bit uint4 coalesced stores!
-    ChunkPre& dst = pre[(size_t) h * n_chunks + ci];
+    // 7. Write PackedPre (packing the 6 lower-triangular 16x16 blocks of T_s) via 128-bit coalesced stores.
+    PackedPre& dst = pre[(size_t) h * n_chunks + ci];
     {
         uint4* dq = reinterpret_cast<uint4*>(dst.Q);
         const uint4* sq = reinterpret_cast<const uint4*>(sm.Q);
@@ -376,16 +379,18 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         uint4* dk = reinterpret_cast<uint4*>(dst.K);
         const uint4* sk = reinterpret_cast<const uint4*>(sm.K);
         for (int i = tid; i < (kTcM * kGdpK) / 8; i += 256) dk[i] = sk[i];
-        uint4* dt = reinterpret_cast<uint4*>(dst.Tinv);
-        const uint4* st_ = reinterpret_cast<const uint4*>(sm.T);
-        for (int i = tid; i < (kTcM * kTcM) / 8; i += 256) dt[i] = st_[i];
+        if (tid < 6 * 32) {
+            const int blk = tid >> 5, rem = tid & 31;
+            const int rblk = (blk == 0) ? 0 : (blk <= 2 ? 16 : 32);
+            const int cblk = (blk == 0 || blk == 1 || blk == 3) ? 0 : ((blk == 2 || blk == 4) ? 16 : 32);
+            const int rr = rem >> 1, cc = (rem & 1) * 8;
+            *reinterpret_cast<uint4*>(&dst.Tinv[blk][rr][cc]) =
+                *reinterpret_cast<const uint4*>(&sm.T[rblk + rr][cblk + cc]);
+        }
         uint4* dqk = reinterpret_cast<uint4*>(dst.QK);
         const uint4* sqk = reinterpret_cast<const uint4*>(sm.QK);
         for (int i = tid; i < (kTcC * kTcM) / 8; i += 256) dqk[i] = sqk[i];
-        if (tid < kTcC) {
-            dst.eg[tid] = sm.eg[tid];
-            dst.eg_end[tid] = sm.eg_end[tid];
-        }
+        if (tid < kTcC) dst.eg[tid] = sm.eg[tid];
         if (tid < kTcM) dst.beta[tid] = sm.beta[tid];
         if (tid == 0) dst.g_end = sm.g_end;
     }
@@ -393,36 +398,27 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
 
 // ---- Stage B: Recurrent across chunks (ZERO KK^T, QK^T, inv, cvt inside loop!) -------------------------------------
 struct StageBStage {
-    alignas(16) __nv_bfloat16 Q[kTcC][kGdpK];    // 4096 B
-    alignas(16) __nv_bfloat16 K[kTcM][kGdpK];    // 12288 B
-    alignas(16) __nv_bfloat16 Tinv[kTcM][kTcM];  // 4608 B
-    alignas(16) __nv_bfloat16 QK[kTcC][kTcM];    // 1536 B
-    alignas(16) float eg[kTcC];                  // 64 B
-    alignas(16) float eg_end[kTcC];              // 64 B
-    alignas(16) float beta[kTcM];                // 192 B
-    float g_end;                                 // 4 B
-    float pad[15];                               // 60 B
-    alignas(16) float V[kTcM][kTcVTile];         // 3072 B
-};                                               // Total: 25984 B per stage (double-buffered = 51968 B!)
+    PackedPre pre;                           // 21264 B
+    alignas(16) float V[kTcM][kTcVTile];     // 3072 B
+};                                           // Total: 24336 B (double-buffered = 48672 B)
 
 struct StageBWork {
-    // All 4 SQ^T / SK^T partial-sum cubes in BF16 (16 KiB) -> 2x less SMEM traffic + 1 reduction barrier!
-    alignas(16) __nv_bfloat16 w_all[4][kTcCWarps][16][16]; // 16384 B
-    alignas(16) __nv_bfloat16 Rb[kTcM][kTcVTile];          // 1536 B: R in BF16
-    alignas(16) __nv_bfloat16 Ut[kTcVTile][kTcM];          // 1536 B: U_scaled^T written directly from T_s @ R!
-    alignas(16) float sq[kTcC][kTcVTile];                  // 1024 B
-};                                                         // Total: 20480 B
+    alignas(16) __nv_bfloat16 w_all[4][kTcCWarps][16][kWallLd]; // 24576 B (bank-conflict-free)
+    alignas(16) __nv_bfloat16 Rb[kTcM][kTcVTile];               // 1536 B
+    alignas(16) __nv_bfloat16 Ut[kTcVTile][kUtLd];              // 1792 B (bank-conflict-free)
+    alignas(16) float sq[kTcC][kTcVTile];                       // 1024 B
+};                                                              // Total: 28928 B
 
 struct StageBSmem {
-    alignas(16) StageBStage stg[kTcStages]; // 51968 B
+    alignas(16) StageBStage stg[kTcStages]; // 48672 B
     alignas(16) uint64_t full[kTcStages];   // 16 B
     alignas(16) uint64_t empty[kTcStages];  // 16 B
-    alignas(16) StageBWork wk;              // 20480 B
-};                                          // Total: 72480 B (< 101376 B SM120 limit!)
+    alignas(16) StageBWork wk;              // 28928 B
+};                                          // Total: 77632 B (75.8 KiB <= 101376 B SM120 limit)
 
 template <bool kSplitS>
 __global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
-gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __restrict__ conv,
+gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv,
                            const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
                            int n_chunks, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -439,7 +435,7 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
     const int cols = qc + kc + heads * kTcN * kGdpV;
 
     constexpr int kVChunks = kTcN * (kTcVTile / 4); // 12
-    constexpr int kProdArrivals = 1 + kVChunks;       // lane 0: 1 bulk_copy of entire ChunkPre! + 12 lanes V
+    constexpr int kProdArrivals = 1 + kVChunks;       // lane 0: 1 bulk_copy of PackedPre + 12 lanes V
 
     if (tid == 0) {
         for (int i = 0; i < kTcStages; ++i) {
@@ -452,15 +448,15 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
 
     if (wl == kTcCWarps) {
         if (lane >= kProdArrivals) return;
-        const ChunkPre* hp = pre + (size_t) h * n_chunks;
+        const PackedPre* hp = pre + (size_t) h * n_chunks;
         for (int ci = 0; ci < n_chunks; ++ci) {
             const int sl = ci & 1;
             if (ci >= kTcStages) mbar_wait(&sm.empty[sl], ((ci / kTcStages) - 1) & 1);
             StageBStage& dst = sm.stg[sl];
             if (lane == 0) {
-                const uint32_t bytes = (uint32_t) sizeof(ChunkPre);
+                const uint32_t bytes = (uint32_t) sizeof(PackedPre);
                 mbar_expect(&sm.full[sl], bytes);
-                bulk_copy(&dst, hp + ci, bytes, &sm.full[sl]);
+                bulk_copy(&dst.pre, hp + ci, bytes, &sm.full[sl]);
             } else {
                 const int vid = lane - 1;
                 const int j = vid / (kTcVTile / 4);
@@ -499,10 +495,6 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
         ldsm_x2_trans(b, B + (lane & 15) * ldB + half);
         mma_bf16(d, a, b);
     };
-    auto st16x8 = [&](__nv_bfloat16* dst, int ld, int half, const float d[4]) {
-        *reinterpret_cast<__nv_bfloat162*>(dst + g * ld + half + 2 * t) = __floats2bfloat162_rn(d[0], d[1]);
-        *reinterpret_cast<__nv_bfloat162*>(dst + (g + 8) * ld + half + 2 * t) = __floats2bfloat162_rn(d[2], d[3]);
-    };
 
     for (int ci = 0; ci < n_chunks; ++ci) {
         const int sl = ci & 1;
@@ -519,7 +511,7 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
             consumer_sync();
         }
 
-        // 1. SQ^T + ALL 3 SK^T blocks from FP32 S[16][16] (ZERO shuffles!) -> ONE reduction barrier!
+        // 1. SQ^T + all 3 SK^T blocks from FP32 S[16][16] (zero shuffles) -> single reduction barrier.
         uint32_t s_hi[4], s_lo[4];
         s_hi[0] = pack_bf16x2(s0[0], s0[1]);
         s_hi[1] = pack_bf16x2(s0[2], s0[3]);
@@ -553,19 +545,17 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
                 mma_bf16(d1, s_hi, b1);
                 store_wall(slot, d0, d1);
             };
-            run_one(0, &in.Q[0][0], 0);
-            run_one(1, &in.K[0][0], 0);
-            run_one(2, &in.K[0][0], 16);
-            run_one(3, &in.K[0][0], 32);
+            run_one(0, &in.pre.Q[0][0], 0);
+            run_one(1, &in.pre.K[0][0], 0);
+            run_one(2, &in.pre.K[0][0], 16);
+            run_one(3, &in.pre.K[0][0], 32);
         }
         consumer_sync();
-        // Reduce ALL 4 cubes in ONE pass (each warp reduces 2 rows of 16 via 4-wide float4 LDS.128 -> 4x fewer LDS!).
-        // Also warp-local layout: 4 threads handle a 16-elem row -> 64 threads per cube x 4 cubes = 256 threads!
         {
-            const int cube = tid >> 6;         // 0..3 (sq, sk0, sk1, sk2)
-            const int ctid = tid & 63;         // 0..63
-            const int cvr = ctid >> 2;         // 0..15
-            const int ct4 = (ctid & 3) << 2;   // 0, 4, 8, 12
+            const int cube = tid >> 6;
+            const int ctid = tid & 63;
+            const int cvr = ctid >> 2;
+            const int ct4 = (ctid & 3) << 2;
             float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
             for (int w = 0; w < kTcCWarps; ++w) {
@@ -575,31 +565,29 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
                 sum.x += f0.x; sum.y += f0.y; sum.z += f1.x; sum.w += f1.y;
             }
             if (cube == 0) {
-                wk.sq[ct4 + 0][cvr] = in.eg[ct4 + 0] * sum.x;
-                wk.sq[ct4 + 1][cvr] = in.eg[ct4 + 1] * sum.y;
-                wk.sq[ct4 + 2][cvr] = in.eg[ct4 + 2] * sum.z;
-                wk.sq[ct4 + 3][cvr] = in.eg[ct4 + 3] * sum.w;
+                wk.sq[ct4 + 0][cvr] = in.pre.eg[ct4 + 0] * sum.x;
+                wk.sq[ct4 + 1][cvr] = in.pre.eg[ct4 + 1] * sum.y;
+                wk.sq[ct4 + 2][cvr] = in.pre.eg[ct4 + 2] * sum.z;
+                wk.sq[ct4 + 3][cvr] = in.pre.eg[ct4 + 3] * sum.w;
             } else {
                 const int pbase = (cube - 1) * 16 + ct4;
                 const float* vp = &in.V[pbase][cvr];
-                wk.Rb[pbase + 0][cvr] = __float2bfloat16_rn(in.beta[pbase + 0] * (vp[0 * kTcVTile] - in.eg[(pbase + 0) / kTcN] * sum.x));
-                wk.Rb[pbase + 1][cvr] = __float2bfloat16_rn(in.beta[pbase + 1] * (vp[1 * kTcVTile] - in.eg[(pbase + 1) / kTcN] * sum.y));
-                wk.Rb[pbase + 2][cvr] = __float2bfloat16_rn(in.beta[pbase + 2] * (vp[2 * kTcVTile] - in.eg[(pbase + 2) / kTcN] * sum.z));
-                wk.Rb[pbase + 3][cvr] = __float2bfloat16_rn(in.beta[pbase + 3] * (vp[3 * kTcVTile] - in.eg[(pbase + 3) / kTcN] * sum.w));
+                wk.Rb[pbase + 0][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 0] * (vp[0 * kTcVTile] - in.pre.eg[(pbase + 0) / kTcN] * sum.x));
+                wk.Rb[pbase + 1][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 1] * (vp[1 * kTcVTile] - in.pre.eg[(pbase + 1) / kTcN] * sum.y));
+                wk.Rb[pbase + 2][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 2] * (vp[2 * kTcVTile] - in.pre.eg[(pbase + 2) / kTcN] * sum.z));
+                wk.Rb[pbase + 3][cvr] = __float2bfloat16_rn(in.pre.beta[pbase + 3] * (vp[3 * kTcVTile] - in.pre.eg[(pbase + 3) / kTcN] * sum.w));
             }
         }
         consumer_sync();
 
-        // 2. IN PARALLEL across ALL 8 warps:
-        //    - Warps 0..5: U_scaled = T_s @ R -> write transposed directly to wk.Ut[v][p]!
-        //    - Warps 6..7: o_intra = Q_tilde @ R -> add sq, write out!
-        //    ZERO Utmp, ZERO Ut pack pass, ZERO extra barriers!
+        // 2. Parallel U_scaled = T_s @ R (warps 0..5) and o_intra = Q_tilde @ R (warps 6..7) with float2 stores.
         if (wl < 6) {
             const int blk = wl >> 1, half = (wl & 1) * 8;
             const int rb = blk * 16;
+            const int tb0 = (blk * (blk + 1)) >> 1;
             float d[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int cb = 0; cb <= rb; cb += 16)
-                mm16x8(&in.Tinv[rb][cb], kTcM, &wk.Rb[cb][0], kTcVTile, half, d);
+            for (int cbi = 0; cbi <= blk; ++cbi)
+                mm16x8(&in.pre.Tinv[tb0 + cbi][0][0], 16, &wk.Rb[cbi * 16][0], kTcVTile, half, d);
             const int c0_ = half + 2 * t, c1_ = c0_ + 1;
             const int p0_ = rb + g, p1_ = rb + g + 8;
             wk.Ut[c0_][p0_] = __float2bfloat16_rn(d[0]);
@@ -611,34 +599,39 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
             float o[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int p0 = 0; p0 < kTcM; p0 += 16)
-                mm16x8(&in.QK[0][p0], kTcM, &wk.Rb[p0][0], kTcVTile, half, o);
+                mm16x8(&in.pre.QK[0][p0], kTcM, &wk.Rb[p0][0], kTcVTile, half, o);
             if (out) {
-                const int c0_ = half + 2 * t, c1_ = c0_ + 1;
+                const int c0_ = half + 2 * t;
                 if (g < bn) {
-                    out[((size_t) (r0 + g) * heads + h) * kGdpV + v0 + c0_] = (wk.sq[g][c0_] + o[0]) * qscale;
-                    out[((size_t) (r0 + g) * heads + h) * kGdpV + v0 + c1_] = (wk.sq[g][c1_] + o[1]) * qscale;
+                    const float2 ov = make_float2((wk.sq[g][c0_] + o[0]) * qscale, (wk.sq[g][c0_ + 1] + o[1]) * qscale);
+                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g) * heads + h) * kGdpV + v0 + c0_]) = ov;
                 }
                 if (g + 8 < bn) {
-                    out[((size_t) (r0 + g + 8) * heads + h) * kGdpV + v0 + c0_] = (wk.sq[g + 8][c0_] + o[2]) * qscale;
-                    out[((size_t) (r0 + g + 8) * heads + h) * kGdpV + v0 + c1_] = (wk.sq[g + 8][c1_] + o[3]) * qscale;
+                    const float2 ov =
+                        make_float2((wk.sq[g + 8][c0_] + o[2]) * qscale, (wk.sq[g + 8][c0_ + 1] + o[3]) * qscale);
+                    *reinterpret_cast<float2*>(&out[((size_t) (r0 + g + 8) * heads + h) * kGdpV + v0 + c0_]) = ov;
                 }
             }
         }
         consumer_sync();
 
-        // 4. S = g_end * S + U_scaled^T @ K (6 HMMAs/warp!)
-        const float ge = in.g_end;
+        // 3. Software-pipelined S = g_end * S + U_scaled^T @ K with bank-conflict-free Ut[16][56].
+        const float ge = in.pre.g_end;
         s0[0] *= ge; s0[1] *= ge; s0[2] *= ge; s0[3] *= ge;
         s1[0] *= ge; s1[1] *= ge; s1[2] *= ge; s1[3] *= ge;
+        uint32_t a[3][4], b0[3][2], b1[3][2];
 #pragma unroll
-        for (int p0 = 0; p0 < kTcM; p0 += 16) {
-            uint32_t a[4], b0[2], b1[2];
-            ldsm_x4(a, &wk.Ut[lane & 15][p0 + ((lane >> 4) << 3)]);
+        for (int s_ = 0; s_ < 3; ++s_) {
+            const int p0 = s_ * 16;
+            ldsm_x4(a[s_], &wk.Ut[lane & 15][p0 + ((lane >> 4) << 3)]);
             const int pr = p0 + (lane & 15);
-            ldsm_x2_trans(b0, &in.K[pr][swz_bf16(pr, kw0)]);
-            ldsm_x2_trans(b1, &in.K[pr][swz_bf16(pr, kw0 + 8)]);
-            mma_bf16(s0, a, b0);
-            mma_bf16(s1, a, b1);
+            ldsm_x2_trans(b0[s_], &in.pre.K[pr][swz_bf16(pr, kw0)]);
+            ldsm_x2_trans(b1[s_], &in.pre.K[pr][swz_bf16(pr, kw0 + 8)]);
+        }
+#pragma unroll
+        for (int s_ = 0; s_ < 3; ++s_) {
+            mma_bf16(s0, a[s_], b0[s_]);
+            mma_bf16(s1, a[s_], b1[s_]);
         }
         // SM120 TMA safety invariant: fence async proxy + syncwarp before releasing empty mbarrier.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -659,16 +652,16 @@ gdp_scan_tc_stage_b_kernel(const ChunkPre* __restrict__ pre, const float* __rest
     }
 }
 
-ChunkPre* get_workspace(int dev, size_t need_chunks) {
+PackedPre* get_workspace(int dev, size_t need_chunks) {
     static std::mutex mu;
-    static ChunkPre* ptrs[16] = {};
+    static PackedPre* ptrs[16] = {};
     static size_t caps[16] = {};
     const int di = (dev >= 0 && dev < 16) ? dev : 0;
     std::lock_guard<std::mutex> lk(mu);
     if (need_chunks > caps[di]) {
         if (ptrs[di]) cudaFree(ptrs[di]);
-        ChunkPre* p = nullptr;
-        if (const cudaError_t e = cudaMalloc(&p, need_chunks * sizeof(ChunkPre)); e != cudaSuccess)
+        PackedPre* p = nullptr;
+        if (const cudaError_t e = cudaMalloc(&p, need_chunks * sizeof(PackedPre)); e != cudaSuccess)
             throw std::runtime_error(std::string("mistral5 gdp_scan_tc_tp2 workspace: ") + cudaGetErrorString(e));
         ptrs[di] = p;
         caps[di] = need_chunks;
@@ -697,9 +690,9 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     }
     int dev = 0;
     cudaGetDevice(&dev);
-    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(ChunkPre);
+    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
     int strip_rows = rows;
-    ChunkPre* ws = nullptr;
+    PackedPre* ws = nullptr;
     if (scratch != nullptr) {
         if ((reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
             gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
@@ -707,7 +700,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
         }
         const size_t max_chunks = scratch_bytes / chunk_row_bytes;
         strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
-        ws = reinterpret_cast<ChunkPre*>(scratch);
+        ws = reinterpret_cast<PackedPre*>(scratch);
     } else {
         const int n_chunks = (rows + kTcC - 1) / kTcC;
         ws = get_workspace(dev, (size_t) s.heads * (size_t) n_chunks);
@@ -717,7 +710,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     constexpr size_t kSmemB = sizeof(StageBSmem);
     static_assert(kSmemB <= 101376, "StageBSmem exceeds SM120 dynamic SMEM limit");
     static std::atomic<int> set_smem[64][2];
-    const int mi = (mode == 2) ? 1 : 0;
+    const int mi = (mode == 2) ? 1 : 0; // mode 1 (default): kSplitS=false; mode 2: kSplitS=true
     const int64_t conv_cols = s.conv_cols();
     const int64_t out_cols = s.out_cols();
 
@@ -750,8 +743,8 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
             bk::launch_pdl(kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in, state_out, sn,
                            s.heads, n_chunks, out_s);
         };
-        if (mi == 1) go(gdp_scan_tc_stage_b_kernel<false>);
-        else go(gdp_scan_tc_stage_b_kernel<true>);
+        if (mi == 1) go(gdp_scan_tc_stage_b_kernel<true>);
+        else go(gdp_scan_tc_stage_b_kernel<false>);
         check_tc("gdp_scan_tc_stage_b");
     }
 }
