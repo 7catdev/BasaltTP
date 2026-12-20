@@ -664,9 +664,9 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
             if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
-                // Wide windows (16/32 rows): router_logits_bf16 + fused router_select_latent beats mmvf_pair by
-                // 1.22x (rows=16) and 1.50x (rows=32) on RTX 5070 Ti; narrow windows stay on x-stationary mmvf_pair.
-                bk::router_logits_bf16(w.xr, b.moe.router.w, rows, ra, w.rlog, st);
+                // Wide windows (16/32 rows): mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits
+                // (preserving 32/32 bit-exact verify-vs-1-row parity) while cutting 32-row cost 1.21x (-333 us/win).
+                bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, E, g_.n_expert, rows, st);
                 bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
                                          w.lat, st);
             } else {
