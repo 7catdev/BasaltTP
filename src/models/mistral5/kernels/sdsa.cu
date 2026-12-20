@@ -437,6 +437,8 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
+#include "sdsa_panels.cuh"
+
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
@@ -792,6 +794,30 @@ static int score_sm_count() {
         cached[dev].store(n, std::memory_order_relaxed);
     }
     return n;
+}
+
+void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
+    if (count <= 0 || rows < 32) return;
+    if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels: rows must be a multiple of 32");
+    if (((uintptr_t) keys & 15u) != 0 || ((uintptr_t) queries & 15u) != 0 || ((uintptr_t) qf & 15u) != 0)
+        throw std::runtime_error("mistral5 idx_panels: buffers must be 16-byte aligned");
+    const cudaStream_t st = (cudaStream_t) stream;
+    bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) ((count + kKeyPanel - 1) / kKeyPanel)), dim3(256), 0, st,
+                   c.idx, idx_stride(c), keys, count);
+    bk::launch_pdl(idx_query_panels_kernel, dim3((unsigned) (rows / 32)), dim3(256), 0, st,
+                   reinterpret_cast<const float4*>(qf), reinterpret_cast<uint4*>(queries));
+    check("idx_panels");
+}
+
+void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream) {
+    if (rows <= 0 || live <= top_k) return;
+    if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panel_scores: rows must be a multiple of 32");
+    const dim3 grid((unsigned) ((live + kKeyPanel - 1) / kKeyPanel), (unsigned) (rows / 32));
+    const bool cs = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
+    bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
+                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld);
+    check("idx_panel_scores");
 }
 
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

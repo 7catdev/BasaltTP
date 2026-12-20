@@ -965,32 +965,33 @@ void test_attend_stress(cudaStream_t st) {
     for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) d_all, (void*) d_qpos, (void*) d_sel, (void*) dout, (void*) dbf, scr}) cudaFree(p);
 }
 
+#include "sdsa_parity_panels.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, topk_only = false, wide_only = false, bench_rows = false;
+    bool do_bench = false, topk_only = false, wide_only = false, bench_rows = false, panels_only = false, panels_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         if (std::strcmp(argv[i], "--bench-rows") == 0) bench_rows = true;
         if (std::strcmp(argv[i], "--topk") == 0) topk_only = true;
         if (std::strcmp(argv[i], "--wide") == 0) wide_only = true;
+        if (std::strcmp(argv[i], "--panels") == 0) panels_only = true;
+        if (std::strcmp(argv[i], "--panels-bench") == 0) panels_bench = true;
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
+    else if (panels_only) { test_idx_panels_parity(st); bench_idx_panels(st); }
+    else if (panels_bench) bench_idx_panels(st);
     else if (wide_only) test_idx_scores_wide(st, do_bench);
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); test_attend_and_q8_parity(st);
-        test_attend_h8_parity(st); test_attend_stress(st);
-        if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); }
+        test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
-
-    if (g_fail > 0) {
-        std::printf("mistral5_sdsa_parity: %d FAILED\n", g_fail);
-        return 1;
-    }
+    if (g_fail > 0) { std::printf("mistral5_sdsa_parity: %d FAILED\n", g_fail); return 1; }
     std::printf("mistral5_sdsa_parity: all passed\n");
     return 0;
 }

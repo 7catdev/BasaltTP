@@ -110,6 +110,10 @@ public:
     const int32_t* ids_main() const { return ids_main_; }
     const float* peer_sum() const { return peer_sum_; }
 
+    /// Pack paired-head SDSA indexer key and query panels into dead prompt scratch (w_->go or w_->upd, zero extra
+    /// permanent VRAM). Returns true and sets k_panels/q_panels when rows >= 32 and scratch fits; false otherwise.
+    bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
+                            uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
     // TP=2 prefill (prompt_tp2.cpp)
     bool init_tp2(std::string& err);
     void destroy_tp2();

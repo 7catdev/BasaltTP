@@ -826,4 +826,40 @@ void PromptPath::wait_peer(int l, cudaStream_t st) {
     if (pc >= 0) cudaStreamWaitEvent(st, peer_runs_[(size_t) pc].done, 0);
 }
 
+bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
+                                    uint32_t*& k_panels, float*& q_panels, cudaStream_t st) {
+    k_panels = nullptr;
+    q_panels = nullptr;
+    const Geometry& g = m_.geo();
+    const int n_panel = (rows / 32) * 32;
+    if (!began_ || heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX)
+        return false;
+    const auto align256_b = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
+    const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
+    const size_t key_aligned = align256_b(key_bytes);
+    const size_t q_bytes = idx_panel_query_bytes(n_panel);
+    const size_t go_bytes =
+        (size_t) w_->R * (size_t) std::max<int64_t>(g.gdp.out_cols(), (int64_t) heads * g.idx_dim) * 4u;
+    const size_t upd_bytes = (size_t) w_->R * (size_t) g.n_embd * 4u;
+    if (key_aligned + q_bytes <= go_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w_->go);
+        q_panels = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(w_->go) + key_aligned);
+    } else if (key_aligned + q_bytes <= upd_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w_->upd);
+        q_panels = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(w_->upd) + key_aligned);
+    } else if (key_bytes <= go_bytes && q_bytes <= upd_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w_->go);
+        q_panels = reinterpret_cast<float*>(w_->upd);
+    } else {
+        return false;
+    }
+    if (((uintptr_t) k_panels & 15u) != 0 || ((uintptr_t) q_panels & 15u) != 0 || ((uintptr_t) qf & 15u) != 0) {
+        k_panels = nullptr;
+        q_panels = nullptr;
+        return false;
+    }
+    idx_panels(c, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
+    return true;
+}
+
 }  // namespace basalt::models::mistral5
