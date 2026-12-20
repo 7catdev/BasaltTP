@@ -233,6 +233,8 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         if (lt) lg = reinterpret_cast<const float4*>(a.lat.norm)[tid];
     }
 
+    // Trigger dependent pre-PDL weight preloads before the P2P wait so the next GEMV overlaps the 3-5 us exchange.
+    basalt::kernels::pdl_launch_dependents();
     if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
     else if (tid >= 32 && a.pf_ptr) prefetch_l2_slice(a.pf_ptr, a.pf_bytes, tid - 32, blockDim.x - 32, blockIdx.x, gridDim.x);
     __syncthreads();
@@ -246,7 +248,6 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
         xr[(size_t) s * nv + tid] = xv[s];
     }
-    basalt::kernels::pdl_launch_dependents();
     float ls = 0.f;
     if constexpr (kLat) {
         if (lt) {
