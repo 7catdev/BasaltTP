@@ -7,7 +7,9 @@
 namespace basalt::models::mistral5 {
 namespace {
 
-enum class PfUpdateKind : int { None = 0, Fp8Halves = 1, Bf16Halves = 2, F32 = 3 };
+// F32Q8 (sequence-parallel own rows): update (+ update2) exact FP32 plus the peer's row-contiguous Q8_0 partial in
+// lo_codes [rows][width] / lo_scales [rows][width / 32] (BF16), one rounding total.
+enum class PfUpdateKind : int { None = 0, Fp8Halves = 1, Bf16Halves = 2, F32 = 3, F32Q8 = 4 };
 
 struct PfStepArgs {
     void* streams;
@@ -199,7 +201,7 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
                                    : (reinterpret_cast<const uint2*>(a.u_hi + (size_t) r * h) + (tid - hv));
             u = bf16x4_to_f32x4(*p);
         }
-    } else if constexpr (kUpd == PfUpdateKind::F32) {
+    } else if constexpr (kUpd == PfUpdateKind::F32 || kUpd == PfUpdateKind::F32Q8) {
         if (a.write) {
             u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[tid];
             if (a.update2) {
@@ -208,6 +210,15 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
                 u.y += u2.y;
                 u.z += u2.z;
                 u.w += u2.w;
+            }
+            if constexpr (kUpd == PfUpdateKind::F32Q8) {
+                const uint16_t sb = reinterpret_cast<const uint16_t*>(a.lo_scales)[(size_t) r * (W >> 5) + (i >> 5)];
+                const float4 q = q8x4_to_f32x4(*reinterpret_cast<const uint32_t*>(a.lo_codes + (size_t) r * W + i),
+                                               bf16_scale_to_f32(sb));
+                u.x += q.x;
+                u.y += q.y;
+                u.z += q.z;
+                u.w += q.w;
             }
         }
     }
@@ -347,10 +358,14 @@ __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) 
                 const uint16_t bits = (i < h) ? a.u_lo[(size_t) r * h + i] : a.u_hi[(size_t) r * h + (i - h)];
                 u = __uint_as_float((uint32_t) bits << 16);
             }
-        } else if constexpr (kUpd == PfUpdateKind::F32) {
+        } else if constexpr (kUpd == PfUpdateKind::F32 || kUpd == PfUpdateKind::F32Q8) {
             if (a.write) {
                 u = a.update[(size_t) r * W + i];
                 if (a.update2) u += a.update2[(size_t) r * W + i];
+                if constexpr (kUpd == PfUpdateKind::F32Q8) {
+                    const uint16_t sb = reinterpret_cast<const uint16_t*>(a.lo_scales)[(size_t) r * (W >> 5) + (i >> 5)];
+                    u += q8_to_f32(a.lo_codes[(size_t) r * W + i], bf16_scale_to_f32(sb));
+                }
             }
         }
 #pragma unroll
@@ -511,6 +526,19 @@ void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, u_lo, u_hi, nullptr, nullptr, write,
                                       retain, max_forget, reads, n_reads, eps, rows, width);
     launch_pf_step<false, PfUpdateKind::Bf16Halves>(a, (cudaStream_t) stream, "stream_step_bf16_halves_pf");
+}
+
+void stream_step_sp_pf(float* streams, const float* update, const float* update2, const uint8_t* peer_codes,
+                       const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
+                       const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 ||
+        (write && (!update || !retain || !peer_codes || !peer_scales)))
+        throw std::runtime_error("mistral5 stream_step_sp_pf: invalid arguments");
+    const PfStepArgs a = make_pf_args(streams, peer_codes, peer_scales, nullptr, nullptr, nullptr, nullptr, update,
+                                      update2, write, retain, max_forget, reads, n_reads, eps, rows, width);
+    if (write) launch_pf_step<false, PfUpdateKind::F32Q8>(a, (cudaStream_t) stream, "stream_step_sp_pf");
+    else launch_pf_step<false, PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_sp_pf/read");
 }
 
 void stream_step_bf16_streams(uint16_t* streams, const float* update, const float* update2, const float* write,

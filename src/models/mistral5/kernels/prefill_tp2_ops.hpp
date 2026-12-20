@@ -31,6 +31,13 @@ void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint
                                 const float* retain, float max_forget, const PfStreamRead* reads, int n_reads,
                                 float eps, int rows, int width, void* stream);
 
+/// Sequence-parallel step of a rank's own rows (FP32 streams): the update is `update` (+ `update2`), this rank's exact
+/// FP32 partial, plus the peer's Q8_0 partial (`peer_codes` [rows][width] INT8, `peer_scales` [rows][width / 32] BF16),
+/// so the residual takes one rounding. Without `write` it only reads (update and peer partial unused).
+void stream_step_sp_pf(float* streams, const float* update, const float* update2, const uint8_t* peer_codes,
+                       const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
+                       const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+
 /// Prefill BF16-stream steps: read/write `streams` as BF16 (uint16_t), widen to FP32 for exact arithmetic & norms, and
 /// support fused `out_mxfp8` + hoisted constant mHC gate sigmoids.
 void stream_step_bf16_streams(uint16_t* streams, const float* update, const float* update2, const float* write,

@@ -190,6 +190,51 @@ void tp_sliced_slice_fp8(const TpSlicedFp8& p, int s, const TpSync& sync, void* 
                          const uint8_t*& hi_codes, const uint8_t*& hi_scales);
 void tp_sliced_end_fp8(const TpSlicedFp8& p, const TpSync& sync, void* stream);
 
+/// Sequence-parallel prompt exchange (TpLink::P2P, sliced_f32 allocation): rows [0, n0) belong to rank 0 and
+/// [n0, rows) to rank 1, each half cut into 1..4 slices (slices [0, first1) are rank 0's). Both ranks derive the same
+/// plan from `rows` alone.
+struct TpSpPlan {
+    int rows = 0, row_elems = 0, n0 = 0, slices = 0, first1 = 0;
+    int r0[TpSync::kMaxSlices] = {}, nr[TpSync::kMaxSlices] = {};
+    int owner(int s) const noexcept { return s < first1 ? 0 : 1; }
+    int own_lo(int rank) const noexcept { return rank == 0 ? 0 : first1; }
+    int own_hi(int rank) const noexcept { return rank == 0 ? first1 : slices; }
+    int row0(int rank) const noexcept { return rank == 0 ? 0 : n0; }
+    int own_rows(int rank) const noexcept { return rank == 0 ? n0 : rows - n0; }
+};
+/// Rank 0's rows of a `rows`-row chunk: half rounded up to 128 rows (>= 256 rows), else half rounded up.
+int tp_sp_split(int rows) noexcept;
+/// Builds the plan; false when the exchange does not fit (needs P2P, row_elems % 64 == 0, rows >= 2, every slice at
+/// most `max_slice_rows` rows, and each half's Q8_0 payload within the receive area).
+bool tp_sp_plan(const TpSync& sync, int rows, int row_elems, int max_slice_rows, TpSpPlan& plan) noexcept;
+
+/// One device-to-device copy of a rank's slice outputs into the same place in the peer's buffers.
+struct TpSpCopy {
+    void* peer_dst = nullptr;
+    const void* src = nullptr;
+    size_t bytes = 0;
+};
+struct TpSp {
+    TpSpPlan plan;
+    uint64_t ep = 0;
+    int rank = 0;
+    bool reduce = false;
+    bool live = false;   ///< false when the sync was aborted
+};
+/// Opens an exchange: runs `produce` for the peer's slices first, packing each into Q8_0 (32 INT8 codes + 1 BF16 scale
+/// a 32-value block of `in_local` (+ `in_local2`)) and sending it to the peer, then for this rank's own slices, which
+/// stay exact FP32 and are never sent. With `in_local` null nothing is reduced (a gather only).
+TpSp tp_sp_begin(const TpSpPlan& plan, const float* in_local, const float* in_local2, const TpSync& sync,
+                 void* stream, const std::function<void(int r0, int nr)>& produce = nullptr);
+/// Own slice `s`: makes `stream` wait for the peer's Q8_0 partial of its rows (codes [nr][row_elems] then BF16 scales
+/// [nr][row_elems / 32]; null for a gather-only exchange).
+void tp_sp_peer_partial(const TpSp& p, int s, const TpSync& sync, void* stream, const uint8_t*& codes,
+                        const uint8_t*& scales);
+/// Own slice `s`: once `stream` reaches this point, sends `copies` to the peer. Call it for every own slice (n may be 0).
+void tp_sp_push(const TpSp& p, int s, const TpSpCopy* copies, int n, const TpSync& sync, void* stream);
+/// Closes the exchange: `stream` waits for the peer's pushes and this rank's own sends.
+void tp_sp_end(const TpSp& p, const TpSync& sync, void* stream);
+
 namespace detail {
 /// Internal 2-rank host rendezvous helper shared by sliced all-reduce implementations (0=sent, 1=posted, 2=summed).
 bool tp_dma_rendezvous(const TpSync& sync, int which, uint64_t ep) noexcept;
