@@ -658,4 +658,257 @@ void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scale
     check("rms_norm_fp8_halves_kshard");
 }
 
+namespace {
+
+__device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+// ---- Fused gdp_conv_prep_gram_prompt (TAPS == 4, N == 3) ------------------------------------------------------------
+constexpr int kConvGramRows = 16;
+
+template <bool Aligned>
+__global__ void __launch_bounds__(kGdpK)
+gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                                 const float* __restrict__ state, int cols, int rows, int heads,
+                                 float* __restrict__ out, float* __restrict__ in_copy, float* __restrict__ ab,
+                                 int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+    __shared__ __align__(16) float qk_s[2][4][kGdpK];
+    bk::pdl_wait();
+    const int tid = threadIdx.x;
+    const int r0 = blockIdx.y * kConvGramRows;
+    const int r1 = min(r0 + kConvGramRows, rows);
+
+    if (blockIdx.x >= (unsigned) heads) {
+        // V channel CTA: 128 channels/CTA, 4-tap conv + SiLU (no L2-norm).
+        const int c = heads * 4 * kGdpK + (int) (blockIdx.x - (unsigned) heads) * kGdpK + tid;
+        if (c >= cols) return;
+        float wt[4], xs[3];
+        if constexpr (Aligned) {
+            const float4 wf = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
+            wt[0] = wf.x, wt[1] = wf.y, wt[2] = wf.z, wt[3] = wf.w;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wt[j] = w[(size_t) c * 4 + j];
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int tt = r0 - 3 + j;
+            xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (3 + tt) * cols + c];
+        }
+        for (int r = r0; r < r1; ++r) {
+            const float cur = proj[(size_t) r * ld + c];
+            const float acc = wt[0] * xs[0] + wt[1] * xs[1] + wt[2] * xs[2] + wt[3] * cur;
+            if (in_copy) in_copy[(size_t) r * cols + c] = cur;
+            xs[0] = xs[1], xs[1] = xs[2], xs[2] = cur;
+            out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
+        }
+        return;
+    }
+
+    // Q/K + Gram CTA: 4 warps (warp 0 = q, warps 1..3 = k0..k2), 4 contiguous floats/lane.
+    const int h = (int) blockIdx.x;
+    const int wl = tid >> 5, lane = tid & 31;
+    const int vec = (wl == 0) ? h : (heads + h * 3 + (wl - 1));
+    const int c0 = vec * kGdpK + lane * 4;
+    float wt[4][4], xs[4][3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if constexpr (Aligned) {
+            const float4 wf = *reinterpret_cast<const float4*>(w + (size_t) (c0 + i) * 4);
+            wt[i][0] = wf.x, wt[i][1] = wf.y, wt[i][2] = wf.z, wt[i][3] = wf.w;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wt[i][j] = w[(size_t) (c0 + i) * 4 + j];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int tt = r0 - 3 + j;
+        const float* src = tt >= 0 ? (proj + (size_t) tt * ld + c0) : (state + (size_t) (3 + tt) * cols + c0);
+        if constexpr (Aligned) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            xs[0][j] = v.x, xs[1][j] = v.y, xs[2][j] = v.z, xs[3][j] = v.w;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) xs[i][j] = src[i];
+        }
+    }
+    float al_exp = 0.f, db = 0.f;
+    if (wl == 0) {
+        al_exp = expf(a_log[h]);
+        db = dt_bias[h];
+    }
+    for (int r = r0; r < r1; ++r) {
+        const int sl = r & 1;
+        float cur[4];
+        if constexpr (Aligned) {
+            const float4 cv = *reinterpret_cast<const float4*>(proj + (size_t) r * ld + c0);
+            cur[0] = cv.x, cur[1] = cv.y, cur[2] = cv.z, cur[3] = cv.w;
+            if (in_copy) *reinterpret_cast<float4*>(in_copy + (size_t) r * cols + c0) = cv;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                cur[i] = proj[(size_t) r * ld + c0 + i];
+                if (in_copy) in_copy[(size_t) r * cols + c0 + i] = cur[i];
+            }
+        }
+        float y[4], ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float acc = wt[i][0] * xs[i][0] + wt[i][1] * xs[i][1] + wt[i][2] * xs[i][2] + wt[i][3] * cur[i];
+            xs[i][0] = xs[i][1], xs[i][1] = xs[i][2], xs[i][2] = cur[i];
+            y[i] = acc / (1.0f + expf(-acc));
+            ss += y[i] * y[i];
+        }
+        const float inv = 1.0f / sqrtf(warp_sum(ss) + 1e-6f);
+        const float4 yf = make_float4(y[0] * inv, y[1] * inv, y[2] * inv, y[3] * inv);
+        if constexpr (Aligned) {
+            *reinterpret_cast<float4*>(out + (size_t) r * cols + c0) = yf;
+        } else {
+            out[(size_t) r * cols + c0 + 0] = yf.x;
+            out[(size_t) r * cols + c0 + 1] = yf.y;
+            out[(size_t) r * cols + c0 + 2] = yf.z;
+            out[(size_t) r * cols + c0 + 3] = yf.w;
+        }
+        *reinterpret_cast<float4*>(qk_s[sl][wl] + lane * 4) = yf;
+        __syncthreads();
+        if (wl == 0) {
+            const float4 qv = *reinterpret_cast<const float4*>(qk_s[sl][0] + lane * 4);
+            const float4 k0 = *reinterpret_cast<const float4*>(qk_s[sl][1] + lane * 4);
+            const float4 k1 = *reinterpret_cast<const float4*>(qk_s[sl][2] + lane * 4);
+            const float4 k2 = *reinterpret_cast<const float4*>(qk_s[sl][3] + lane * 4);
+            const float d01 = warp_sum(k0.x * k1.x + k0.y * k1.y + k0.z * k1.z + k0.w * k1.w);
+            const float d02 = warp_sum(k0.x * k2.x + k0.y * k2.y + k0.z * k2.z + k0.w * k2.w);
+            const float d12 = warp_sum(k1.x * k2.x + k1.y * k2.y + k1.z * k2.z + k1.w * k2.w);
+            const float d0q = warp_sum(k0.x * qv.x + k0.y * qv.y + k0.z * qv.z + k0.w * qv.w);
+            const float d1q = warp_sum(k1.x * qv.x + k1.y * qv.y + k1.z * qv.z + k1.w * qv.w);
+            const float d2q = warp_sum(k2.x * qv.x + k2.y * qv.y + k2.z * qv.z + k2.w * qv.w);
+            float* abr = ab + (size_t) r * ld_ab;
+            float val = 0.f;
+            if (lane < 4) {
+                const int idx = (lane == 0) ? h : (heads + h * 3 + lane - 1);
+                const float raw = abr[idx];
+                val = (lane == 0) ? expf(-al_exp * softplusf(raw + db)) : (1.0f / (1.0f + expf(-raw)));
+                abr[idx] = val;
+            }
+            if (lane < 16) {
+                float rv = val;
+                if (lane == 4) rv = d01;
+                else if (lane == 5) rv = d02;
+                else if (lane == 6) rv = d12;
+                else if (lane == 7) rv = d0q;
+                else if (lane == 8) rv = d1q;
+                else if (lane == 9) rv = d2q;
+                else if (lane >= 10) rv = 0.f;
+                abr[(size_t) heads * 4 + (size_t) h * 16 + lane] = rv;
+            }
+        }
+    }
+}
+
+// ---- Fused gdp_gate_norm_mxfp8 --------------------------------------------------------------------------------------
+constexpr int kGateNormWarps = 8;
+
+__device__ __forceinline__ void mxfp8_scale_inv(float amax, uint8_t& sb, float& inv) {
+    sb = 0u;
+    inv = 0.0f;
+    if (amax > 0.0f) {
+        const float ratio = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(ratio);
+        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+        if (e < -127) e = -127;
+        if (e > 127) e = 127;
+        sb = (uint8_t) (e + 127);
+        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+    }
+}
+
+__global__ void __launch_bounds__(kGateNormWarps * 32)
+gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
+                           const float* __restrict__ w, float eps, int rows, int heads, uint8_t* __restrict__ codes,
+                           uint8_t* __restrict__ scales) {
+    bk::pdl_wait();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int h = (int) blockIdx.x;
+    const int r = (int) blockIdx.y * kGateNormWarps + warp;
+    if (r >= rows) return;
+    const float wn0 = w[h * kGdpV + lane];
+    const float wn1 = w[h * kGdpV + lane + 32];
+    const float* xr = x + ((size_t) r * heads + h) * kGdpV;
+    const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
+    const float g0 = gr[lane], g1 = gr[lane + 32];
+    const float t0 = xr[lane] * (g0 / (1.0f + expf(-g0)));
+    const float t1 = xr[lane + 32] * (g1 / (1.0f + expf(-g1)));
+    float ss = __fmul_rn(t0, t0);
+    ss = __fmaf_rn(t1, t1, ss);
+    const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
+    float v0 = __fmul_rn(__fmul_rn(t0, inv), wn0);
+    float v1 = __fmul_rn(__fmul_rn(t1, inv), wn1);
+    float amax0 = fabsf(v0), amax1 = fabsf(v1);
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, m));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, m));
+    }
+    uint8_t sb0, sb1;
+    float qinv0, qinv1;
+    mxfp8_scale_inv(amax0, sb0, qinv0);
+    mxfp8_scale_inv(amax1, sb1, qinv1);
+    const float s0 = v0 * qinv0, s1 = v1 * qinv1;
+    const float s0n = __shfl_down_sync(0xffffffffu, s0, 1);
+    const float s1n = __shfl_down_sync(0xffffffffu, s1, 1);
+    if ((lane & 1) == 0) {
+        uint8_t* cr = codes + ((size_t) r * heads + h) * kGdpV;
+        *reinterpret_cast<uint16_t*>(cr + lane) =
+            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(s0, s0n), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint16_t*>(cr + 32 + lane) =
+            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(s1, s1n), __NV_SATFINITE, __NV_E4M3);
+    }
+    if (lane == 0) {
+        *reinterpret_cast<uint16_t*>(scales + ((size_t) r * heads + h) * 2) =
+            (uint16_t) sb0 | ((uint16_t) sb1 << 8);
+    }
+}
+
+}  // namespace
+
+void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, const float* state, int rows,
+                               const GdpShape& s, float* out, float* in_copy, float* ab, int64_t ld_ab,
+                               const float* a_log, const float* dt_bias, void* stream) {
+    if (rows <= 0 || s.heads <= 0) return;
+    if (s.conv != 4 || s.n != 3 || ld_ab < (int64_t) s.heads * (1 + s.n + s.rec_n())) {
+        gdp_conv_prep(proj, ld, w, state, rows, s, out, in_copy, ab, ld_ab, a_log, dt_bias, stream);
+        gdp_gram(out, ab, ld_ab, rows, s, stream);
+        return;
+    }
+    const int cols = s.conv_cols();
+    const int v_ctas = (s.v_cols() + kGdpK - 1) / kGdpK;
+    const dim3 grid((unsigned) (s.heads + v_ctas), (unsigned) ((rows + kConvGramRows - 1) / kConvGramRows));
+    const bool aligned = ((ld & 3) == 0) && ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(proj) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(w) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(state) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(out) & 15) == 0) &&
+                         (!in_copy || (reinterpret_cast<uintptr_t>(in_copy) & 15) == 0);
+    if (aligned) {
+        bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<true>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w,
+                       state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+    } else {
+        bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<false>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld,
+                       w, state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+    }
+    check("gdp_conv_prep_gram_prompt");
+}
+
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows,
+                         const GdpShape& s, void* act, void* stream) {
+    if (rows <= 0 || s.heads <= 0) return;
+    if (!x || !gate || !w || !act) throw std::runtime_error("mistral5 gdp_gate_norm_mxfp8: null pointer");
+    const int64_t cols = (int64_t) s.heads * kGdpV;
+    uint8_t* codes = static_cast<uint8_t*>(act);
+    uint8_t* scales = codes + (((size_t) rows * (size_t) cols + 15) & ~(size_t) 15);
+    const dim3 grid((unsigned) s.heads, (unsigned) ((rows + kGateNormWarps - 1) / kGateNormWarps));
+    bk::launch_pdl(gdp_gate_norm_mxfp8_kernel, grid, dim3(kGateNormWarps * 32), 0, (cudaStream_t) stream, x, gate, ld, w,
+                   eps, rows, s.heads, codes, scales);
+    check("gdp_gate_norm_mxfp8");
+}
+
 }  // namespace basalt::models::mistral5

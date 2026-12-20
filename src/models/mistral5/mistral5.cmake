@@ -1,7 +1,7 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu src/models/mistral5/kernels/tp_ops.cu
-  src/models/mistral5/kernels/prefill_tp2_ops.cu)
+  src/models/mistral5/kernels/prefill_tp2_ops.cu src/models/mistral5/kernels/gdp_scan_tc.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
@@ -31,7 +31,7 @@ if(BUILD_TESTING)
   set_tests_properties(mistral5_tp_ops_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(mistral5_prefill_tp2_ops_test src/models/mistral5/kernels/prefill_tp2_ops_test.cpp)
   target_include_directories(mistral5_prefill_tp2_ops_test PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_prefill_tp2_ops_test PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+  target_link_libraries(mistral5_prefill_tp2_ops_test PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_prefill_tp2_ops_test COMMAND mistral5_prefill_tp2_ops_test)
   set_tests_properties(mistral5_prefill_tp2_ops_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(mistral5_tp2_parity src/models/mistral5/tp2_parity.cpp)
