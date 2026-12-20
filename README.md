@@ -115,6 +115,24 @@ hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --l
   --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
 ```
 
+<details>
+<summary><b>Direct P2P vs host-RAM fallback (GeForce setup)</b></summary>
+
+BasaltTP checks for direct GPU-to-GPU PCIe P2P automatically. If P2P isn't available, it falls back to portable mapped host RAM (`TpLink::Host`), or you can force either mode with `--diag-tensor-link p2p|host`. Host mode works for decode and logits, but disables `fp8_ag` and sequence-parallel prefill — so it's slower and wasn't freshly benchmarked on this release.
+
+On consumer GeForce cards, getting the full P2P numbers above requires direct P2P enabled (tested on Linux driver `595.112.07`, `PHB` topology, Above 4G Decoding / Resizable BAR enabled in BIOS) with kernel params like:
+
+```text
+amd_iommu=off
+nvidia.NVreg_EnableResizableBar=1
+nvidia.NVreg_RegistryDwords=ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=1
+nvidia.NVreg_RegistryDwordsPerDevice=pci=<gpu0-bus-id>;RMForceStaticBar1=1;RMIncreaseRsvdMemorySizeMB=24;pci=<gpu1-bus-id>;RMForceStaticBar1=1;RMIncreaseRsvdMemorySizeMB=24;
+```
+
+Find your bus IDs with `nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader` (note: Intel systems use `intel_iommu=off` instead of `amd_iommu=off`).
+
+</details>
+
 ## What's next
 
 - **More than 2 GPUs:** ring/tree collectives and N-way sharding for 3–4+ Blackwell cards.
