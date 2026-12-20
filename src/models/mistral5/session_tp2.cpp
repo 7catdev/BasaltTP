@@ -799,7 +799,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                     body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                     if (div) div_rows_tp2(rank, w, rows, keys);
-                    return gr.end(st, er);
+                    return gr.end(st, er, core::CapturedGraph::Priority::Captured);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
             m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
