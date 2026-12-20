@@ -139,6 +139,7 @@ __device__ __forceinline__ int samp_block_excl_scan(int32_t* scratch, int cnt, i
     __syncthreads();
     total = scratch[15];
     const int before = warp > 0 ? scratch[warp - 1] : 0;
+    __syncthreads();
     return before + (inc - cnt);
 }
 
