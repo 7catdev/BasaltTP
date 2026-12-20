@@ -778,7 +778,116 @@ gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict_
     }
 }
 
+__device__ __forceinline__ float idx_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float idx_pow2_scale(float amax) {
+    const float s = amax / 448.0f;
+    if (s == 0.0f) return 0.0f;
+    const uint32_t b = __float_as_uint(s);
+    return __uint_as_float((b + 0x7FFFFFu) & 0x7F800000u);
+}
+__device__ __forceinline__ uint8_t idx_to_e4m3(float x) {
+    return (uint8_t) __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ float idx_from_e4m3(uint8_t c) {
+    __nv_fp8_e4m3 v;
+    v.__x = c;
+    return (float) v;
+}
+
+__global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+                                        const float* __restrict__ kn, const float* __restrict__ kb, float eps,
+                                        int heads, float head_scale, uint8_t* __restrict__ packed) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    uint8_t* dst = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    if (w == 0) {
+        const float* x = kw + (size_t) r * ld_kw;
+        float v[4], s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = x[lane + 32 * i];
+            s += v[i];
+        }
+        const float mean = warp_sum(s) / (float) kIdxDim;
+        float var = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) var += (v[i] - mean) * (v[i] - mean);
+        const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
+            a = fmaxf(a, fabsf(v[i]));
+        }
+        const float sc = idx_pow2_scale(idx_warp_max(a));
+        const float qinv = sc == 0.0f ? 0.0f : 1.0f / sc;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = idx_to_e4m3(v[i] * qinv);
+        if (lane == 0) *reinterpret_cast<float*>(dst + kIdxDim) = sc;
+        return;
+    }
+    const int h = w - 1;
+    if (h >= heads) return;
+    const float* x = q + ((size_t) r * heads + h) * kIdxDim;
+    float v[4], a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = x[lane + 32 * i];
+        a = fmaxf(a, fabsf(v[i]));
+    }
+    const float s = idx_pow2_scale(idx_warp_max(a));
+    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+    uint8_t* qd = dst + 160 + (size_t) h * kIdxDim;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qd[lane + 32 * i] = idx_to_e4m3(v[i] * inv);
+    if (lane == 0) reinterpret_cast<float*>(dst + 144)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
+}
+
+__global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, const int32_t* __restrict__ pos,
+                                          int heads, uint8_t* __restrict__ idx, int64_t cs,
+                                          float* __restrict__ qf, float* __restrict__ qw) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* src = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    if (w == 0) {
+        uint8_t* row = idx + (size_t) pos[r] * cs;
+        reinterpret_cast<uint32_t*>(row)[lane] = reinterpret_cast<const uint32_t*>(src)[lane];
+        if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = *reinterpret_cast<const float*>(src + kIdxDim);
+        return;
+    }
+    const int h = w - 1;
+    if (h >= heads) return;
+    const uint8_t* qs = src + 160 + (size_t) h * kIdxDim;
+    float* o = qf + ((size_t) r * heads + h) * kIdxDim;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o[lane + 32 * i] = idx_from_e4m3(qs[lane + 32 * i]);
+    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + 144)[h];
+}
+
 }  // namespace
+
+void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                      float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {
+    if (rows <= 0) return;
+    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_pack: heads must be 0..4");
+    bk::launch_pdl(idx_prepare_pack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw,
+                   k_norm, k_bias, eps, heads, head_scale, packed);
+    check("idx_prepare_pack");
+}
+
+void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
+                        float* qf, float* qw, void* stream) {
+    if (rows <= 0) return;
+    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
+    const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
+    bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
+                   heads, c.idx, cs, qf, qw);
+    check("idx_prepare_unpack");
+}
 
 void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, const float* state, int rows,
                                const GdpShape& s, float* out, float* in_copy, float* ab, int64_t ld_ab,

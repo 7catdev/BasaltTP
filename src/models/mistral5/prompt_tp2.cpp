@@ -254,9 +254,9 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
     }
 
-    // Allocate TP=2 prompt sliced all-reduce sync pair with FP32 AG buffer (used by w.lat in FP32 and aliased as BF16 AG).
-    if (!bk::tp_sync_alloc(&m_.tp_pf(0), m_.device(0), m_.device(1), 0, (int64_t) rows_ * g.n_embd, m_.tp_link(), err,
-                           /*sliced_f32=*/true)) {
+    // Allocate TP=2 prompt sliced all-reduce sync pair (SP only needs 5/8 rows_ * E for Q8_0 slices + BF16 latent).
+    if (!bk::tp_sync_alloc(&m_.tp_pf(0), m_.device(0), m_.device(1), 0, tp_pf_sync_elems(rows_, g.n_embd, sp),
+                           m_.tp_link(), err, /*sliced_f32=*/true)) {
         return fallback();
     }
 
@@ -834,18 +834,22 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     cudaEventRecord(p.mtp_staged, st);
                 }
                 if (nr > 1) {
-                    // w.io + 1 holds tk[1..nr-1] and w.io + w.R holds p0..p0+nr-2; write eh to w.upd (w.xf aliases w.xa).
-                    embed_rows(m_.embedding(), w.io + 1, nr - 1, E, w.xr, st);
-                    mtp_concat(w.xr, w.hn, mt.enorm, mt.hnorm, eps, nr - 1, E, w.proj, st);
-                    mx8_pf(p, mt.eh, w.proj, nr - 1, w.upd, st);
-                    bk::rms_norm_rows(w.upd, mt.attn_norm, nr - 1, E, eps, w.xa, st);
+                    // Slice by p.sl_cap (<= 2048 in SP mode) so w.xr/w.xa/p.xb stay in bounds and hot in L2.
+                    const int mt_step = (int) std::max<int64_t>(1, p.sl_cap);
                     const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = mt.sdsa.qkv.rows, kwr = mt.sdsa.idx_kw.rows;
-                    mx8_pf(p, mt.sdsa.qkv, w.xa, nr - 1, w.proj, st);
-                    bf16_pf(p, mt.sdsa.idx_kw.w, kwr, E, w.xa, nr - 1, w.kw, kwr, st);
                     const float hs = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) g.idx_heads));
-                    kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, w.io + w.R, nr - 1, mc, st);
-                    idx_prepare(w.iq, w.kw, kwr, mt.sdsa.k_norm, mt.sdsa.k_norm_b, g.idx_eps, w.io + w.R, nr - 1, 0, hs,
-                                mc, w.qf, w.qw, st);
+                    for (int o = 0; o < nr - 1; o += mt_step) {
+                        const int mn = std::min(mt_step, nr - 1 - o);
+                        embed_rows(m_.embedding(), w.io + 1 + o, mn, E, w.xr, st);
+                        mtp_concat(w.xr, w.hn + (size_t) o * E, mt.enorm, mt.hnorm, eps, mn, E, w.proj, st);
+                        mx8_pf(p, mt.eh, w.proj, mn, w.upd, st);
+                        bk::rms_norm_rows(w.upd, mt.attn_norm, mn, E, eps, w.xa, st);
+                        mx8_pf(p, mt.sdsa.qkv, w.xa, mn, w.proj, st);
+                        bf16_pf(p, mt.sdsa.idx_kw.w, kwr, E, w.xa, mn, w.kw, kwr, st);
+                        kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, w.io + w.R + o, mn, mc, st);
+                        idx_prepare(w.iq, w.kw, kwr, mt.sdsa.k_norm, mt.sdsa.k_norm_b, g.idx_eps, w.io + w.R + o, mn, 0,
+                                    hs, mc, w.qf, w.qw, st);
+                    }
                 }
                 cudaMemcpyAsync(rh_last, w.hn + (size_t) (nr - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
                 local_mtp_next = p0 + nr - 1;

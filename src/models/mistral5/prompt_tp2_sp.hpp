@@ -113,12 +113,13 @@ inline int sp_reads(SpCtx& c, const SpNext& nx, int s, PfStreamRead (&rd)[2]) {
     }
     const BlockWeights& nb = *nx.nb;
     const bool sdsa = nb.b.kind == Kind::Sdsa;
-    const PfStreamRead at{{nb.attn.read, nb.attn_norm, sdsa ? w.xa + r0 * E : nullptr, nullptr, c.p.xb_slice}, pl};
+    // 1-slice scratch (w.xr/w.xa/p.xb/p.xb_slice): consumed immediately by sp_post on the same slice before the next.
+    const PfStreamRead at{{nb.attn.read, nb.attn_norm, sdsa ? w.xa : nullptr, nullptr, c.p.xb_slice}, pl};
     if (nb.moe.layer < 0) {
         rd[0] = at;
         return 1;
     }
-    rd[0] = {{nb.moe.read, nb.moe.norm, w.xr + r0 * E, nullptr, c.p.xb + r0 * E}, nullptr};
+    rd[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, c.p.xb}, nullptr};
     rd[1] = at;
     return 2;
 }
@@ -155,18 +156,21 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
         if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 TP=2 SP: idx_q rows");
-        bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw + r0 * kwr, kwr, st, 0, p.xb_slice);
-        bk::layernorm_rows(w.xa + r0 * E, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln + r0 * E, st);
-        mx8_pf(p, sw.idx_q, w.xln + r0 * E, sn, p.sp_iq + r0 * iqr, st);
-        add(q.w.kw + r0 * kwr, w.kw + r0 * kwr, (size_t) sn * kwr * 4);
-        add(q.sp_iq + r0 * iqr, p.sp_iq + r0 * iqr, (size_t) sn * iqr * 4);
+        bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
+        bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
+        mx8_pf(p, sw.idx_q, w.xln, sn, p.sp_iq, st);
+        const float hs = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) g.idx_heads));
+        const size_t p_off = (size_t) r0 * (size_t) kSpIdxPackBytes;
+        idx_prepare_pack(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, sn, g.idx_heads, hs,
+                         p.sp_idx_pack + p_off, st);
+        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * (size_t) kSpIdxPackBytes);
     }
     if (nb.moe.layer >= 0) {
         bk::RouterArgs ra;
         ra.n_expert = (int) NE, ra.n_embd = (int) E, ra.k = (int) k, ra.weight_scale = g.routed_scale,
         ra.gate = bk::RouterGate::Sigmoid;
-        route_pf(g, p, w.xr + r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
-                 w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb + r0 * E);
+        route_pf(g, p, w.xr, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
+                 w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb);
         // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
         uint8_t* scr = reinterpret_cast<uint8_t*>(p.xb_slice);
         mx::quantize_tokens(w.lat + r0 * LT, sn, LT, LT, scr, st);
@@ -193,15 +197,25 @@ inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
     if (nx.skip || nx.final) return;
     TpRankPf& p = c.p;
     Work& w = p.w;
-    const int64_t E = c.m.local_geo().n_embd;
-    const Mx8* in_w = nullptr;
-    if (nx.nb) in_w = nx.nb->b.kind == Kind::Gdp ? &nx.nb->gdp.in : &nx.nb->sdsa.qkv;
-    if (!in_w && !nx.up) return;
+    const Geometry& g = c.m.local_geo();
+    const int64_t E = g.n_embd;
+    const bool is_gdp = nx.nb && nx.nb->b.kind == Kind::Gdp;
+    const bool is_sdsa = nx.nb && nx.nb->b.kind == Kind::Sdsa;
+    if (!is_gdp && !is_sdsa && !nx.up) return;
     for (int s = c.plan.own_lo(c.rank); s < c.plan.own_hi(c.rank); ++s) {
         const int64_t r0 = c.plan.r0[s];
         const void* act = sp_plane(p, c.cur ^ 1, c.plan, s);
-        if (nx.up) mlp_pf_act(c.m, p, *nx.up, *nx.down, act, c.plan.nr[s], w.upd + r0 * E, c.st);
-        else mx8_pf_act(p, *in_w, act, c.plan.nr[s], w.proj + r0 * in_w->rows, c.st);
+        if (nx.up) {
+            mlp_pf_act(c.m, p, *nx.up, *nx.down, act, c.plan.nr[s], w.upd + r0 * E, c.st);
+        } else if (is_gdp) {
+            const int64_t cc = g.gdp.conv_cols(), oc = g.gdp.out_cols();
+            gdp_in_pf_act(p, nx.nb->gdp.in, cc, oc, act, c.plan.nr[s], w.proj + r0 * cc, w.routed + r0 * oc, c.st);
+        } else {
+            // SDSA qkv (2560 <= E = 3072) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
+            const Mx8& qkv = nx.nb->sdsa.qkv;
+            float* qkv_dst = qkv.rows <= E ? w.routed : w.proj;
+            mx8_pf_act(p, qkv, act, c.plan.nr[s], qkv_dst + r0 * qkv.rows, c.st);
+        }
     }
     if (nx.up) c.own_upd_done = true;
     else c.own_proj_done = true;
@@ -295,20 +309,18 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     const bool colmajor_dn = m.tp_experts() && m.tp_experts()->sparse_down();
     bk::TpSlicedF32 lat_sl{};
     bk::TpSlicedBf16 lat_sl_bf16{};
-    auto start_lat_ar = [&](const float* ex_src) {
-        auto sum_lat = [&](int r0, int sn) {
-            latent_peer_sum(ex_src + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k, p.ids_mine + (size_t) r0 * k, sn,
-                            k, LT, w.lat + (size_t) r0 * LT, st);
-        };
-        if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
-        else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
+    auto start_lat_ar = [&] {
+        auto noop = [](int, int) {};
+        if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, noop);
+        else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, noop);
     };
-    auto experts = [&](const ExpertBufs& eb, float* out, cudaStream_t es) {
+    auto experts = [&](cudaStream_t es) {
         const int l = b.moe.layer;
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
-        expert_products(g, eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
+        // p.eb.xq_h = w.proj (dead after gdp_conv or sdsa_attend_rows); fused weighted scatter-add directly into w.lat.
+        expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
-                        p.ids_mine, nr, (int64_t) nr * k, out, es, colmajor_dn);
+                        p.ids_mine, nr, (int64_t) nr * k, w.lat, es, colmajor_dn, w.rw);
         if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
@@ -317,15 +329,11 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     if (has_moe) {
         // ids, rw and the latent's MXFP8 planes were gathered by the previous exchange.
         split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
-        if (!defer_gdp_moe) {
-            // H in dead_pool, not w.proj (p.eb.xq_h), which may hold sp_pre_next's own-slice in-proj / qkv. Nothing
-            // there is live at a block's start (xr, xb, xa, xln, p.xq were read by the posts, upd / routed by the
-            // write); the experts read p.xq_lat, ids_mine and the tables and write w.ex_rows, none in it, and the
-            // attention's scores / sel / top_scr (p.xq) and the latent's latn come after them on st.
-            ExpertBufs eb_dead = p.eb;
-            eb_dead.xq_h = p.gdp_xq_h;
-            experts(eb_dead, w.ex_rows, st);
-            start_lat_ar(w.ex_rows);
+        if (!defer_gdp_moe && b.sdsa.qkv.rows <= E) {
+            // SDSA qkv lives in w.routed (2560 <= E), leaving w.proj free for p.eb.xq_h; start latent AR before attention
+            // so the P2P latent exchange is 100% hidden behind sdsa_attend_rows (~6 ms).
+            experts(st);
+            start_lat_ar();
         }
     }
     const int half_lt = LT / 2;
@@ -363,37 +371,36 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
 
     if (b.b.kind == Kind::Gdp) {
         const GdpShape& gs = g.gdp;
-        const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n), P = b.gdp.in.rows;
+        const int64_t cc = gs.conv_cols(), oc = gs.out_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
         const int64_t lab = abw + (int64_t) gs.heads * gs.rec_n();
         const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-        each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, b.gdp.in, act, sn, w.proj + (size_t) r0 * P, st); });
+        each_slice([&](int r0, int sn, const void* act) {
+            gdp_in_pf_act(p, b.gdp.in, cc, oc, act, sn, w.proj + (size_t) r0 * cc, w.routed + (size_t) r0 * oc, st);
+        });
         float* st_ptr = c.rgs + (size_t) b.state * sf;
         float* cst = c.rgconv + (size_t) b.state * (gs.conv - 1) * cc;
-        gdp_conv_prep_gram_prompt(w.proj, P, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log,
+        gdp_conv_prep_gram_prompt(w.proj, cc, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log,
                                   b.gdp.dt_bias, st);
-        gdp_conv_commit(w.proj, P, 0, cst, 1, nr, gs, st);
+        gdp_conv_commit(w.proj, cc, 0, cst, 1, nr, gs, st);
         const size_t gn_bytes =
             (size_t) w.R * (size_t) std::max<int64_t>(gs.out_cols(), (int64_t) g.idx_heads * g.idx_dim) * 4;
         const int64_t out_k = b.gdp.out.K;
         auto gdp_out = [&](int r0, int sn) {
-            gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, eps, sn, gs,
+            gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.routed + (size_t) r0 * oc, oc, b.gdp.norm, eps, sn, gs,
                                 p.xq, st);
             mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
         };
         if (defer_gdp_moe) {
-            // #3388: routed experts on p.moe_st beside gdp_scan_tc_tp2 (dead_pool aliases; planes are not in it).
+            // #3388: routed experts on p.moe_st beside gdp_scan_tc_tp2; w.proj holds xq_h (conv is done, gate is in w.routed)
+            // and W_down scatters directly into w.lat, freeing ~500 MiB/card vs dead_pool aliases.
             cudaEventRecord(p.fork_ev, st);
             cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
-            ExpertBufs eb_gdp = p.eb;
-            eb_gdp.xq_h = p.gdp_xq_h;
-            experts(eb_gdp, p.gdp_ex_rows, p.moe_st);
+            experts(p.moe_st);
             cudaEventRecord(p.moe_done, p.moe_st);
             gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
             cudaStreamWaitEvent(st, p.moe_done, 0);
-            start_lat_ar(p.gdp_ex_rows);
-            // gdp.out of every slice hides the latent all-reduce: it reads w.go / w.proj and writes p.xq / w.upd, none
-            // of which the all-reduce touches (w.lat, w.latn, the sync's areas); the latent sums read gdp_ex_rows
-            // (aliased in dead_pool) on st before this. The same slices as the exchange's produce, so bit-exact.
+            start_lat_ar();
+            // gdp.out of every slice hides the latent all-reduce and finishes reading w.routed before run_lat_up writes it.
             for (int s = 0; s < c.plan.slices; ++s) gdp_out(c.plan.r0[s], c.plan.nr[s]);
         } else {
             gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
@@ -407,12 +414,13 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     } else {
         const SdsaWeights& sw = b.sdsa;
         const SdsaCache& sc = c.caches[(size_t) b.state];
-        const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows, kwr = sw.idx_kw.rows;
+        const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows;
         const int H = g.idx_heads;
-        each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, w.proj + (size_t) r0 * ld, st); });
-        const float head_scale = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) H));
-        kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st);
-        idx_prepare(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
+        const bool qkv_in_routed = ld <= E;
+        float* qkv_buf = qkv_in_routed ? w.routed : w.proj;
+        each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, qkv_buf + (size_t) r0 * ld, st); });
+        kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st);
+        idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
@@ -424,12 +432,21 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                            H, g.top_k, sc, c.kb, w.scores, c.kb, st);
                 idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
             }
-            sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
+            sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
                              w.att + (size_t) g0 * qd, st);
+        }
+        auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
+        const bool deferred_sdsa_moe = has_moe && !qkv_in_routed;
+        if (deferred_sdsa_moe) {
+            experts(st);
+            start_lat_ar();
+            for (int s = 0; s < c.plan.slices; ++s) sdsa_out(c.plan.r0[s], c.plan.nr[s]);
         }
         finish_lat();
         sp_exchange(c, w.upd, nullptr, &b.attn, attn_next,
-                    [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); },
+                    [&](int r0, int sn) {
+                        if (!deferred_sdsa_moe) sdsa_out(r0, sn);
+                    },
                     run_lat_up);
     }
     if (!has_moe) return;

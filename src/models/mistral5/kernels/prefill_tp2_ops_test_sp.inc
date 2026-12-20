@@ -514,3 +514,43 @@ void test_sp_multipass() {
     }
     bk::tp_sync_free(sync);
 }
+
+void test_idx_prepare_pack_unpack() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    Rng rng{0x1d4ea57bull};
+    constexpr int kR = 517, kH = 4, kLd = 144, kCap = 1024;
+    const float eps = 1e-5f, hs = 1.0f / (std::sqrt((float) m5::kIdxDim) * std::sqrt((float) kH));
+    std::vector<float> hq((size_t) kR * kH * m5::kIdxDim), hkw((size_t) kR * kLd), hkn(m5::kIdxDim), hkb(m5::kIdxDim);
+    for (float& v : hq) v = rng.uni(-3.f, 3.f);
+    for (float& v : hkw) v = rng.uni(-2.f, 2.f);
+    for (float& v : hkn) v = rng.uni(0.5f, 1.5f);
+    for (float& v : hkb) v = rng.uni(-0.2f, 0.2f);
+    std::vector<int32_t> hpos(kR);
+    for (int i = 0; i < kR; ++i) hpos[i] = (i * 7 + 13) % kCap;
+    DBuf<float> dq(0, hq.size()), dkw(0, hkw.size()), dkn(0, hkn.size()), dkb(0, hkb.size());
+    DBuf<float> dqf_r(0, hq.size()), dqf_g(0, hq.size()), dqw_r(0, (size_t) kR * kH), dqw_g(0, (size_t) kR * kH);
+    DBuf<int32_t> dpos(0, kR);
+    DBuf<uint8_t> dpk(0, (size_t) kR * (size_t) m5::kSpIdxPackBytes);
+    dq.up(hq); dkw.up(hkw); dkn.up(hkn); dkb.up(hkb); dpos.up(hpos);
+    for (int64_t cs : {(int64_t) 0, (int64_t) 192}) {
+        const int64_t stride = cs ? cs : (int64_t) m5::kIdxRowBytes;
+        DBuf<uint8_t> didx_r(0, (size_t) kCap * (size_t) stride), didx_g(0, (size_t) kCap * (size_t) stride);
+        m5::SdsaCache sc_r{nullptr, didx_r.p, m5::KvFmt::Int8, cs}, sc_g{nullptr, didx_g.p, m5::KvFmt::Int8, cs};
+        m5::idx_prepare(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, dpos.p, kR, kH, hs, sc_r, dqf_r.p, dqw_r.p, st);
+        m5::idx_prepare_pack(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, kR, kH, hs, dpk.p, st);
+        m5::idx_prepare_unpack(dpk.p, dpos.p, kR, kH, sc_g, dqf_g.p, dqw_g.p, st);
+        CK(cudaStreamSynchronize(st));
+        const auto ir = didx_r.down(), ig = didx_g.down();
+        const auto qr = dqf_r.down(), qg = dqf_g.down();
+        const auto wr = dqw_r.down(), wg = dqw_g.down();
+        const size_t di = byte_diffs(ir.data(), ig.data(), ir.size());
+        const size_t dq_d = byte_diffs(qr.data(), qg.data(), qr.size() * 4);
+        const size_t dw_d = byte_diffs(wr.data(), wg.data(), wr.size() * 4);
+        expect(di == 0 && dq_d == 0 && dw_d == 0,
+               "idx_prepare_pack+unpack bit-exact vs idx_prepare (cs=%lld diffs=%zu/%zu/%zu)",
+               (long long) cs, di, dq_d, dw_d);
+    }
+    CK(cudaStreamDestroy(st));
+}

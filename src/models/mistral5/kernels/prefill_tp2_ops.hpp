@@ -33,4 +33,16 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
                        const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
                        const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// 16-byte-aligned packed row size for SP SDSA indexer gather (128B idx_k codes + 4B scale + 12B pad + 16B qw[4] +
+/// 512B qf_e4m3[4][128] = 672 B/row, ~3.9x smaller than raw FP32 w.kw + sp_iq and bit-exact to idx_prepare).
+constexpr int64_t kSpIdxPackBytes = 672;
+
+/// Runs idx_prepare's LayerNorm + E4M3 quantization on a slice (`heads` <= 4) into packed 672-byte rows for P2P gather.
+void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                      float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream);
+
+/// Unpacks gathered 672-byte rows into the indexer cache `c.idx[pos[r]]`, `qf`, and `qw` (bit-exact to idx_prepare).
+void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
+                        float* qf, float* qw, void* stream);
+
 }  // namespace basalt::models::mistral5
