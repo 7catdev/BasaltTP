@@ -282,8 +282,9 @@ struct TpExpertStore::Impl {
             if (pending[r].empty()) return;
             int last = -1;
             for (const Copy& c : pending[r]) {
-                cudaError_t ce = c.layer != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) c.layer], 0) : cudaSuccess;
-                last = c.layer;
+                const int grp = c.layer / 4;
+                cudaError_t ce = grp != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) grp], 0) : cudaSuccess;
+                last = grp;
                 if (ce == cudaSuccess)
                     ce = cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
                 if (ce != cudaSuccess) return fail(std::string("promotion copy: ") + cudaGetErrorString(ce));
@@ -608,8 +609,10 @@ struct TpExpertStore::Impl {
             assign(l, e, r, s); filled[r].push_back(s); return true;
         };
         for (int r = 0; r < 2; ++r) {
-            for (const auto& [l, e] : evicted[r]) if (owner[(size_t) l * NE + e] == kCpu) put(r, l, e);
-            evicted[r].clear();
+            std::vector<std::pair<int, int>> rem;
+            for (const auto& [l, e] : evicted[r])
+                if (owner[(size_t) l * NE + e] == kCpu && !put(r, l, e)) rem.emplace_back(l, e);
+            evicted[r].swap(rem);
         }
         for (int l = 0; l < NL; ++l)
             for (int rr = 0; rr < NE; ++rr)
@@ -676,7 +679,7 @@ struct TpExpertStore::Impl {
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]);
-                done_ev[r].assign((size_t) NL, nullptr);   // created on the rank's own card
+                done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])
                     ok[r] = ok[r] && cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "layer event", e[r]);
             });
@@ -832,7 +835,8 @@ void TpExpertStore::log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t
 
 void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
     Impl& p = *impl_;
-    if (const cudaError_t ce = record(p.done_ev[rank & 1][(size_t) l], side); ce != cudaSuccess)
+    if (l < 0 || l >= p.NM || ((l + 1) % 4 != 0 && l + 1 < p.NM)) return;
+    if (const cudaError_t ce = record(p.done_ev[rank & 1][(size_t) (l / 4)], side); ce != cudaSuccess)
         p.fail(std::string("rank ") + std::to_string(rank & 1) + " layer event: " + cudaGetErrorString(ce));
 }
 
@@ -930,21 +934,42 @@ void TpExpertStore::lend_all(TpWorker& worker) {
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     Impl& p = *impl_;
     p.settle(worker); p.dirty_mask = p.all_layers_mask(); ++p.gen;
-    bool ok0 = true, ok1 = true;
-    std::string e0, e1;
-    worker.run_pair(
-        [&] { const core::OnDevice on(p.dev[0]); if (p.cache[0].valid() && p.cache[0].segmented()) ok0 = p.cache[0].grow(INT64_MAX, e0); },
-        [&] { if (p.cache[1].valid() && p.cache[1].segmented()) ok1 = p.cache[1].grow(INT64_MAX, e1); });
-    if (!ok0 || !ok1) return refuse(err, "GPU " + std::to_string(p.dev[!ok0 ? 0 : 1]) + " reclaim: " + (!ok0 ? e0 : e1));
-    p.shrunk[0] = p.shrunk[1] = false;
+    uint64_t fr[2];
+    if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
+    auto grow_r = [&](int r) {
+        if (!p.cache[r].valid() || !p.cache[r].segmented()) return;
+        const int64_t mapped = p.cache[r].mapped_bytes(), full = p.cache[r].full_bytes();
+        if (mapped >= full) { p.shrunk[r] = false; return; }
+        const int64_t lent = full - mapped;
+        const bool all = fr[r] >= p.floor_bytes + (uint64_t) lent;
+        const int64_t room = all ? lent : (fr[r] > p.floor_bytes ? (int64_t) (fr[r] - p.floor_bytes) : 0);
+        std::string e;
+        const bool ok = room <= 0 || p.cache[r].grow(all ? INT64_MAX : mapped + room, e);
+        p.shrunk[r] = p.cache[r].mapped_bytes() < full;
+        if (!ok || !all)
+            basalt::log::warn("basalt mistral5", "GPU %d expert tier takes back %.2f of %.2f GiB lent (%lld MiB free)%s%s",
+                              p.dev[r], (double) (p.cache[r].mapped_bytes() - mapped) / 1073741824.0,
+                              (double) lent / 1073741824.0, (long long) (fr[r] >> 20), ok ? "" : ": ", e.c_str());
+    };
+    worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });
     if (restore) return p.refill(worker, err);
     p.evicted[0].clear(); p.evicted[1].clear();
     return true;
 }
 void TpExpertStore::shrink(TpWorker& worker) { lend_all(worker); }
 void TpExpertStore::grow(TpWorker& worker) {
-    if ((impl_->shrunk[0] || impl_->shrunk[1]))
-        if (std::string err; !reclaim(worker, err, true)) basalt::log::error("basalt mistral5", "TP=2 experts: %s", err.c_str());
+    if (closed_wanted(0, 0) > 0) if (std::string e; !reclaim(worker, e, true)) basalt::log::error("basalt mistral5", "TP=2 experts: %s", e.c_str());
+}
+uint64_t TpExpertStore::closed_wanted(uint64_t free0, uint64_t free1) const {
+    const Impl& p = *impl_;
+    const uint64_t fr[2] = {free0, free1};
+    uint64_t need = 0;
+    for (int r = 0; r < 2; ++r) {
+        if (!p.cache[r].valid() || !p.cache[r].segmented()) continue;
+        const int64_t gap = p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
+        if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r]) need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
+    }
+    return need;
 }
 uint64_t TpExpertStore::generation() const { return impl_->gen; }
 bool TpExpertStore::sparse_down() const { return impl_->sparse_down_on; }

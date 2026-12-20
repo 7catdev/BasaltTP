@@ -2,10 +2,15 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/tp_experts.hpp"
+#include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -90,6 +95,7 @@ bool Session::take_back(std::string& err) {
     std::string r;
     if (!tier->reclaim(r, true))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
+    tier->grow();
     return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
@@ -101,6 +107,53 @@ model::Result Session::ensured(int64_t positions) {
 }
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
+
+uint64_t Session::kv_room_wanted(int64_t positions) {
+    if (prompt_->began()) return 0;
+    if (m_.tp2()) {
+        TpExpertStore* const ex = m_.tp_experts();
+        if (!ex) return 0;
+        size_t fr[2] = {}, tot[2] = {};
+        bool ok[2] = {};
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
+                if (!ok[0]) cudaGetLastError();
+            },
+            [&] {
+                ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
+                if (!ok[1]) cudaGetLastError();
+            });
+        if (!ok[0] || !ok[1]) return 0;
+        const uint64_t grow0 = positions > backed_ ? pk_.growth(positions) : 0;
+        const uint64_t grow1 = positions > backed_ ? r1_.pk.growth(positions) : 0;
+        const uint64_t after0 = fr[0] > grow0 ? fr[0] - grow0 : 0;
+        const uint64_t after1 = fr[1] > grow1 ? fr[1] - grow1 : 0;
+        if (const uint64_t closed = ex->closed_wanted(after0, after1); closed > 0) return closed;
+        if (!ex->frozen()) {
+            const uint64_t fl = ex->free_floor();
+            uint64_t need = 0;
+            if (grow0 > 0 && fr[0] < fl + grow0) need = std::max(need, fl + grow0 - fr[0]);
+            if (grow1 > 0 && fr[1] < fl + grow1) need = std::max(need, fl + grow1 - fr[1]);
+            if (need > 0) return need;
+        }
+        return 0;
+    }
+    core::ExpertTier* const t = m_.tier();
+    if (!t) return 0;
+    const core::OnDevice on(m_.device());
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    const uint64_t after = free_b > grow ? free_b - grow : 0;
+    if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
+    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
+    return 0;
+}
 
 void Session::kv_trim(int64_t positions) {
     if (m_.tp2()) {
@@ -115,12 +168,65 @@ void Session::kv_trim(int64_t positions) {
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
 
+void Session::kv_room_take() {
+    if (prompt_->began()) return;
+    if (m_.tp2()) {
+        TpExpertStore* const ex = m_.tp_experts();
+        if (!ex || ex->closed_wanted(0, 0) == 0) return;
+        m_.tp_worker().run_pair(
+            [&] { const core::OnDevice on(m_.device(0)); cudaDeviceSynchronize(); },
+            [&] { cudaDeviceSynchronize(); });
+        std::string r, e;
+        if (!ex->reclaim(m_.tp_worker(), r, true)) {
+            basalt::log::warn("basalt mistral5", "TP=2 VRAM expert tier stays closed: %s", r.c_str());
+        } else if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), e)) {
+            basalt::log::warn("basalt mistral5", "TP=2 expert tables after reclaim: %s", e.c_str());
+        } else {
+            m_.tp_worker().run_pair(
+                [&] { const core::OnDevice on(m_.device(0)); cudaStreamSynchronize(stream_); },
+                [&] { cudaStreamSynchronize(r1_.stream); });
+        }
+        return;
+    }
+    core::ExpertTier* const t = m_.tier();
+    if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
+    const core::OnDevice on(m_.device());
+    cudaDeviceSynchronize();
+    std::string e;
+    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+}
+
 std::string Session::kv_pool_line() const {
     char line[200];
+    if (m_.tp2()) {
+        const core::KvPool& p0 = m_.kv_pool(0).pool;
+        const core::KvPool& p1 = m_.kv_pool(1).pool;
+        std::snprintf(line, sizeof line, "KV pool %.0f/%.0f of %.0f MiB free, this slot backs %.0f MiB/card",
+                      (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0, (double) p0.budget() / 1048576.0,
+                      (double) pk_.backing() / 1048576.0);
+        return line;
+    }
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
+}
+
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
+    return {{m_.device(), pk_.backing()}};
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    if (m_.tp2()) {
+        std::vector<CardKv> out;
+        if (const uint64_t h0 = m_.kv_pool(0).reservoir.free_bytes(); h0 > 0) out.push_back({m_.device(0), h0});
+        if (const uint64_t h1 = m_.kv_pool(1).reservoir.free_bytes(); h1 > 0) out.push_back({m_.device(1), h1});
+        return out;
+    }
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
 }
 
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.

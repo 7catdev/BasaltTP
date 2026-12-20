@@ -148,6 +148,7 @@ public:
     void grow(TpWorker& worker);
 
     /// Status / reporting / invariants.
+    uint64_t closed_wanted(uint64_t free0, uint64_t free1) const;
     uint64_t generation() const;              ///< bumped on every placement change (promote/lend/reclaim)
     bool sparse_down() const;                 ///< true when RAM W_down is col-major permuted (#3406)
     size_t down_off() const;                  ///< byte offset of W_down inside an expert blob
