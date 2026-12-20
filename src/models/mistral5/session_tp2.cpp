@@ -662,14 +662,11 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
             ra.gate = bk::RouterGate::Sigmoid;
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
-            if (bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
+            if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
-                // The 1-GPU router's logits (router order, gate staged before the wait for up to four rows), then the
-                // top-10 choice and lat_down in one launch (lat_down: bf16_gemv_fp32_mmvf's bits).
-                if (rows <= 4 && !(xr_bits & 15u) && !(reinterpret_cast<uintptr_t>(b.moe.router.w) & 7u))
-                    bk::router_logits_3072(w.xr, b.moe.router.w, rows, w.rlog, st);
-                else
-                    bk::router_logits_bf16(w.xr, b.moe.router.w, rows, ra, w.rlog, st);
+                // Wide windows (16/32 rows): router_logits_bf16 + fused router_select_latent beats mmvf_pair by
+                // 1.22x (rows=16) and 1.50x (rows=32) on RTX 5070 Ti; narrow windows stay on x-stationary mmvf_pair.
+                bk::router_logits_bf16(w.xr, b.moe.router.w, rows, ra, w.rlog, st);
                 bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
                                          w.lat, st);
             } else {

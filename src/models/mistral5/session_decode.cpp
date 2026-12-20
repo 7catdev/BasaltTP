@@ -69,6 +69,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             head_rows_ = head;
             if (!want) continue;
             const int32_t* p = nullptr;
+            bool compact = false;
             if (last_tp_greedy_) {
                 // Audit H5 + Phase 3 H1: mirror draw() exactly for post-window resample_row / row_logprobs.
                 bk::SamplerParams sp;
@@ -82,7 +83,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                     return {model::Status::Error, "mistral5: the pick failed"};
                 p = pick_h_;
             } else {
-                p = draw(r, t0, head, stream_, err);
+                p = draw(r, t0, head, stream_, err, &compact);
             }
             if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};
@@ -97,6 +98,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 } else {
                     sync_ok = core::window_sync::host_sync(stream_) == cudaSuccess && !m_.tp_timed_out_any();
                 }
+            }
+            if (sync_ok && compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+                p = draw(r, t0, head, stream_, err, nullptr);
+                sync_ok = p && core::window_sync::host_sync(stream_) == cudaSuccess;
             }
             if (!sync_ok) {
                 std::string re;
@@ -123,8 +128,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, stream_, err);
+        bool compact = false;
+        const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+            p = draw(r, t0, head, stream_, err, nullptr);
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the pick failed"};
+        }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
