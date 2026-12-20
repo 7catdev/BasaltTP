@@ -110,9 +110,9 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
 
 // Draft-in-verify: the verify window's rows through the MTP block in one step on the window's scratch after its head, row
 // i from (tap[i], pick[i]) at the window's position i, keyed for `keys` like the window. Rank 0's picks go to rank 1
-// first. A row attends only to itself and the rows before it, so the MTP cache's rows up to the accepted one are the
-// history's (each row's bits those of draft_chain_tp2's single row); the accepted row by exact match (tp_accept_row)
-// leaves its state in ds.hin and its draft (token, probability) in div_d_, the drafter's first step after the window.
+// first. A row attends only to itself and the rows before it, so the MTP cache's rows up to the accepted one match
+// the history (equivalent up to batched vs single-row kernels and draft-vocabulary timing); the accepted row by exact
+// match (tp_accept_row) leaves its state in ds.hin and its draft (token, probability) in div_d_.
 void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     Drafts& ds = rank == 0 ? ds_ : r1_.ds;
@@ -175,8 +175,8 @@ bool Session::div_fits(int rows) const {
 
 model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) { div_ready_ = false; return r; }
-    // draft-in-verify: the window settled at pos made the first draft from the anchor's row (same inputs, same bits), so
-    // the chain runs n - 1 steps from pos; else n steps from pos - 1 (its first writes the anchor's MTP row). Either way
+    // draft-in-verify: the window settled at pos made the first draft from the anchor's row (equivalent up to
+    // draft-vocabulary timing; verify remains exact), so the chain runs n - 1 steps from pos; else n steps from pos - 1.
     // the cache then holds every position before pos for the next window, if its first token is the anchor.
     const bool dv = div_ready_ && head_rows_ > 0 && pos == div_pos_ && anchor == div_anchor_ && mtp_next_ == pos - 1;
     div_ready_ = false;

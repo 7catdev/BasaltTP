@@ -26,9 +26,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   experts sit where.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
+  fewer runs as decode windows. On one card, a prompt chunk's DeltaProduct scan sums a row's dot products of the state in a
+  different order from a window's scan, within 1e-6 of an FP64 reference. Under `--gpu-mode tensor` over P2P, prompt chunks of
+  256 or more rows use a chunk-16 BF16 tensor-core WY DeltaProduct scan (~3e-3 relative state error vs FP64), native SM120
+  INT8/FP8 tensor-core sparse attention (`max_abs <= 1e-4` in INT8 / `2e-3` in FP8 vs FP64), and a sequence-parallel 3-stream
+  residual where each rank owns half the rows and adds its exact FP32 partial to the peer's Q8_0 (block-32 BF16-scale) partial
+  (one rounding per update; the rounding side follows row ownership in the chunk). Decode all-reduces over P2P round each rank's
+  partial symmetrically to BF16 before summing in fixed rank-0-first order so both ranks stay bit-identical.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
@@ -65,8 +69,16 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` and a second card (`--gpu-mode peer`) are not scored in the table above; the peer's experts are the same bits and
+compute on the card in the same way as the main card's.
+
+Under `--gpu-mode tensor` with `--kv int8` on two cards over P2P against the same vLLM BF16 reference:
+
+| Slice | Rows | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| smoke (21 convs) | 26,133 | 0.00481 ± 0.00037 | 97.42% | 1.0039 |
+| long (7 convs, 9.2K–33.5K, cold tier) | 12,530 | 0.00919 ± 0.00026 | 96.85% | 1.0087 |
+| long (7 convs, 9.2K–33.5K, live tier) | 12,530 | 0.00967 ± 0.00045 | 96.78% | 1.0091 |
 
 ## Reproduce
 

@@ -165,7 +165,7 @@ void test_sp_exchange() {
     bk::TpSync sync[2];
     std::string err;
     if (!bk::tp_sync_alloc(sync, 0, 1, 0, (int64_t) kMaxRows * W, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
-        std::fprintf(stderr, "tp_sync_alloc: %s\n", err.c_str());
+        std::printf("tp_sync_alloc: %s\n", err.c_str());
         std::exit(1);
     }
     cudaStream_t st[2] = {};
@@ -364,7 +364,7 @@ void test_sp_multipass() {
     bk::TpSync sync[2];
     std::string err;
     if (!bk::tp_sync_alloc(sync, 0, 1, 0, (int64_t) kMaxRows * W, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
-        std::fprintf(stderr, "tp_sync_alloc: %s\n", err.c_str());
+        std::printf("tp_sync_alloc: %s\n", err.c_str());
         std::exit(1);
     }
     cudaStream_t st[2] = {};

@@ -18,6 +18,7 @@ constexpr int kTopMaxChunks = 64;
 
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;   // canonicalize NaN below -inf so scalar and float paths agree
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 

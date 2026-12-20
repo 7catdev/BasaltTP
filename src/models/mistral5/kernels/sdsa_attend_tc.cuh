@@ -500,7 +500,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                                             const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out,
                                             AttnTcSmem<8>& sm) {
     const int32_t n = pos[blockIdx.x] + 1;
-    if (n <= top_k) return;
+    if (n <= top_k || top_k <= kAttnChunk) return;
     const int tid = (int) threadIdx.x;
     tc_issue_part<0, true>(sm.k, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, 0, min(kTcKeys, top_k), tid,
                            true);

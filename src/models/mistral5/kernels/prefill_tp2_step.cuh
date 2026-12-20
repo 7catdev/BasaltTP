@@ -1,5 +1,5 @@
-// src/models/mistral5/kernels/prefill_tp2_step.cuh - BF16 residual streams, fused MXFP8 output, and hoisted mHC gate
-// sigmoids for TP=2 prefill (included only by prefill_tp2_ops.cu).
+// src/models/mistral5/kernels/prefill_tp2_step.cuh - fused MXFP8 output, hoisted mHC gate sigmoids, and
+// sequence-parallel FP32 residual steps for TP=2 prefill (included only by prefill_tp2_ops.cu).
 #pragma once
 
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
@@ -12,7 +12,7 @@ namespace {
 enum class PfUpdateKind : int { None = 0, Fp8Halves = 1, Bf16Halves = 2, F32 = 3, F32Q8 = 4 };
 
 struct PfStepArgs {
-    void* streams;
+    float* streams;
     const uint8_t *lo_codes, *lo_scales, *hi_codes, *hi_scales;
     const uint16_t *u_lo, *u_hi;
     const float *update, *update2;
@@ -92,77 +92,10 @@ __device__ __forceinline__ uint2 f32x4_to_bf16x4(float4 v) {
     return make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
 }
 
-// Vectorized 4-wide embed_streams_bf16 (tables may be mapped host memory, so batch loads before storing).
-__global__ void __launch_bounds__(256) embed_streams_bf16_kernel(const uint16_t* __restrict__ table,
-                                                                 const int32_t* __restrict__ tokens, int width,
-                                                                 uint16_t* __restrict__ out) {
-    constexpr int kThreads = 256;
-    constexpr int kUnroll = 4;
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int nv = width >> 2;
-    const uint2* row = reinterpret_cast<const uint2*>(table + (size_t) tokens[r] * width);
-    uint2* o = reinterpret_cast<uint2*>(out + (size_t) r * kStreams * width);
-    for (int base = 0; base < nv; base += kThreads * kUnroll) {
-        uint2 b[kUnroll];
-#pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int i = base + u * kThreads + tid;
-            b[u] = (i < nv) ? row[i] : make_uint2(0u, 0u);
-        }
-#pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int i = base + u * kThreads + tid;
-            if (i < nv) {
-#pragma unroll
-                for (int s = 0; s < kStreams; ++s) o[(size_t) s * nv + i] = b[u];
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256) embed_streams_bf16_scalar_kernel(const uint16_t* __restrict__ table,
-                                                                        const int32_t* __restrict__ tokens, int width,
-                                                                        uint16_t* __restrict__ out) {
-    constexpr int kThreads = 256;
-    constexpr int kUnroll = 12;
-    const int r = blockIdx.x;
-    const uint16_t* row = table + (size_t) tokens[r] * width;
-    uint16_t* o = out + (size_t) r * kStreams * width;
-    for (int base = 0; base < width; base += kThreads * kUnroll) {
-        uint16_t b[kUnroll];
-#pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int i = base + u * kThreads + threadIdx.x;
-            b[u] = i < width ? row[i] : (uint16_t) 0;
-        }
-#pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int i = base + u * kThreads + threadIdx.x;
-            if (i < width) {
-#pragma unroll
-                for (int s = 0; s < kStreams; ++s) o[(size_t) s * width + i] = b[u];
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256) replicate_streams_bf16_kernel(const float* __restrict__ x, int width,
-                                                                     uint16_t* __restrict__ out) {
-    const int r = blockIdx.x;
-    uint16_t* o = out + (size_t) r * kStreams * width;
-    for (int i = threadIdx.x; i < width; i += 256) {
-        const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(x[(size_t) r * width + i]));
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) o[(size_t) s * width + i] = b;
-    }
-}
-
 // Vectorized 4-wide prefill step kernel:
 // - Hoists constant mHC gate sigmoids to tid < kStreams + __shared__ (hidden behind HBM loads of u and streams)
-// - Supports FP32 or BF16 residual stream storage (2x lower HBM traffic in BF16 mode)
 // - Supports fused out_mxfp8 plane writes matching mxfp8::quantize_tokens bit-for-bit
-template <bool kBf16Streams, PfUpdateKind kUpd>
+template <PfUpdateKind kUpd>
 __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
     __shared__ float s_wr[kStreams];
     __shared__ float s_ret[kStreams];
@@ -223,38 +156,19 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
         }
     }
     float4 xv[kStreams];
-    if constexpr (kBf16Streams) {
-        uint2* x = reinterpret_cast<uint2*>(static_cast<uint16_t*>(a.streams) + (size_t) r * kStreams * W);
+    float4* x = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) xv[s] = bf16x4_to_f32x4(x[(size_t) s * nv + tid]);
-    } else {
-        float4* x = reinterpret_cast<float4*>(static_cast<float*>(a.streams) + (size_t) r * kStreams * W);
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) xv[s] = x[(size_t) s * nv + tid];
-    }
+    for (int s = 0; s < kStreams; ++s) xv[s] = x[(size_t) s * nv + tid];
     __syncthreads();
     if constexpr (kUpd != PfUpdateKind::None) {
         if (a.write) {
-            if constexpr (kBf16Streams) {
-                uint2* x = reinterpret_cast<uint2*>(static_cast<uint16_t*>(a.streams) + (size_t) r * kStreams * W);
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    xv[s].x = xv[s].x * s_ret[s] + u.x * s_wr[s];
-                    xv[s].y = xv[s].y * s_ret[s] + u.y * s_wr[s];
-                    xv[s].z = xv[s].z * s_ret[s] + u.z * s_wr[s];
-                    xv[s].w = xv[s].w * s_ret[s] + u.w * s_wr[s];
-                    x[(size_t) s * nv + tid] = f32x4_to_bf16x4(xv[s]);
-                }
-            } else {
-                float4* x = reinterpret_cast<float4*>(static_cast<float*>(a.streams) + (size_t) r * kStreams * W);
-#pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    xv[s].x = xv[s].x * s_ret[s] + u.x * s_wr[s];
-                    xv[s].y = xv[s].y * s_ret[s] + u.y * s_wr[s];
-                    xv[s].z = xv[s].z * s_ret[s] + u.z * s_wr[s];
-                    xv[s].w = xv[s].w * s_ret[s] + u.w * s_wr[s];
-                    x[(size_t) s * nv + tid] = xv[s];
-                }
+            for (int s = 0; s < kStreams; ++s) {
+                xv[s].x = xv[s].x * s_ret[s] + u.x * s_wr[s];
+                xv[s].y = xv[s].y * s_ret[s] + u.y * s_wr[s];
+                xv[s].z = xv[s].z * s_ret[s] + u.z * s_wr[s];
+                xv[s].w = xv[s].w * s_ret[s] + u.w * s_wr[s];
+                x[(size_t) s * nv + tid] = xv[s];
             }
         }
     }
@@ -316,7 +230,7 @@ __global__ void __launch_bounds__(1024) step_pf_v4_kernel(const PfStepArgs a) {
 }
 
 // Fallback scalar kernel for widths not divisible by 128 or when out_q is requested.
-template <bool kBf16Streams, PfUpdateKind kUpd>
+template <PfUpdateKind kUpd>
 __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) {
     constexpr int kSp = 8, kSt = 128, kP = 4;
     __shared__ float s_wr[kStreams];
@@ -370,24 +284,12 @@ __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) 
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            float xs;
-            if constexpr (kBf16Streams) {
-                uint16_t* x = static_cast<uint16_t*>(a.streams) + (size_t) r * kStreams * W;
-                xs = __uint_as_float((uint32_t) x[(size_t) s * W + i] << 16);
-                if constexpr (kUpd != PfUpdateKind::None) {
-                    if (a.write) {
-                        xs = xs * s_ret[s] + u * s_wr[s];
-                        x[(size_t) s * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(xs));
-                    }
-                }
-            } else {
-                float* x = static_cast<float*>(a.streams) + (size_t) r * kStreams * W;
-                xs = x[(size_t) s * W + i];
-                if constexpr (kUpd != PfUpdateKind::None) {
-                    if (a.write) {
-                        xs = xs * s_ret[s] + u * s_wr[s];
-                        x[(size_t) s * W + i] = xs;
-                    }
+            float* x = a.streams + (size_t) r * kStreams * W;
+            float xs = x[(size_t) s * W + i];
+            if constexpr (kUpd != PfUpdateKind::None) {
+                if (a.write) {
+                    xs = xs * s_ret[s] + u * s_wr[s];
+                    x[(size_t) s * W + i] = xs;
                 }
             }
             v[s][k] = xs;
@@ -446,43 +348,20 @@ __global__ void __launch_bounds__(1024) step_pf_rows_kernel(const PfStepArgs a) 
     }
 }
 
-template <bool kBf16Streams, PfUpdateKind kUpd>
+template <PfUpdateKind kUpd>
 void launch_pf_step(const PfStepArgs& a, cudaStream_t st, const char* what) {
     bool any_q = false;
     for (int j = 0; j < a.reads; ++j) any_q = any_q || (a.read[j].out_q != nullptr);
     if (!any_q && a.width <= 4096 && (a.width % 128) == 0) {
-        bk::launch_pdl(step_pf_v4_kernel<kBf16Streams, kUpd>, dim3((unsigned) a.rows), dim3((unsigned) (a.width / 4)),
+        bk::launch_pdl(step_pf_v4_kernel<kUpd>, dim3((unsigned) a.rows), dim3((unsigned) (a.width / 4)),
                        0, st, a);
     } else {
-        bk::launch_pdl(step_pf_rows_kernel<kBf16Streams, kUpd>, dim3((unsigned) a.rows), dim3(1024), 0, st, a);
+        bk::launch_pdl(step_pf_rows_kernel<kUpd>, dim3((unsigned) a.rows), dim3(1024), 0, st, a);
     }
     check(what);
 }
 
-}  // namespace
-
-void embed_streams_bf16(const uint16_t* table, const int32_t* tokens, int rows, int width, uint16_t* streams,
-                        void* stream) {
-    if (rows <= 0 || width <= 0) return;
-    const bool vec = ((width & 3) == 0) && ((reinterpret_cast<uintptr_t>(table) & 7) == 0) &&
-                     ((reinterpret_cast<uintptr_t>(streams) & 7) == 0);
-    if (vec)
-        embed_streams_bf16_kernel<<<dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream>>>(table, tokens, width,
-                                                                                                  streams);
-    else
-        embed_streams_bf16_scalar_kernel<<<dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream>>>(table, tokens,
-                                                                                                         width, streams);
-    check("embed_streams_bf16");
-}
-
-void replicate_streams_bf16(const float* x, int rows, int width, uint16_t* streams, void* stream) {
-    if (rows <= 0 || width <= 0) return;
-    replicate_streams_bf16_kernel<<<dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream>>>(x, width, streams);
-    check("replicate_streams_bf16");
-}
-
-namespace {
-inline PfStepArgs make_pf_args(void* streams, const uint8_t* lc, const uint8_t* ls, const uint8_t* hc,
+inline PfStepArgs make_pf_args(float* streams, const uint8_t* lc, const uint8_t* ls, const uint8_t* hc,
                                const uint8_t* hs, const uint16_t* u_lo, const uint16_t* u_hi, const float* upd,
                                const float* upd2, const float* write, const float* retain, float max_forget,
                                const PfStreamRead* reads, int n_reads, float eps, int rows, int width) {
@@ -500,8 +379,8 @@ void stream_step_pf(float* streams, const float* update, const float* update2, c
         throw std::runtime_error("mistral5 stream_step_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, update, update2,
                                       write, retain, max_forget, reads, n_reads, eps, rows, width);
-    if (write) launch_pf_step<false, PfUpdateKind::F32>(a, (cudaStream_t) stream, "stream_step_pf");
-    else launch_pf_step<false, PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_pf/read");
+    if (write) launch_pf_step<PfUpdateKind::F32>(a, (cudaStream_t) stream, "stream_step_pf");
+    else launch_pf_step<PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_pf/read");
 }
 
 void stream_step_fp8_halves_pf(float* streams, const uint8_t* lo_codes, const uint8_t* lo_scales,
@@ -514,7 +393,7 @@ void stream_step_fp8_halves_pf(float* streams, const uint8_t* lo_codes, const ui
         throw std::runtime_error("mistral5 stream_step_fp8_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, lo_codes, lo_scales, hi_codes, hi_scales, nullptr, nullptr, nullptr,
                                       nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width);
-    launch_pf_step<false, PfUpdateKind::Fp8Halves>(a, (cudaStream_t) stream, "stream_step_fp8_halves_pf");
+    launch_pf_step<PfUpdateKind::Fp8Halves>(a, (cudaStream_t) stream, "stream_step_fp8_halves_pf");
 }
 
 void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint16_t* u_hi, const float* write,
@@ -525,7 +404,7 @@ void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint
         throw std::runtime_error("mistral5 stream_step_bf16_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, u_lo, u_hi, nullptr, nullptr, write,
                                       retain, max_forget, reads, n_reads, eps, rows, width);
-    launch_pf_step<false, PfUpdateKind::Bf16Halves>(a, (cudaStream_t) stream, "stream_step_bf16_halves_pf");
+    launch_pf_step<PfUpdateKind::Bf16Halves>(a, (cudaStream_t) stream, "stream_step_bf16_halves_pf");
 }
 
 void stream_step_sp_pf(float* streams, const float* update, const float* update2, const uint8_t* peer_codes,
@@ -537,45 +416,8 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
         throw std::runtime_error("mistral5 stream_step_sp_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, peer_codes, peer_scales, nullptr, nullptr, nullptr, nullptr, update,
                                       update2, write, retain, max_forget, reads, n_reads, eps, rows, width);
-    if (write) launch_pf_step<false, PfUpdateKind::F32Q8>(a, (cudaStream_t) stream, "stream_step_sp_pf");
-    else launch_pf_step<false, PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_sp_pf/read");
-}
-
-void stream_step_bf16_streams(uint16_t* streams, const float* update, const float* update2, const float* write,
-                              const float* retain, float max_forget, const PfStreamRead* reads, int n_reads, float eps,
-                              int rows, int width, void* stream) {
-    if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || (write && !update))
-        throw std::runtime_error("mistral5 stream_step_bf16_streams: invalid arguments");
-    const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, update, update2,
-                                      write, retain, max_forget, reads, n_reads, eps, rows, width);
-    if (write) launch_pf_step<true, PfUpdateKind::F32>(a, (cudaStream_t) stream, "stream_step_bf16_streams");
-    else launch_pf_step<true, PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_bf16_streams/read");
-}
-
-void stream_step_fp8_halves_bf16_streams(uint16_t* streams, const uint8_t* lo_codes, const uint8_t* lo_scales,
-                                         const uint8_t* hi_codes, const uint8_t* hi_scales, const float* write,
-                                         const float* retain, float max_forget, const PfStreamRead* reads, int n_reads,
-                                         float eps, int rows, int width, void* stream) {
-    if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !lo_codes || !lo_scales ||
-        !hi_codes || !hi_scales)
-        throw std::runtime_error("mistral5 stream_step_fp8_halves_bf16_streams: invalid arguments");
-    const PfStepArgs a = make_pf_args(streams, lo_codes, lo_scales, hi_codes, hi_scales, nullptr, nullptr, nullptr,
-                                      nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width);
-    launch_pf_step<true, PfUpdateKind::Fp8Halves>(a, (cudaStream_t) stream, "stream_step_fp8_halves_bf16_streams");
-}
-
-void stream_step_bf16_halves_bf16_streams(uint16_t* streams, const uint16_t* u_lo, const uint16_t* u_hi,
-                                          const float* write, const float* retain, float max_forget,
-                                          const PfStreamRead* reads, int n_reads, float eps, int rows, int width,
-                                          void* stream) {
-    if (rows <= 0) return;
-    if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !u_lo || !u_hi)
-        throw std::runtime_error("mistral5 stream_step_bf16_halves_bf16_streams: invalid arguments");
-    const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, u_lo, u_hi, nullptr, nullptr, write,
-                                      retain, max_forget, reads, n_reads, eps, rows, width);
-    launch_pf_step<true, PfUpdateKind::Bf16Halves>(a, (cudaStream_t) stream, "stream_step_bf16_halves_bf16_streams");
+    if (write) launch_pf_step<PfUpdateKind::F32Q8>(a, (cudaStream_t) stream, "stream_step_sp_pf");
+    else launch_pf_step<PfUpdateKind::None>(a, (cudaStream_t) stream, "stream_step_sp_pf/read");
 }
 
 }  // namespace basalt::models::mistral5
