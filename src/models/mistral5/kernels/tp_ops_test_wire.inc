@@ -45,7 +45,7 @@ void test_ar_stream_step(Ranks& rk) {
     Rng rng{0xfeedfacecafebeefull};
     for (int wire = 0; wire < 3; ++wire) {
         m5::tp_dec_ar_wire_mode(wire, true);
-        for (int rows : {1, 8, 9, 16})
+        for (int rows : {1, 8, 9, 16, 24, 32})
             for (int has_u2 : {0, 1})
                 for (int nr : {0, 1, 2}) {
                     const size_t ns = (size_t) rows * m5::kStreams * W, nu = (size_t) rows * W, nq = (size_t) rows * qbytes;
@@ -137,7 +137,7 @@ void test_ar_stream_step(Ranks& rk) {
 // The decode window's all-reduce, 2 cards: a graph of kCalls back-to-back tp_ar_stream_step a rank (width 3072, one
 // read with its q8_1 codes), replayed together; us a call, the best of 5 replays.
 void bench_ar_wire(Ranks& rk) {
-    constexpr int W = 3072, kCalls = 200, kMaxRows = 16;
+    constexpr int W = 3072, kCalls = 200, kMaxRows = 32;
     std::vector<float> host((size_t) kMaxRows * m5::kStreams * W);
     Rng rng{0xbe7c4ull};
     for (float& x : host) x = rng.uni(-1.f, 1.f);
@@ -149,7 +149,7 @@ void bench_ar_wire(Ranks& rk) {
     }
     std::printf("bench tp_ar_stream_step %s W=%d (us a call, %d calls a graph, best of 5)\n", rk.name(), W, kCalls);
     std::printf("  rows      fp32      bf16       fp8   bf16/fp32  fp8/fp32\n");
-    for (int rows : {1, 5, 9, 16}) {
+    for (int rows : {1, 5, 9, 16, 24, 32}) {
         double us[3] = {};
         for (int wire = 0; wire < 3; ++wire) {
             m5::tp_dec_ar_wire_mode(wire, true);
@@ -226,13 +226,13 @@ void test_head(Ranks& rk, bool striped) {
             CK(cudaHostGetDevicePointer((void**) &hr_dev[r], host_rows, 0));
         }
     }
-    for (const int T : {1, 5, 9})
+    for (const int T : {1, 5, 9, 17, 32})
         for (const int keep : {0, 1, 64}) {
             Rng g{(uint64_t) (7000 + T * 131 + keep + (striped ? 17 : 0) + (p2p ? 0 : 3))};
             HeadCase c;
             c.T = T, c.V = V, c.r0 = r0, c.striped = striped;
             DBuf<float> logits(0, (size_t) T * V), r0_rows(0, (size_t) T * r0), y1(1, (size_t) T * r0);
-            DBuf<int32_t> pick(0, 16), keep_d[2] = {{0, 1}, {1, 1}};
+            DBuf<int32_t> pick(0, bk::TpSync::kHeadMaxT), keep_d[2] = {{0, 1}, {1, 1}};
             for (auto& k : keep_d) k.up({keep});
             auto fresh = [&] {
                 c.fill(g);
@@ -315,7 +315,7 @@ void test_head(Ranks& rk, bool striped) {
 
 void test_mtp_rows(Ranks& rk) {
     const int we = 3072, wl = 768, k = 10;
-    for (const int rows : {5, 16}) {
+    for (const int rows : {5, 16, 32}) {
         Rng g{(uint64_t) (950 + rows)};
         LatCase c(g, rows, k, wl);
         LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
@@ -371,27 +371,27 @@ void test_mtp_rows(Ranks& rk) {
 }
 
 void test_div_misc(Ranks& rk, bool p2p, bool once) {
-    DBuf<int32_t> d[2] = {{0, 16}, {1, 16}};
-    for (const int n : {1, 5, 16}) {
-        std::vector<int32_t> v(16, -999), want(16, -999);
+    DBuf<int32_t> d[2] = {{0, 32}, {1, 32}};
+    for (const int n : {1, 5, 16, 32}) {
+        std::vector<int32_t> v(32, -999), want(32, -999);
         for (int i = 0; i < n; ++i) v[i] = want[i] = 262143 - 7 * i * i;
-        d[0].up(v), d[1].up(std::vector<int32_t>(16, -999));
+        d[0].up(v), d[1].up(std::vector<int32_t>(32, -999));
         rk.run([&](int r, cudaStream_t st) { m5::tp_broadcast_i32(d[r].p, rk.sync[r], st, n); });
         expect(d[1].down() == want && d[0].down() == want && rk.healthy(), "tp_broadcast_i32 %s n=%d", rk.name(), n);
     }
     if (!once) return;   // the one-card and gather checks once
     {
         const int W = 3072;
-        DBuf<int32_t> pick(0, 16), tok(0, 32), a(0, 1);
-        DBuf<float> h(0, (size_t) 16 * W), out(0, W);
-        std::vector<float> hh((size_t) 16 * W);
+        DBuf<int32_t> pick(0, 32), tok(0, 64), a(0, 1);
+        DBuf<float> h(0, (size_t) 32 * W), out(0, W);
+        std::vector<float> hh((size_t) 32 * W);
         for (size_t i = 0; i < hh.size(); ++i) hh[i] = (float) i * 0.5f;
         h.up(hh);
-        for (const int rows : {1, 4, 16})
+        for (const int rows : {1, 4, 16, 32})
             for (int m = 0; m <= rows; ++m) {   // picks match the next tokens up to row m (m == rows: all of them)
-                std::vector<int32_t> pk(16), tk(32);
-                for (int i = 0; i < 32; ++i) tk[i] = 1000 + i;
-                for (int i = 0; i < 16; ++i) pk[i] = i < m ? tk[i + 1] : 5;
+                std::vector<int32_t> pk(32), tk(64);
+                for (int i = 0; i < 64; ++i) tk[i] = 1000 + i;
+                for (int i = 0; i < 32; ++i) pk[i] = i < m ? tk[i + 1] : 5;
                 pick.up(pk), tok.up(tk);
                 CK(cudaSetDevice(0));
                 m5::tp_accept_row(pick.p, tok.p, rows, h.p, W, out.p, a.p, nullptr);

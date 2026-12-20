@@ -389,7 +389,7 @@ bool check_lat(const char* what, const LatCase& c, LatDev* d[2]) {
 }
 
 void test_latent_ar(Ranks& rk) {
-    for (const int rows : {1, 4, 8, 16}) {
+    for (const int rows : {1, 4, 8, 16, 32}) {
         Rng g{(uint64_t) (100 + rows)};
         LatCase c(g, rows, 10, 768);
         LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
@@ -437,7 +437,7 @@ void test_latent_fallback(Ranks& small) {
 // ---- 4. tp_add_allreduce_f32 ----------------------------------------------------------------------------------------
 
 void test_add_ar(Ranks& rk, const char* tag) {
-    for (const int n : {3072, 8 * 3072, 16 * 3072})
+    for (const int n : {3072, 8 * 3072, 16 * 3072, 32 * 3072})
         for (const bool in_place : {false, true}) {
             Rng g{(uint64_t) (n + in_place)};
             DBuf<float> a[2], b[2], o[2];
@@ -921,7 +921,7 @@ int main(int argc, char** argv) {
     links.push_back(bk::TpLink::Host);
     for (const bk::TpLink link : links) {
         {
-            Ranks rk(link, 16 * 3072);   // the main pair: [16][3072] in one exchange
+            Ranks rk(link, 32 * 3072);   // the main pair: [32][3072] in one exchange
             test_latent_ar(rk);
             test_add_ar(rk, "");
             test_mtp(rk, "");
@@ -932,7 +932,7 @@ int main(int argc, char** argv) {
             if (bench_ar) bench_ar_wire(rk);
         }
         {
-            Ranks dec(link, 65536);      // the decode pair's inbox (model_tp2.cpp)
+            Ranks dec(link, 131072);     // the decode pair's inbox (model_tp2.cpp)
             test_head(dec, false);
             test_head(dec, true);
             test_mtp_rows(dec);

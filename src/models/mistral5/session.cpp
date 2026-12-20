@@ -68,8 +68,12 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = f(P * g.n_latent);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    // a window's passes are its rows (capped at 64 MiB for solo windows past 512K context so 1M context stays lean);
+    // a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    const int64_t dec_cap = batch ? (int64_t) std::min(R, kRows) * context
+                                  : std::min<int64_t>((int64_t) std::min(R, kRows) * context,
+                                                      std::max<int64_t>((int64_t) std::min(R, 16) * context, (int64_t) 1 << 24));
+    w.score_cap = std::max<int64_t>(dec_cap, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
@@ -105,7 +109,7 @@ void lay_own(Own& o, const Geometry& g, A&& a, bool skip_logits = false) {
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = skip_logits ? nullptr : f((int64_t) kRows * g.n_vocab);
     o.tap = f(kRows * E), o.h_last = f(E);
-    o.pick = (int32_t*) a(4 * 32);
+    o.pick = (int32_t*) a((size_t) (2 * kRows + 8) * 4);
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -357,7 +361,7 @@ bool Session::init(std::string& err) {
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + kRows) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }

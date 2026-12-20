@@ -13,6 +13,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 #include <stdexcept>
@@ -224,10 +225,13 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         } else if (ds_.direct.insert(key).second) {
             draft_chain(n, keys);
         } else {
+            const auto cap_t0 = std::chrono::steady_clock::now();
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            if (!gr.end(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+            if (!gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             ds_.graphs.emplace(key, std::move(gr));
         }
     } catch (const std::exception& e) {

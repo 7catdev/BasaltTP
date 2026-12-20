@@ -62,7 +62,7 @@ void lay_tp_own(TpOwn& o, const Geometry& g, A&& a) {
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.tap = f(kRows * E), o.h_last = f(E);
-    o.pick = (int32_t*) a(4 * 32);
+    o.pick = (int32_t*) a((size_t) (2 * kRows + 8) * 4);
 }
 
 template <class A>
@@ -176,7 +176,7 @@ bool Session::init_tp2(std::string& err) {
 
     // Audit M3: ALL shared host staging buffers use cudaHostAllocPortable.
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + kStage * 4 * kRows + 4) * 4, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + kRows + kStage + kStage * 4 * kRows + 4) * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "cannot pin TP=2 portable staging";
         return false;
     }
@@ -184,8 +184,8 @@ bool Session::init_tp2(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
     static_assert(kStage <= 4, "keep_h_ staging slots");
-    keep_h_ = pick_h_ + 32;
-    mtp_io_h_ = keep_h_ + 4;
+    keep_h_ = pick_h_ + kRows;
+    mtp_io_h_ = keep_h_ + kStage;
     div_h_ = mtp_io_h_ + (size_t) kStage * 4 * kRows;
     *keep_h_ = 0;
 
@@ -767,13 +767,14 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
                          ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
-    // Eagerly capture decode windows (head > 0) so struct/conv never run uncaptured when keys buckets advance;
-    // keep one-shot direct skip only for prefill tail windows (head == 0) after lazy modules are warmed.
+    // Eagerly capture MTP decode windows (rows <= drafts + 1) and full suffix bursts (rows == kRows); skip capturing
+    // one-off intermediate suffix lengths and prefill tails (head == 0) on first hit so they never waste capture time/VRAM.
     const bool warmed = (rows == 1) ? tp_warmed_1_ : tp_warmed_multi_;
+    const bool skip_first = (head == 0 && warmed) || (rows > m_.drafts() + 1 && rows < kRows);
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
     if (graphs_.count(key) && r1_.graphs.count(key)) mode = Mode::Replay;
-    else if (nocapture_.count(key) != 0 || (head == 0 && warmed && direct_.insert(key).second)) mode = Mode::Direct;
+    else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) mode = Mode::Direct;
 
     // Keep VRAM bounded at 64K context: prune graphs from older keys buckets and retry once on OOM before nocapture_.
     if (mode == Mode::Capture) {
@@ -823,6 +824,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         if (cap0 && cap1) {
             graphs_.emplace(key, std::move(gr0));
             r1_.graphs.emplace(key, std::move(gr1));
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
             mode = Mode::Replay;
         } else if (is_oom()) {
             (void) cudaGetLastError();

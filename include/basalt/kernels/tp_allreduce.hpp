@@ -21,7 +21,7 @@ const char* tp_link_name(TpLink link);
 
 struct TpSync {
     static constexpr int kSlots = 4;
-    static constexpr int kHeadMaxT = 16;
+    static constexpr int kHeadMaxT = 32;
     static constexpr int kHeadSub = 8;
     static constexpr int kHeadMaxK = 64;
 

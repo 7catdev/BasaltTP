@@ -18,7 +18,7 @@ struct TpSync;
 
 namespace basalt::models::mistral5 {
 
-constexpr int kRows = 16;            ///< rows of a decode window
+constexpr int kRows = 32;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)

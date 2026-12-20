@@ -276,6 +276,114 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
     return true;
 }
 
+bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::string& name,
+                        const std::vector<int32_t>& prompt, const std::vector<int32_t>& ref_tokens,
+                        std::vector<int32_t>& out_full, std::vector<int32_t>& out_part) {
+    out_full.clear();
+    out_part.clear();
+    const int n_gen = (int) ref_tokens.size();
+    const int64_t pf_n = (int64_t) prompt.size() - 1;
+    auto prefill_fresh = [&]() -> bool {
+        sess.kv_trim(0);
+        if (pf_n <= 0) return true;
+        bm::PrefillRequest pr;
+        pr.tokens = prompt.data();
+        pr.n_tokens = (int) pf_n;
+        pr.pos = 0;
+        if (bm::Result r = sess.prefill_chunk(pr); !r.ok()) {
+            std::fprintf(stderr, "[%s spec32] prefill failed: %s\n", name.c_str(), r.message.c_str());
+            return false;
+        }
+        return true;
+    };
+    bk::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    sp.seed = 1;
+
+    // (A) Full 32-row verify window + lazy regather/logprobs/resample on row 31 (tests pick_ + kRows / + 2*kRows).
+    if (!prefill_fresh()) return false;
+    std::vector<int32_t> win(m5::kRows, 1), row_toks(m5::kRows, -1);
+    win[0] = prompt.back();
+    for (int i = 1; i < m5::kRows && i - 1 < n_gen; ++i) win[(size_t) i] = ref_tokens[(size_t) (i - 1)];
+    {
+        bm::DecodeRequest dr;
+        dr.tokens = win.data();
+        dr.n_tokens = m5::kRows;
+        dr.pos = pf_n;
+        dr.row_tokens = row_toks.data();
+        dr.sampling = &sp;
+        if (bm::Result r = sess.decode_window(dr); !r.ok()) {
+            std::fprintf(stderr, "[%s spec32 full] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
+            return false;
+        }
+        const int last = m5::kRows - 1;
+        std::vector<float> l31((size_t) n_vocab, 0.0f);
+        if (bm::Result r = sess.copy_logits(last, l31.data()); !r.ok()) {
+            std::fprintf(stderr, "[%s spec32 full] copy_logits(31) failed: %s\n", name.c_str(), r.message.c_str());
+            return false;
+        }
+        int best_id = 0;
+        for (int64_t v = 1; v < n_vocab; ++v)
+            if (l31[(size_t) v] > l31[(size_t) best_id]) best_id = (int) v;
+        if (best_id != row_toks[(size_t) last]) {
+            std::fprintf(stderr, "[%s spec32 full] row 31 argmax %d != pick %d\n", name.c_str(), best_id, row_toks[(size_t) last]);
+            return false;
+        }
+        float lp[bk::kLogprobStride] = {};
+        if (bm::Result r = sess.row_logprobs(last, 1, &row_toks[(size_t) last], 0, lp); !r.ok() || !std::isfinite(lp[0])) {
+            std::fprintf(stderr, "[%s spec32 full] row_logprobs(31) failed: %s\n", name.c_str(), r.message.c_str());
+            return false;
+        }
+        int32_t resampled = -1;
+        if (bm::Result r = sess.resample_row(last, nullptr, nullptr, resampled); !r.ok() || resampled != row_toks[(size_t) last]) {
+            std::fprintf(stderr, "[%s spec32 full] resample_row(31) got %d != %d\n", name.c_str(), resampled, row_toks[(size_t) last]);
+            return false;
+        }
+        out_full.assign(row_toks.begin(), row_toks.begin() + std::min(n_gen, m5::kRows));
+    }
+
+    // (B) Partial-match 32-row window settling at kept = 19 (> 16), followed by a second window verifying the rest.
+    if (!prefill_fresh()) return false;
+    const int cut = std::min(19, std::max(1, n_gen - 1));
+    win.assign(m5::kRows, 1);
+    win[0] = prompt.back();
+    for (int i = 1; i < cut; ++i) win[(size_t) i] = ref_tokens[(size_t) (i - 1)];
+    win[(size_t) cut] = (ref_tokens[(size_t) (cut - 1)] + 1) % (int) n_vocab;   // force mismatch at draft cut - 1
+    row_toks.assign(m5::kRows, -1);
+    {
+        bm::DecodeRequest dr;
+        dr.tokens = win.data();
+        dr.n_tokens = m5::kRows;
+        dr.pos = pf_n;
+        dr.row_tokens = row_toks.data();
+        dr.sampling = &sp;
+        if (bm::Result r = sess.decode_window(dr); !r.ok()) {
+            std::fprintf(stderr, "[%s spec32 part1] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
+            return false;
+        }
+        out_part.insert(out_part.end(), row_toks.begin(), row_toks.begin() + cut);
+    }
+    const int rem = n_gen - cut;
+    if (rem > 0) {
+        std::vector<int32_t> win2((size_t) rem, 1), rt2((size_t) rem, -1);
+        win2[0] = ref_tokens[(size_t) (cut - 1)];
+        for (int i = 1; i < rem; ++i) win2[(size_t) i] = ref_tokens[(size_t) (cut - 1 + i)];
+        bm::DecodeRequest dr;
+        dr.tokens = win2.data();
+        dr.n_tokens = rem;
+        dr.pos = pf_n + cut;
+        dr.row_tokens = rt2.data();
+        dr.sampling = &sp;
+        if (bm::Result r = sess.decode_window(dr); !r.ok()) {
+            std::fprintf(stderr, "[%s spec32 part2] decode_window(%d) failed: %s\n", name.c_str(), rem, r.message.c_str());
+            return false;
+        }
+        out_part.insert(out_part.end(), rt2.begin(), rt2.end());
+    }
+    return true;
+}
+
 bm::LoadRequest make_req(const std::string& model_path, const std::string& profile_path,
                          bool tensor, int spec, bool frozen, int tier_vram = -1) {
     bm::LoadRequest req;
@@ -356,7 +464,7 @@ int main(int argc, char** argv) {
     FixtureResult ref_one, tp_one;
     std::vector<FixtureResult> ref_res(4);
     std::vector<FixtureResult> tp_frozen(4);
-    std::vector<int32_t> spec_conv, spec_struct, spec_prose;
+    std::vector<int32_t> spec_conv, spec_struct, spec_prose, spec32_full, spec32_part;
     std::vector<FixtureResult> tp_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
@@ -396,6 +504,7 @@ int main(int argc, char** argv) {
             !run_fixture_spec(sess, "conv", conv_ids, n_gen_short, 8, spec_conv) ||
             !run_fixture_plain(sess, n_vocab, "struct", struct_ids, n_gen_short, true, tp_frozen[1]) ||
             !run_fixture_spec(sess, "struct", struct_ids, n_gen_short, 8, spec_struct) ||
+            !run_fixture_spec32(sess, n_vocab, "struct", struct_ids, tp_frozen[1].tokens, spec32_full, spec32_part) ||
             !run_fixture_plain(sess, n_vocab, "prose", prose_ids, n_gen_short, true, tp_frozen[2]) ||
             !run_fixture_spec(sess, "prose", prose_ids, n_gen_short, 8, spec_prose) ||
             !run_fixture_plain(sess, n_vocab, "pp16384", pp16k, n_gen_pp, true, tp_frozen[3])) {
@@ -476,6 +585,8 @@ int main(int argc, char** argv) {
     check_spec("conv", tp_frozen[0].tokens, spec_conv);
     check_spec("struct", tp_frozen[1].tokens, spec_struct);
     check_spec("prose", tp_frozen[2].tokens, spec_prose);
+    check_spec("s32:ful", tp_frozen[1].tokens, spec32_full);
+    check_spec("s32:prt", tp_frozen[1].tokens, spec32_part);
     // On a live promoting tier, dynamic CPU (q8_0) -> GPU (q8_1) promotions between runs can shift logits by ~0.02 and
     // flip a near-tied greedy step; verify the live spec8 verify-window logits directly against live plain step 1.
     {

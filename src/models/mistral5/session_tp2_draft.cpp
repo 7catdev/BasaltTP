@@ -165,7 +165,8 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
 
 bool Session::div_fits(int rows) const {
     const int64_t w = (int64_t) g_.n_embd + g_.n_latent;
-    return m_.mtp(0) != nullptr && rows >= 1 && rows <= kRows && w <= 4096 && rows * w <= m_.tp_dec(0).max_f32_elems;
+    return m_.mtp(0) != nullptr && rows >= 1 && rows <= kMaxDrafts + 1 && w <= 4096 &&
+           rows * w <= m_.tp_dec(0).max_f32_elems;
 }
 
 model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
@@ -225,6 +226,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
             ds_.graphs.emplace(key, std::move(gr0)); r1_.ds.graphs.emplace(key, std::move(gr1));
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
             mode = Mode::Replay;
         } else if ((!cap0 && gr0.status() == cudaErrorMemoryAllocation) ||
                    (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {

@@ -23,6 +23,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     capture_ms_ = 0.0;
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    window_cold_ = false;
+    capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -162,7 +164,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     if (m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 2 * kRows, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
@@ -176,7 +178,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     }
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + kRows, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }
@@ -217,6 +219,14 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
+}
+
+double Session::off_card_expert_share() const {
+    if (m_.tp2()) return 0.0;   // TP=2 holds ~50% of experts across two cards (~98%+ of decode lookups hit VRAM)
+    const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
+    const core::ExpertTier* t = m_.tier();
+    if (!t || total <= 0) return 0.0;
+    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

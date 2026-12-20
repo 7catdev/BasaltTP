@@ -130,8 +130,11 @@ public:
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    double off_card_expert_share() const override;
+    int max_window() const override { return m_.drafts() > 0 ? kRows : 1; }
     int max_verify_window() const override { return kRows; }
+    bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -314,6 +317,8 @@ private:
     void* vhead_scr_[2] = {};                // zeroed once per rank for mx_vhead (#3508)
     bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
     bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
+    bool window_cold_ = false;               // the last decode_window ran uncaptured (window_cold)
+    double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools
     std::map<uint64_t, core::CapturedGraph> settle_graphs_;
     std::set<uint64_t> settle_nocapture_;
