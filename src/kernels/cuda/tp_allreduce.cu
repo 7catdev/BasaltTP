@@ -78,6 +78,46 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     }
 }
 
+// One-warp PUSH FP32 all-max of up to 64 floats in place (both ranks take fmaxf(rank 0's, rank 1's) in that order).
+__global__ void __launch_bounds__(32)
+tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
+                     int n_elems, int stride, int rank, uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
+                     const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    pdl_wait();
+    const int tid = threadIdx.x;
+    uint64_t ep = 0;
+    if (tid == 0) {
+        ep = *my_epoch + 1;
+        *my_epoch = ep;
+    }
+    ep = __shfl_sync(0xffffffffu, ep, 0);
+    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
+    float* peer = peer_recv_base + (size_t) slot * (size_t) stride;
+    const float* mine = my_recv_base + (size_t) slot * (size_t) stride;
+    float v[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + 32 * j;
+        v[j] = i < n_elems ? buf[i] : 0.0f;
+        if (i < n_elems) __stwt(peer + i, v[j]);
+    }
+    __syncwarp();
+    pdl_launch_dependents();
+    if (tid == 0) {
+        __threadfence_system();
+        st_release_sys_u64(peer_sig, ep);
+        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + 32 * j;
+        if (i >= n_elems) continue;
+        const float o = __ldcg(mine + i);
+        buf[i] = rank == 0 ? fmaxf(v[j], o) : fmaxf(o, v[j]);
+    }
+}
+
 // Multi-block PUSH FP32 All-Reduce for larger payloads.
 template <int kThreads, bool kP2P>
 __global__ void __launch_bounds__(kThreads)
@@ -704,6 +744,18 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
                        sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
         }
     }
+}
+
+void tp_allmax_f32(float* buf, int n_elems, const TpSync& sync, void* stream) {
+    if (n_elems <= 0) return;
+    if (n_elems > kTpAllmaxMax || n_elems > sync.max_f32_elems || sync.my_recv_f32 == nullptr) {
+        basalt::log::error("basalt tp", "tp_allmax_f32: invalid n_elems=%d (max %d)", n_elems,
+                           std::min(kTpAllmaxMax, sync.max_f32_elems));
+        std::exit(1);
+    }
+    launch_pdl(tp_allmax_f32_kernel, dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream), buf, sync.my_recv_f32,
+               sync.peer_recv_f32, n_elems, sync.max_f32_elems, sync.rank, sync.my_epoch, sync.my_sig, sync.peer_sig,
+               sync.d_abort, sync.d_timeout);
 }
 
 bool tp_sliced_fits(const TpSync& sync, int rows, int row_elems) {

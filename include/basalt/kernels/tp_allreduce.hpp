@@ -112,6 +112,13 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 /// more than the inbox holds goes in inbox-sized pieces.
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
 
+/// Widest tp_allmax_f32.
+inline constexpr int kTpAllmaxMax = 64;
+
+/// Deterministic 2-GPU FP32 all-max in place: buf[i] = fmaxf(rank 0's buf[i], rank 1's buf[i]), the same bits on both
+/// ranks, for 1..kTpAllmaxMax floats (one warp, one epoch of the all-reduce ring; capture-safe like tp_allreduce_f32).
+void tp_allmax_f32(float* buf, int n_elems, const TpSync& sync, void* stream);
+
 /// Sliced prompt all-reduce (FP32 reduce-scatter + BF16 all-gather).
 struct TpSliced {
     const float* in = nullptr;

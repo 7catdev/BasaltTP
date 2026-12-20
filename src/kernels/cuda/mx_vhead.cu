@@ -675,16 +675,26 @@ void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, i
                sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from, ld_y);
 }
 
+int sm_count() {
+    static std::atomic<int> sms[64];
+    const int dev = cur_device();
+    int n = sms[dev].load(std::memory_order_acquire);
+    if (n == 0) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (n <= 0) n = 1;
+        sms[dev].store(n, std::memory_order_release);
+    }
+    return n;
+}
+
 template <int N_IN>
-void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y,
-                    int ncols, VScratch* vs, const int* col_from, cudaStream_t s) {
-    static int sms[64] = {};
+void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
+                     VScratch* vs, const int* col_from, cudaStream_t s) {
     static std::atomic<bool> ready[64];
     const int dev = cur_device();
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(vhead_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
             const cudaError_t we = cudaFuncSetAttribute(
                 mx_vscore_wide_kernel<N_IN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                 (int) vscore_wide_smem<N_IN>(kMxVheadMaxCols));
@@ -692,7 +702,6 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
                 basalt::log::error("basalt", "mx_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(we));
                 std::abort();
             }
-            if (sms[dev] <= 0) sms[dev] = 1;
             ready[dev].store(true, std::memory_order_release);
         }
     }
@@ -707,9 +716,13 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
         case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
         default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ld_y, ncols, vs, col_from, s); break;
     }
-    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sms[dev])), dim3(VRESCORE), 0, s,
-               (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from,
-               ld_y);
+}
+
+template <int N_IN>
+void vrescore_launch(const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
+                     const VScratch* vs, const int* col_from, cudaStream_t s) {
+    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sm_count())), dim3(VRESCORE), 0, s,
+               (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
 }
 
 template <int N_IN>
@@ -752,26 +765,65 @@ bool mx_vhead_supported(int n_in, int n_out, int ncols) {
            ncols <= kMxVheadMaxCols;
 }
 
-void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-              void* scratch, void* stream, const int* col_from, int64_t ld_y) {
-    const int64_t ld = ld_y == 0 ? (int64_t) n_out : ld_y;
+namespace {
+
+// The shape both stages accept: false (logged) otherwise.  `ld`: ld_y resolved (0: n_out).
+bool vhead_args(const char* what, const void* w, const void* x_q8_1, const float* y, int n_in, int n_out, int ncols,
+                const void* scratch, int64_t ld_y, int64_t& ld) {
+    ld = ld_y == 0 ? (int64_t) n_out : ld_y;
     // the rescoring pass reads each column's approximate logits as float4: a 16-byte aligned y and a stride of 4 floats
-    if (!mx_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch || ld < n_out ||
-        ld % 4 != 0 || (reinterpret_cast<uintptr_t>(y) & 15) != 0) {
-        basalt::log::error("basalt", "mx_vhead: unsupported shape (n_in %d, n_out %d, ld_y %lld, ncols %d)", n_in,
-                           n_out, (long long) ld_y, ncols);
-        std::exit(1);
-    }
-    const auto s = (cudaStream_t) stream;
-    VScratch* vs = (VScratch*) scratch;
-    if (n_in == 2048) vhead_dispatch<2048>(proxy, weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
-    else if (n_in == 3072) vhead_dispatch<3072>(proxy, weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
-    else vhead_dispatch<4096>(proxy, weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    if (mx_vhead_supported(n_in, n_out, ncols) && w && x_q8_1 && y && scratch && ld >= n_out && ld % 4 == 0 &&
+        (reinterpret_cast<uintptr_t>(y) & 15) == 0)
+        return true;
+    basalt::log::error("basalt", "%s: unsupported shape (n_in %d, n_out %d, ld_y %lld, ncols %d)", what, n_in, n_out,
+                       (long long) ld_y, ncols);
+    return false;
+}
+
+void vhead_check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "mx_vhead: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+}  // namespace
+
+void mx_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                    void* stream, const int* col_from, int64_t ld_y) {
+    int64_t ld = 0;
+    if (!vhead_args("mx_vhead_score", proxy, x_q8_1, y, n_in, n_out, ncols, scratch, ld_y, ld)) std::exit(1);
+    const auto s = (cudaStream_t) stream;
+    VScratch* vs = (VScratch*) scratch;
+    if (n_in == 2048) vscore_dispatch<2048>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else if (n_in == 3072) vscore_dispatch<3072>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else vscore_dispatch<4096>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    vhead_check("mx_vhead_score");
+}
+
+float* mx_vhead_cutoffs(void* scratch) { return static_cast<VScratch*>(scratch)->thr; }
+
+void mx_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                      void* stream, const int* col_from, int64_t ld_y) {
+    int64_t ld = 0;
+    if (!vhead_args("mx_vhead_rescore", weights, x_q8_1, y, n_in, n_out, ncols, scratch, ld_y, ld)) std::exit(1);
+    const auto s = (cudaStream_t) stream;
+    const VScratch* vs = (const VScratch*) scratch;
+    if (n_in == 2048) vrescore_launch<2048>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else if (n_in == 3072) vrescore_launch<3072>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    else vrescore_launch<4096>(weights, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    vhead_check("mx_vhead_rescore");
+}
+
+void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+              void* scratch, void* stream, const int* col_from, int64_t ld_y) {
+    if (!weights) {
+        basalt::log::error("basalt", "mx_vhead: no head weights");
+        std::exit(1);
+    }
+    mx_vhead_score(proxy, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
+    mx_vhead_rescore(weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
 }
 
 }  // namespace basalt::kernels

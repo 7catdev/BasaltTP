@@ -11,11 +11,17 @@
 //   - with a column stride ld_y > n_out (a vocab shard writing straight into the full logits: a gap after each column,
 //     and the second half of a 2 n_out stride), every column is the contiguous call's bits and nothing outside the
 //     columns' rows is written, also when col_from discards every column;
+//   - the split stages (mx_vhead_score, mx_vhead_rescore) are mx_vhead's bits; over two row shards with each shard's
+//     cutoffs raised to the shards' maximum, a row is rescored exactly iff its approximate logit reaches the raised
+//     cutoff, every row the whole head's top 64 can come from is exact, the argmax holds, the scratch is left zeroed
+//     but for the cutoffs and a repeat gives the same bits;
+//   - on two cards, tp_allmax_f32 gives both ranks fmaxf(rank 0's, rank 1's) bitwise, over P2P and host memory;
 // for two sets of columns: all at a head's spread, and with flat columns (a small spread puts most rows within the
 // margin, as a prompt row folded into a window can); then a cold microbench of both kernels per set.
 //   mx_vhead_parity [rows] [iters] [n_in] [spread|flat]     (iters 0: no microbench, e.g. under compute-sanitizer)
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -147,6 +153,87 @@ struct Copy {
                               static_cast<size_t>(hi8)]);
     }
 };
+
+uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return u;
+}
+
+// tp_allmax_f32 on cards 0 and 1 over each link they have: both ranks get fmaxf(rank 0's, rank 1's) bitwise, through
+// more epochs than the ring has slots, at 1, 37 and 64 floats with infinities and signed zeros.
+int allmax_pair_test() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 2) {
+        std::printf("tp_allmax_f32: fewer than two cards, skipped\n");
+        return 0;
+    }
+    int fail = 0;
+    for (const char* force : {"p2p", "host"}) {
+        k::TpLink link = k::TpLink::P2P;
+        std::string err;
+        if (!k::tp_link_choose(0, 1, force, link, err)) {
+            std::printf("tp_allmax_f32 %s: skipped (%s)\n", force, err.c_str());
+            continue;
+        }
+        k::TpSync pair[2];
+        if (!k::tp_sync_alloc(pair, 0, 1, 1024, 0, link, err)) {
+            std::fprintf(stderr, "tp_allmax_f32 %s: tp_sync_alloc: %s\n", force, err.c_str());
+            return 1;
+        }
+        float* d[2] = {};
+        cudaStream_t st[2] = {};
+        for (int r = 0; r < 2; ++r) {
+            ck(cudaSetDevice(r), "allmax dev");
+            ck(cudaMalloc(&d[r], 64 * 4), "allmax buf");
+            ck(cudaStreamCreate(&st[r]), "allmax stream");
+        }
+        std::mt19937 rng(5);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        long bad = 0;
+        for (int rep = 0; rep < 11; ++rep) {
+            const int n = rep % 3 == 0 ? 64 : rep % 3 == 1 ? 1 : 37;
+            std::vector<float> h[2] = {std::vector<float>(64), std::vector<float>(64)}, out[2] = {h[0], h[1]};
+            for (int r = 0; r < 2; ++r)
+                for (int i = 0; i < 64; ++i) h[r][(size_t) i] = nd(rng);
+            h[0][1] = -INFINITY, h[1][2] = -INFINITY, h[0][3] = -INFINITY, h[1][3] = -INFINITY;
+            h[0][4] = 0.0f, h[1][4] = -0.0f, h[0][5] = -0.0f, h[1][5] = 0.0f;
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                ck(cudaMemcpy(d[r], h[r].data(), 64 * 4, cudaMemcpyHostToDevice), "allmax up");
+            }
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                k::tp_allmax_f32(d[r], n, pair[r], st[r]);
+            }
+            for (int r = 0; r < 2; ++r) {
+                ck(cudaSetDevice(r), "allmax dev");
+                ck(cudaStreamSynchronize(st[r]), "allmax sync");
+                ck(cudaMemcpy(out[r].data(), d[r], 64 * 4, cudaMemcpyDeviceToHost), "allmax down");
+            }
+            for (int i = 0; i < 64; ++i) {
+                const size_t u = (size_t) i;
+                if (i >= n) {   // past n: untouched
+                    bad += f32_bits(out[0][u]) != f32_bits(h[0][u]) || f32_bits(out[1][u]) != f32_bits(h[1][u]);
+                    continue;
+                }
+                // the same bits on both ranks (a signed zero included), the larger value
+                bad += f32_bits(out[0][u]) != f32_bits(out[1][u]) || out[0][u] != std::fmax(h[0][u], h[1][u]);
+            }
+        }
+        const bool timed_out = k::tp_sync_timed_out(pair[0]) || k::tp_sync_timed_out(pair[1]);
+        std::printf("tp_allmax_f32 %-4s: %ld bad  %s\n", force, bad, bad || timed_out ? "FAIL" : "OK");
+        fail |= bad != 0 || timed_out;
+        for (int r = 0; r < 2; ++r) {
+            ck(cudaSetDevice(r), "allmax dev");
+            ck(cudaFree(d[r]), "allmax free");
+            ck(cudaStreamDestroy(st[r]), "allmax stream free");
+        }
+        k::tp_sync_free(pair);
+    }
+    ck(cudaSetDevice(0), "allmax dev 0");
+    return fail;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -239,6 +326,18 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&scratch, k::mx_vhead_scratch_bytes()), "scratch");
     ck(cudaMemset(scratch, 0, k::mx_vhead_scratch_bytes()), "scratch0");
     k::mx_vproxy_pack(w, n_in, rows, proxy, s);
+    // two row shards for the split stages, [0, hs[0]) and [hs[0], rows): each its own copy and scratch
+    const int hs[2] = {rows / 32 * 16, rows - rows / 32 * 16};
+    const bool split_on = hs[0] >= 16;
+    const void* sw[2] = {w, static_cast<const char*>(w) + static_cast<size_t>(hs[0]) * static_cast<size_t>(qpr) * kMxBlk};
+    void* sproxy[2] = {};
+    void* sscr[2] = {};
+    for (int sh = 0; sh < 2 && split_on; ++sh) {
+        ck(cudaMalloc(&sproxy[sh], k::mx_vproxy_bytes(n_in, hs[sh])), "shard proxy");
+        ck(cudaMalloc(&sscr[sh], k::mx_vhead_scratch_bytes()), "shard scratch");
+        ck(cudaMemset(sscr[sh], 0, k::mx_vhead_scratch_bytes()), "shard scratch0");
+        k::mx_vproxy_pack(sw[sh], n_in, hs[sh], sproxy[sh], s);
+    }
     ck(cudaStreamSynchronize(s), "pack");
     int fail = 0;
 
@@ -464,6 +563,65 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // The split stages: score then rescore is mx_vhead's bits.  Over the two shards (written into the full
+            // columns, ld_y = rows) with both scratches' cutoffs raised to the shards' maximum, twice: a row is exact iff
+            // its approximate logit reaches the raised cutoff, else it keeps the score's bits.
+            long split_bad = 0;
+            double resc_local = 0, resc_max = 0;
+            if (split_on && (nc == 1 || nc == 4 || nc == 9 || nc == 64)) {
+                const size_t n_all = static_cast<size_t>(nc) * static_cast<size_t>(rows);
+                std::vector<float> f(n_all), sc(n_all), g[2] = {f, f}, cut[2] = {std::vector<float>(nc), std::vector<float>(nc)};
+                std::vector<float> gcut(static_cast<size_t>(nc));
+                k::mx_vhead_score(proxy, xq, y1, n_in, rows, nc, scratch, s);
+                k::mx_vhead_rescore(w, xq, y1, n_in, rows, nc, scratch, s);
+                ck(cudaMemcpy(f.data(), y1, n_all * 4, cudaMemcpyDeviceToHost), "split full");
+                split_bad += std::memcmp(f.data(), b.data(), n_all * 4) != 0;
+                for (int rep = 0; rep < 2; ++rep) {
+                    for (int sh = 0; sh < 2; ++sh)
+                        k::mx_vhead_score(sproxy[sh], xq, y1 + (sh ? hs[0] : 0), n_in, hs[sh], nc, sscr[sh], s, nullptr,
+                                          rows);
+                    ck(cudaMemcpy(sc.data(), y1, n_all * 4, cudaMemcpyDeviceToHost), "split scores");
+                    for (int sh = 0; sh < 2; ++sh)
+                        ck(cudaMemcpy(cut[sh].data(), k::mx_vhead_cutoffs(sscr[sh]), static_cast<size_t>(nc) * 4,
+                                      cudaMemcpyDeviceToHost), "cutoffs down");
+                    for (int c = 0; c < nc; ++c) gcut[static_cast<size_t>(c)] = std::fmax(cut[0][c], cut[1][c]);
+                    for (int sh = 0; sh < 2; ++sh) {
+                        ck(cudaMemcpy(k::mx_vhead_cutoffs(sscr[sh]), gcut.data(), static_cast<size_t>(nc) * 4,
+                                      cudaMemcpyHostToDevice), "cutoffs up");
+                        k::mx_vhead_rescore(sw[sh], xq, y1 + (sh ? hs[0] : 0), n_in, hs[sh], nc, sscr[sh], s, nullptr,
+                                            rows);
+                    }
+                    ck(cudaMemcpy(g[rep].data(), y1, n_all * 4, cudaMemcpyDeviceToHost), "split rescored");
+                }
+                split_bad += std::memcmp(g[0].data(), g[1].data(), n_all * 4) != 0;
+                for (int c = 0; c < nc; ++c) {
+                    const size_t o = static_cast<size_t>(c) * static_cast<size_t>(rows);
+                    std::vector<float> srt(&approx[o], &approx[o] + rows);
+                    std::nth_element(srt.begin(), srt.begin() + 63, srt.end(), std::greater<float>());
+                    const float must = srt[63] - 3.99f;
+                    int am = 0, gm = 0;
+                    for (int r = 0; r < rows; ++r) {
+                        const size_t i = o + static_cast<size_t>(r);
+                        const bool resc = sc[i] >= gcut[static_cast<size_t>(c)];
+                        resc_max += resc;
+                        resc_local += sc[i] >= cut[r >= hs[0]][static_cast<size_t>(c)];
+                        split_bad += std::memcmp(&g[0][i], resc ? &a[i] : &sc[i], 4) != 0;
+                        split_bad += approx[i] >= must && std::memcmp(&g[0][i], &a[i], 4) != 0;
+                        if (a[i] > a[o + static_cast<size_t>(am)]) am = r;
+                        if (g[0][i] > g[0][o + static_cast<size_t>(gm)]) gm = r;
+                    }
+                    split_bad += am != gm;
+                }
+                for (int sh = 0; sh < 2; ++sh) {   // the scratch is zeroed but for the cutoffs
+                    std::vector<uint8_t> raw(k::mx_vhead_scratch_bytes());
+                    ck(cudaMemcpy(raw.data(), sscr[sh], raw.size(), cudaMemcpyDeviceToHost), "scratch down");
+                    const size_t t0 = static_cast<size_t>(reinterpret_cast<char*>(k::mx_vhead_cutoffs(sscr[sh])) -
+                                                          static_cast<char*>(sscr[sh]));
+                    for (size_t i = 0; i < raw.size(); ++i) split_bad += (i < t0 || i >= t0 + MT * 4) && raw[i] != 0;
+                }
+                resc_local /= nc, resc_max /= nc;
+            }
+
             float tot[3] = {0, 0, 0};
             for (int it = 0; it < iters; ++it)
                 for (int v = 0; v < 3; ++v) {
@@ -490,8 +648,8 @@ int main(int argc, char** argv) {
             const double u1 = iters > 0 ? 1e3 * tot[1] / iters : 0.0;
             const double u2 = iters > 0 && nc > 8 ? 1e3 * tot[2] / iters : 0.0;
             const bool no_prune = std::strcmp(set, "spread") == 0 && rows >= 4096 && avg_exact >= 0.5 * rows;
-            const bool bad =
-                missed || off_cpu || argmax_bad || width_bad || skip_bad || graph_bad || stride_bad || no_prune;
+            const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad || graph_bad || stride_bad ||
+                             split_bad || no_prune;
             if (nc > 8) {
                 std::printf(
                     "%-6s T=%-2d  exact=%7.0f (%4.1f%%)  missed=%ld off=%ld argmax=%ld wbad=%ld skip=%ld "
@@ -505,6 +663,9 @@ int main(int argc, char** argv) {
                     set, nc, avg_exact, 100.0 * avg_exact / rows, missed, off_cpu, argmax_bad, width_bad,
                     skip_bad, graph_bad, stride_bad, u0, u1, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
             }
+            if (resc_max > 0 || split_bad)
+                std::printf("        split: %ld bad, rescored rows/column %.0f at each shard's cutoff, %.0f at their max\n",
+                            split_bad, resc_local, resc_max);
             if (bad) {
                 std::fprintf(stderr, "  max_dev=%.6g no_prune=%d\n", max_dev, no_prune ? 1 : 0);
                 fail = 1;
@@ -517,6 +678,11 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "spread") run_set("spread", spread_scale);
     if (only.empty() || only == "flat") run_set("flat", flat_scale);
 
+    fail |= allmax_pair_test();
+    for (int sh = 0; sh < 2 && split_on; ++sh) {
+        ck(cudaFree(sscr[sh]), "free shard scratch");
+        ck(cudaFree(sproxy[sh]), "free shard proxy");
+    }
     ck(cudaFree(d_cf), "free cf");
     ck(cudaFree(flush), "free flush");
     ck(cudaEventDestroy(e0), "free e0");

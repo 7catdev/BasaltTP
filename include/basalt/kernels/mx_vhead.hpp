@@ -33,4 +33,17 @@ bool mx_vhead_supported(int n_in, int n_out, int ncols);
 void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
               void* scratch, void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
 
+/// mx_vhead's two stages, for a head split by rows over several cards (same arguments, same rules).  mx_vhead_score
+/// writes every row's approximate logit and leaves in `scratch` each column's rescoring cutoff (mx_vhead_cutoffs: device
+/// floats, column j's at [j]; -inf when the scores give no bound): a lower bound on the column's 64th largest
+/// approximate logit of these rows, less the margin.  mx_vhead_rescore rescores exactly the rows at or above the
+/// cutoffs.  Each shard's bound is a bound on the whole head's, so the elementwise maximum of the shards' cutoffs
+/// (a 2-card all-max between the stages) still rescores every row within the margin of the whole head's 64th largest
+/// approximate logit and skips the shard's rows that cannot reach the top 64.  mx_vhead is score then rescore.
+void mx_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                    void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
+float* mx_vhead_cutoffs(void* scratch);
+void mx_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                      void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
+
 }  // namespace basalt::kernels
