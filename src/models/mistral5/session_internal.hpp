@@ -313,8 +313,7 @@ private:
     bool head_exact_ = true;                 // false when mx_vhead ran (lazy exact mmvq on copy_logits/logprobs/resample)
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
     void* vhead_scr_[2] = {};                // zeroed once per rank for mx_vhead (#3508)
-    bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
-    bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
+    bool tp_warmed_[4] = {};                 // TP=2 kernel variants loaded per row-bucket (1, 2..8, 9..16, 17..32)
     bool window_cold_ = false;               // the last decode_window ran uncaptured (window_cold)
     double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools

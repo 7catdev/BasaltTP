@@ -782,10 +782,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
                          ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
-    // Eagerly capture MTP decode windows (rows <= drafts + 1) and full suffix bursts (rows == kRows); skip capturing
-    // one-off intermediate suffix lengths and prefill tails (head == 0) on first hit so they never waste capture time/VRAM.
-    const bool warmed = (rows == 1) ? tp_warmed_1_ : tp_warmed_multi_;
-    const bool skip_first = (head == 0 && warmed) || (rows > m_.drafts() + 1 && rows < kRows);
+    // Eagerly capture the first window of each kernel-instantiation row bucket (1, 2..8, 9..16, 17..32) so CUDA lazy
+    // kernel loading completes inside cudaStreamBeginCapture before any spinning TP=2 all-reduce runs; once a bucket is
+    // warm, skip capturing one-off intermediate suffix lengths and prefill tails (head == 0) on first hit.
+    const int wb = rows == 1 ? 0 : rows <= 8 ? 1 : rows <= 16 ? 2 : 3;
+    const bool skip_first = tp_warmed_[wb] && (head == 0 || (rows > m_.drafts() + 1 && rows < kRows));
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
     if (graphs_.count(key) && r1_.graphs.count(key)) mode = Mode::Replay;
@@ -824,7 +825,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         bool cap0 = false, cap1 = false;
         std::string e0, e1;
         try_cap(gr0, gr1, cap0, cap1, e0, e1);
-        (rows == 1 ? tp_warmed_1_ : tp_warmed_multi_) = true;
+        tp_warmed_[wb] = true;
         const auto is_oom = [&] {
             return (!cap0 && gr0.status() == cudaErrorMemoryAllocation) || (!cap1 && gr1.status() == cudaErrorMemoryAllocation);
         };
