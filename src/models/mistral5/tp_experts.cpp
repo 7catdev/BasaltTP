@@ -124,7 +124,6 @@ struct TpExpertStore::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     bool sparse_down_on = false;
-    uint8_t* unperm_scr[2] = {};
     size_t down_off = 0, down_bytes = 0;
     std::unique_ptr<cpu::ExpertPool> pool;
     std::thread server;
@@ -148,7 +147,7 @@ struct TpExpertStore::Impl {
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
-            for (void* d : {(void*) d_tab[r], (void*) d_mask[r], (void*) unperm_scr[r],
+            for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
                             r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
                             r == 0 ? (void*) seq : nullptr})
                 if (d) cudaFree(d);
@@ -289,10 +288,7 @@ struct TpExpertStore::Impl {
                 cudaError_t ce = c.layer != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) c.layer], 0) : cudaSuccess;
                 last = c.layer;
                 if (ce == cudaSuccess)
-                    ce = sparse_down_on
-                             ? tp_ex_sparse::copy_and_unpermute_one(cache[r].device_slot(c.slot), c.blob, down_off,
-                                                                    down_bytes, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r])
-                             : cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                    ce = cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
                 if (ce != cudaSuccess) return fail(std::string("promotion copy: ") + cudaGetErrorString(ce));
             }
             if (const cudaError_t ce = cudaEventRecord(copy_done_ev[r], copy_st[r]); ce != cudaSuccess)
@@ -641,24 +637,14 @@ struct TpExpertStore::Impl {
                     dsts.push_back(cache[r].device_slot(s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l)), ++batched;
                 else if (!(ok[r] = cache[r].fill_slot_queued(s, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
             }
-            std::vector<void*> unp;
             if (!dsts.empty()) {
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
-                if (ok[r] && sparse_down_on)
-                    ok[r] = cuda_ok(tp_ex_sparse::unpermute_slots_inplace(dsts, down_off, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r]), "fill unpermute", e[r]);
                 if (ok[r]) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
                 if (ok[r]) cache[r].note_filled(batched);
             }
             if (ok[r]) ok[r] = cache[r].sync_queued(e[r]);
-            if (ok[r] && sparse_down_on) {
-                for (const int32_t s : slots[r])
-                    if (slot_exp[r][(size_t) s] >= 0 && !pinned[(size_t) slot_layer[r][(size_t) s]]) unp.push_back(cache[r].device_slot(s));
-                if (!unp.empty())
-                    ok[r] = cuda_ok(tp_ex_sparse::unpermute_slots_inplace(unp, down_off, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r]), "fill unpermute", e[r]) &&
-                            cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill unpermute sync", e[r]);
-            }
         };
         worker.run_pair([&] { const core::OnDevice on(dev[0]); go(0); }, [&] { go(1); });
         for (int r = 0; r < 2; ++r) if (!ok[r]) return refuse(err, "filling GPU " + std::to_string(dev[r]) + ": " + e[r]);
@@ -801,11 +787,11 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
                 p.assign(l, p.ranked(l, rr), r, ls[used[r]]); filled[r].push_back(ls[used[r]++]); break;
             }
     }
-    if (!p.fill(worker, filled, err)) return false;
     std::vector<uint64_t> bbs((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
-    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.dev[0], p.dev[1], p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs,
-                                                        p.ram, p.fmt, worker, p.unperm_scr, p.down_off, p.down_bytes);
+    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
+                                                        p.down_off, p.down_bytes);
+    if (!p.fill(worker, filled, err)) return false;
     const uint64_t all = p.all_layers_mask();
     p.place(worker, all);
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;

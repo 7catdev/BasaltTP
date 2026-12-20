@@ -669,6 +669,43 @@ void test_gdp_scan_tc_tp2() {
             check_rel(sr, stc, scos, srel);
             expect(!any_nonfinite(stc) && scos >= 0.9999 && srel <= 5e-3,
                    "gdp_scan_tc_tp2 extreme_decay=0.01 inplace null_out (st cos=%.6f rel=%.2e)", scos, srel);
+
+            // Correlated keys + high beta + subnormal decay + caller-owned 64 MiB stripped scratch (R=16384 in-place)
+            const int rows16 = 16384;
+            make_inputs(heads, rows16, 0.95f, 0.999f, h_conv, h_ab, h_st, ld_ab);
+            const int qc = heads * m5::kGdpK, kc = heads * 3 * m5::kGdpK;
+            const int cols = qc + kc + heads * 3 * m5::kGdpV;
+            for (int r = 0; r < rows16; ++r) {
+                for (int h = 0; h < heads; ++h) {
+                    if (r % 37 == 5) h_ab[(size_t) r * ld_ab + h] = 1e-42f; // subnormal positive decay
+                    for (int j = 0; j < 3; ++j) {
+                        h_ab[(size_t) r * ld_ab + heads + h * 3 + j] = 0.92f;
+                        float* kdst = h_conv.data() + (size_t) r * cols + qc + ((size_t) h * 3 + j) * m5::kGdpK;
+                        float ss = 0.f;
+                        for (int c = 0; c < m5::kGdpK; ++c) {
+                            kdst[c] = (c == (h % 8) ? 0.9f : 0.05f * kdst[c]);
+                            ss += kdst[c] * kdst[c];
+                        }
+                        const float inv = 1.0f / std::sqrt(ss);
+                        for (int c = 0; c < m5::kGdpK; ++c) kdst[c] *= inv;
+                    }
+                }
+            }
+            DBuf<float> d_c16(0, h_conv.size()), d_a16(0, h_ab.size());
+            DBuf<float> d_or16(0, (size_t) rows16 * s.out_cols()), d_ot16(0, (size_t) rows16 * s.out_cols());
+            DBuf<uint8_t> d_scr(0, 64ull << 20);
+            d_c16.up(h_conv); d_a16.up(h_ab); d_sr.up(h_st); d_st.up(h_st);
+            m5::gdp_gram(d_c16.p, d_a16.p, ld_ab, rows16, s, st);
+            m5::gdp_scan_prompt_tp2(d_c16.p, d_a16.p, ld_ab, d_sr.p, d_sr.p, rows16, s, d_or16.p, st);
+            m5::gdp_scan_tc_tp2(d_c16.p, d_a16.p, ld_ab, d_st.p, d_st.p, rows16, s, d_ot16.p, st, d_scr.p, 64ull << 20);
+            CK(cudaStreamSynchronize(st));
+            const auto or16 = d_or16.down(), ot16 = d_ot16.down(), sr16 = d_sr.down(), st16 = d_st.down();
+            double ocos16 = 0, orel16 = 0, scos16 = 0, srel16 = 0;
+            check_rel(or16, ot16, ocos16, orel16);
+            check_rel(sr16, st16, scos16, srel16);
+            expect(!any_nonfinite(ot16) && !any_nonfinite(st16) && ocos16 >= 0.999 && scos16 >= 0.999,
+                   "gdp_scan_tc_tp2 correlated+subnormal+64MiB_strip R=16384 (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)",
+                   ocos16, orel16, scos16, srel16);
         }
     }
     // Microbench at rows=16384, heads=12, n=3

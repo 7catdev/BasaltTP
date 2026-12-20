@@ -69,11 +69,6 @@ __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
 }
 
 __device__ __forceinline__ void consumer_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
-__device__ __forceinline__ void pair_sync(int blk) {
-    if (blk == 0) asm volatile("bar.sync 2, 64;" ::: "memory");
-    else if (blk == 1) asm volatile("bar.sync 3, 64;" ::: "memory");
-    else asm volatile("bar.sync 4, 64;" ::: "memory");
-}
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -190,8 +185,9 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
             const float4 abf = *reinterpret_cast<const float4*>(ab + (size_t) (r0 + lane) * ld_ab + ab_rec_off);
             gv = abf.x; b0 = abf.y; b1 = abf.z; b2 = abf.w;
         }
-        float lg = (gv > 0.f) ? __logf(gv) : 0.f;
-        int zc = (gv > 0.f) ? 0 : 1;
+        const bool pos_g = (gv > 1e-30f);
+        float lg = pos_g ? __logf(gv) : 0.f;
+        int zc = pos_g ? 0 : 1;
 #pragma unroll
         for (int off = 1; off < kTcC; off <<= 1) {
             const float pl = __shfl_up_sync(0x0000ffffu, lg, off);
@@ -212,7 +208,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     __syncthreads();
     {
         const int rr = tid >> 4, ss = tid & 15;
-        if (ss <= rr) sm.dmat[rr][ss] = (sm.zcnt[rr] == sm.zcnt[ss]) ? __expf(sm.gam[rr] - sm.gam[ss]) : 0.f;
+        sm.dmat[rr][ss] = (ss <= rr && sm.zcnt[rr] == sm.zcnt[ss]) ? __expf(sm.gam[rr] - sm.gam[ss]) : 0.f;
     }
     // Clear upper triangle of T (for full T^{-1} storage).
     for (int i = tid; i < kTcM * kTcM; i += 256) {
@@ -283,7 +279,8 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     }
     __syncthreads();
 
-    // 4. Invert the 3 diagonal 16x16 blocks of T in parallel (warps 0..5) using exact (I+N)(I+N^2)(I+N^4)(I+N^8).
+    // 4. Invert the 3 diagonal 16x16 blocks of T = I - N in parallel via exact FP32 forward substitution (L = I + N L).
+    //    Avoids catastrophic cancellation from (I+N)(I+N^2)(I+N^4)(I+N^8) when correlated keys make ||N^k|| >> 1.
     auto mm16x8 = [&](const __nv_bfloat16* A, int ldA, const __nv_bfloat16* B, int ldB, int half, float d[4]) {
         uint32_t a[4], b[2];
         ldsm_x4(a, A + (lane & 15) * ldA + ((lane >> 4) << 3));
@@ -294,36 +291,20 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         *reinterpret_cast<__nv_bfloat162*>(dst + g * ld + half + 2 * t) = __floats2bfloat162_rn(d[0], d[1]);
         *reinterpret_cast<__nv_bfloat162*>(dst + (g + 8) * ld + half + 2 * t) = __floats2bfloat162_rn(d[2], d[3]);
     };
-    if (wl < 6) {
-        const int blk = wl >> 1, half = (wl & 1) * 8, b0 = blk * 16;
-        __nv_bfloat16* N1 = &sm.T[b0][b0];
-        __nv_bfloat16* P  = &sm.T2[blk][0][0];
-        float d[4] = {0.f, 0.f, 0.f, 0.f};
-        mm16x8(N1, kTcM, N1, kTcM, half, d);
-        st16x8(P, 16, half, d);
-        pair_sync(blk);
-        const int r0_ = g, r1_ = g + 8, c0_ = half + 2 * t, c1_ = c0_ + 1;
-        d[0] = ((r0_ == c0_) ? 1.f : 0.f) + __bfloat162float(N1[r0_ * kTcM + c0_]) + __bfloat162float(P[r0_ * 16 + c0_]);
-        d[1] = ((r0_ == c1_) ? 1.f : 0.f) + __bfloat162float(N1[r0_ * kTcM + c1_]) + __bfloat162float(P[r0_ * 16 + c1_]);
-        d[2] = ((r1_ == c0_) ? 1.f : 0.f) + __bfloat162float(N1[r1_ * kTcM + c0_]) + __bfloat162float(P[r1_ * 16 + c0_]);
-        d[3] = ((r1_ == c1_) ? 1.f : 0.f) + __bfloat162float(N1[r1_ * kTcM + c1_]) + __bfloat162float(P[r1_ * 16 + c1_]);
-        mm16x8(N1, kTcM, P, 16, half, d);
-        float n4[4] = {0.f, 0.f, 0.f, 0.f};
-        mm16x8(P, 16, P, 16, half, n4);
-        pair_sync(blk);
-        st16x8(N1, kTcM, half, d);
-        st16x8(P, 16, half, n4);
-        pair_sync(blk);
-        n4[0] = n4[1] = n4[2] = n4[3] = 0.f;
-        mm16x8(N1, kTcM, P, 16, half, d);
-        mm16x8(P, 16, P, 16, half, n4);
-        pair_sync(blk);
-        st16x8(N1, kTcM, half, d);
-        st16x8(P, 16, half, n4);
-        pair_sync(blk);
-        mm16x8(N1, kTcM, P, 16, half, d);
-        pair_sync(blk);
-        st16x8(N1, kTcM, half, d);
+    if (wl < 3 && lane < 16) {
+        const int b0 = wl * 16;
+        const int c = lane;
+        float Lcol[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) Lcol[r] = (r == c) ? 1.0f : 0.0f;
+        for (int r = c + 1; r < 16; ++r) {
+            float s = 0.0f;
+            for (int m = c; m < r; ++m) s += __bfloat162float(sm.T[b0 + r][b0 + m]) * Lcol[m];
+            Lcol[r] = s;
+        }
+        __syncwarp(0x0000ffffu);
+#pragma unroll
+        for (int r = 0; r < 16; ++r) sm.T[b0 + r][b0 + c] = __float2bfloat16_rn(Lcol[r]);
     }
     __syncthreads();
 
@@ -350,18 +331,12 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         st16x8(&sm.T[rb][cb], kTcM, half, d);
     }
     __syncthreads();
-    // Step 5c: P2 += (-T21) * B10 (warps 0,1) -> then B20 = L2 * P2!
+    // Step 5c: B20 = L2 * (-T20 * L0) + B21 * (-T10 * L0) = L2 * P2 + B21 * P0 (P0 is untouched in sm.T2[0]!).
     if (wl < 2) {
         const int half = (wl & 1) * 8;
-        float d[4];
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sm.T2[2][g][half + 2 * t]));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sm.T2[2][g + 8][half + 2 * t]));
-        d[0] = f0.x; d[1] = f0.y; d[2] = f1.x; d[3] = f1.y;
-        mm16x8(&sm.T[32][16], kTcM, &sm.T[16][0], kTcM, half, d);
-        st16x8(&sm.T2[2][0][0], 16, half, d);
-        pair_sync(0);
-        d[0] = d[1] = d[2] = d[3] = 0.f;
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
         mm16x8(&sm.T[32][32], kTcM, &sm.T2[2][0][0], 16, half, d);
+        mm16x8(&sm.T[32][16], kTcM, &sm.T2[0][0][0], 16, half, d);
         st16x8(&sm.T[32][0], kTcM, half, d);
     }
     __syncthreads();
@@ -703,7 +678,7 @@ ChunkPre* get_workspace(int dev, size_t need_chunks) {
 }  // namespace
 
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
-                     int rows, const GdpShape& s, float* out, void* stream) {
+                     int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
     if (rows <= 0 || s.heads <= 0) return;
     static const int mode = []() -> int {
         const char* e = std::getenv("BASALT_M5_GDP_SCAN_TC");
@@ -721,33 +696,63 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     }
     int dev = 0;
     cudaGetDevice(&dev);
-    const int n_chunks = (rows + kTcC - 1) / kTcC;
-    ChunkPre* ws = get_workspace(dev, (size_t) s.heads * (size_t) n_chunks);
-    const cudaStream_t st = (cudaStream_t) stream;
-    bk::launch_pdl(gdp_scan_tc_stage_a_kernel, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st, conv, ab,
-                   ld_ab, rows, s.heads, n_chunks, ws);
-    check_tc("gdp_scan_tc_stage_a");
+    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(ChunkPre);
+    int strip_rows = rows;
+    ChunkPre* ws = nullptr;
+    if (scratch != nullptr) {
+        if ((reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
+            gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+            return;
+        }
+        const size_t max_chunks = scratch_bytes / chunk_row_bytes;
+        strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
+        ws = reinterpret_cast<ChunkPre*>(scratch);
+    } else {
+        const int n_chunks = (rows + kTcC - 1) / kTcC;
+        ws = get_workspace(dev, (size_t) s.heads * (size_t) n_chunks);
+    }
 
+    const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kSmemB = sizeof(StageBSmem);
     static_assert(kSmemB <= 101376, "StageBSmem exceeds SM120 dynamic SMEM limit");
     static int set_smem[16][2] = {};
     const int di = (dev >= 0 && dev < 16) ? dev : 0;
     const int mi = (mode == 2) ? 1 : 0;
-    auto go = [&](auto kernel) {
-        if ((int) kSmemB > set_smem[di][mi]) {
-            if (const cudaError_t e =
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
-                e != cudaSuccess)
-                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
-            set_smem[di][mi] = (int) kSmemB;
+    const int64_t conv_cols = s.conv_cols();
+    const int64_t out_cols = s.out_cols();
+
+    for (int r0 = 0; r0 < rows; r0 += strip_rows) {
+        const int sn = std::min(strip_rows, rows - r0);
+        const float* conv_s = conv + (size_t) r0 * (size_t) conv_cols;
+        const float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
+        const float* st_in = (r0 == 0) ? state : state_out;
+        float* out_s = out ? (out + (size_t) r0 * (size_t) out_cols) : nullptr;
+        if (sn < 64) {
+            gdp_scan_prompt_tp2(conv_s, ab_s, ld_ab, st_in, state_out, sn, s, out_s, stream);
+            continue;
         }
-        const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
-        bk::launch_pdl(kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv, state, state_out, rows, s.heads,
-                       n_chunks, out);
-    };
-    if (mi == 1) go(gdp_scan_tc_stage_b_kernel<false>);
-    else go(gdp_scan_tc_stage_b_kernel<true>);
-    check_tc("gdp_scan_tc_stage_b");
+        const int n_chunks = (sn + kTcC - 1) / kTcC;
+        bk::launch_pdl(gdp_scan_tc_stage_a_kernel, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st, conv_s,
+                       ab_s, ld_ab, sn, s.heads, n_chunks, ws);
+        check_tc("gdp_scan_tc_stage_a");
+
+        auto go = [&](auto kernel) {
+            if ((int) kSmemB > set_smem[di][mi]) {
+                if (const cudaError_t e =
+                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
+                    e != cudaSuccess)
+                    throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") +
+                                             cudaGetErrorString(e));
+                set_smem[di][mi] = (int) kSmemB;
+            }
+            const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
+            bk::launch_pdl(kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in, state_out, sn,
+                           s.heads, n_chunks, out_s);
+        };
+        if (mi == 1) go(gdp_scan_tc_stage_b_kernel<false>);
+        else go(gdp_scan_tc_stage_b_kernel<true>);
+        check_tc("gdp_scan_tc_stage_b");
+    }
 }
 
 }  // namespace basalt::models::mistral5

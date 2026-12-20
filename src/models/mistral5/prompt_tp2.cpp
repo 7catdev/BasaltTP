@@ -613,9 +613,10 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
                     if (!defer_gdp_moe) {
                         if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
+                        const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
                         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
-                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st);
+                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st, colmajor_dn);
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
@@ -679,40 +680,46 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     if (!ab_already) bf16_pf(p, b.gdp.ab.w, abw, E, w.xa, nr, w.ab, lab, st, 0, xa_bf16_ready ? p.xb : nullptr);
                     float* st_ptr = rgs + (size_t) b.state * sf;
                     float* cst = rgconv + (size_t) b.state * (gs.conv - 1) * cc;
-                    gdp_conv_prep(w.proj, P, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, st);
+                    gdp_conv_prep_gram_prompt(w.proj, P, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab,
+                                              b.gdp.a_log, b.gdp.dt_bias, st);
                     gdp_conv_commit(w.proj, P, 0, cst, 1, nr, gs, st);
-                    gdp_gram(w.conv, w.ab, lab, nr, gs, st);
+                    const size_t gn_bytes =
+                        (size_t) w.R * (size_t) std::max<int64_t>(gs.out_cols(), (int64_t) g.idx_heads * g.idx_dim) * 4;
                     if (defer_gdp_moe) {
                         const int l = b.moe.layer;
-                        // #3388: fork routed experts onto p.moe_st beside the 48-CTA gdp_scan_prompt_tp2.
-                        // dead_pool buffers (xr, xa, upd, routed, latn, xq, xb) are all dead here.
+                        // #3388: fork routed experts onto p.moe_st beside gdp_scan_tc_tp2.
+                        // dead_pool buffers (xr, xa, upd, routed, latn, xq, xb) are all dead here; w.gn is separate.
                         cudaEventRecord(p.fork_ev, st);
                         cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
                         if (p.staging) cudaStreamWaitEvent(p.moe_st, p.copied[l & 1], 0);
                         ExpertBufs eb_gdp = p.eb;
                         eb_gdp.xq_h = p.gdp_xq_h;
+                        const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
                         expert_products(g, eb_gdp, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
-                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, p.gdp_ex_rows, p.moe_st);
+                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, p.gdp_ex_rows, p.moe_st,
+                                        colmajor_dn);
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], p.moe_st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                         }
                         cudaEventRecord(p.moe_done, p.moe_st);
-                        gdp_scan_prompt_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
+                        gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
                         cudaStreamWaitEvent(st, p.moe_done, 0);
                         start_lat_ar(p.gdp_ex_rows);
-                        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
                     } else {
-                        gdp_scan_prompt_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
-                        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
+                        gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
                     }
                     finish_lat();
                     const int64_t out_k = b.gdp.out.K;
                     attn_did_sl = sliced_ar_step(
                         w.upd, nullptr, w.xln, w.routed, w.streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
                         attn_nrd, eps, nr, E, f32_ag, fp8_ag, sync, st,
-                        [&](int r0, int sn) { mx8_pf(p, b.gdp.out, w.gn + (size_t) r0 * out_k, sn, w.upd + (size_t) r0 * E, st); },
+                        [&](int r0, int sn) {
+                            gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm,
+                                                eps, sn, gs, p.xq, st);
+                            mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
+                        },
                         run_lat_up, run_shared_slice, p.xb_slice);
                     shared_done = attn_did_sl && slice_shared;
                 } else {

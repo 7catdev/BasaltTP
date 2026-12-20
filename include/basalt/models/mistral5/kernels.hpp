@@ -373,7 +373,9 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 /// Householder recurrence using Tensor Cores for intra-chunk and inter-chunk matrix products, targeting >2x speedup
 /// over serial `gdp_scan_prompt_tp2` at `rows = 16384, heads = 12, n = 3`.
 /// Controlled in callers (and internally falls back to `gdp_scan_prompt_tp2` if `rows < 64` or `n != 3`).
+/// When `scratch != nullptr`, uses caller-owned device scratch (`scratch_bytes`) in strips with zero internal `cudaMalloc`.
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
-                     int rows, const GdpShape& s, float* out, void* stream);
+                     int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
+                     size_t scratch_bytes = 0);
 
 }  // namespace basalt::models::mistral5

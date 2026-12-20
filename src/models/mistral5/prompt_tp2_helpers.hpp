@@ -61,8 +61,6 @@ struct TpRankPf {
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
     uint8_t* pf_mask = nullptr;
     uint8_t* staging = nullptr;
-    uint8_t* unperm_scr = nullptr;  // #3406 fixed scratch for batched prompt W_down GPU unpermute
-    int unperm_slots = 0;
     int stage_n = 0;
     std::vector<std::vector<TpStaged>> ram;
     std::vector<float*> pass_streams;
@@ -174,8 +172,7 @@ inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln)
     });
     const uint64_t arena = core::cuda_malloc_bytes(off);
     const uint64_t sl_elems = (uint64_t) rows * (uint64_t) m.local_geo().n_embd;
-    const uint64_t unp_b = (m.tp_experts() && m.tp_experts()->sparse_down()) ? 28 * kMiB : 0;
-    return arena + (sl_elems / 2) * 8 + unp_b + 8 * kMiB;
+    return arena + (sl_elems / 2) * 8 + 8 * kMiB;
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln) {
@@ -198,12 +195,6 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
         if (const cudaError_t e = cudaMalloc((void**) &p.staging, bytes); e != cudaSuccess) return e;
-        if (const TpExpertStore* ex = m.tp_experts(); ex && ex->sparse_down()) {
-            const Geometry& g = m.local_geo();
-            p.unperm_slots = std::min(stage_n, 16);
-            const size_t ub = (size_t) p.unperm_slots * core::mxfp4_down_bytes(g.n_latent, g.n_ff_exp);
-            if (const cudaError_t e = cudaMalloc((void**) &p.unperm_scr, ub); e != cudaSuccess) return e;
-        }
     }
     return cudaSuccess;
 }
@@ -213,8 +204,7 @@ inline void free_rank_pf(TpRankPf& p) {
     for (void* ptr : p.bufs) cudaFree(ptr);
     p.bufs.clear();
     if (p.staging) cudaFree(p.staging);
-    if (p.unperm_scr) cudaFree(p.unperm_scr);
-    p.staging = nullptr, p.unperm_scr = nullptr, p.unperm_slots = 0, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
+    p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
 }
 
@@ -234,17 +224,21 @@ inline mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int 
     return pr;
 }
 
-inline void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    mx::quantize_tokens(x, rows, m.K, m.K, p.xq, st);
+inline void mx8_pf_act(TpRankPf& p, const Mx8& m, const void* act, int rows, float* y, cudaStream_t st) {
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (mx::dense_fits(m.K, &d, 1)) {
-        mx::dense(&d, 1, m.K, p.xq, rows, false, st);
+        mx::dense(&d, 1, m.K, act, rows, false, st);
         return;
     }
     plan_rows_pf(p, rows, st);
-    mx::Product pr = one_pf(p, m, p.xq, rows);
+    mx::Product pr = one_pf(p, m, act, rows);
     pr.dst = y, pr.ld_dst = m.rows;
     mx::run(pr, st);
+}
+
+inline void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    mx::quantize_tokens(x, rows, m.K, m.K, p.xq, st);
+    mx8_pf_act(p, m, p.xq, rows, y, st);
 }
 
 inline void mlp_pf(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const float* x, int rows,
@@ -326,14 +320,6 @@ inline void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
         }
     }
     flush_batch();
-    if (const TpExpertStore* ex = m.tp_experts(); ex && ex->sparse_down() && !p.ram[(size_t) l].empty()) {
-        const Geometry& g = m.local_geo();
-        uint8_t* base = p.staging + (size_t) b * p.stage_n * slot + ex->down_off();
-        const cudaError_t ce = core::unpermute_mxfp4_down_batch_inplace_gpu(
-            base, slot, (int) p.ram[(size_t) l].size(), p.unperm_scr, p.unperm_slots, g.n_latent, g.n_ff_exp, p.copy);
-        if (ce != cudaSuccess)
-            throw std::runtime_error(std::string("TP=2 prompt W_down unpermute: ") + cudaGetErrorString(ce));
-    }
     cudaEventRecord(p.copied[b], p.copy);
 }
 
@@ -387,13 +373,13 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
         cudaMemsetAsync(w.upd, 0, (size_t) gs.heads * kGdpV * kGdpK * 4, st);
         cudaMemsetAsync(w.proj, 0, (size_t) W * b0.gdp.in.rows * 4, st);
         cudaMemsetAsync(w.ab, 0, (size_t) W * lab * 4, st);
-        gdp_conv_prep(w.proj, b0.gdp.in.rows, b0.gdp.conv, w.upd, W, gs, w.conv, nullptr, w.ab, lab, b0.gdp.a_log,
-                      b0.gdp.dt_bias, st);
+        gdp_conv_prep_gram_prompt(w.proj, b0.gdp.in.rows, b0.gdp.conv, w.upd, W, gs, w.conv, nullptr, w.ab, lab,
+                                  b0.gdp.a_log, b0.gdp.dt_bias, st);
         gdp_conv_commit(w.proj, b0.gdp.in.rows, 0, w.upd, 1, 1, gs, st);
-        gdp_gram(w.conv, w.ab, lab, 1, gs, st);
         gdp_scan_prompt_tp2(w.conv, w.ab, lab, w.upd, w.upd, 1, gs, w.go, st);
-        gdp_gate_norm(w.go, w.proj + gs.conv_cols(), b0.gdp.in.rows, b0.gdp.norm, g.rms_eps, 1, gs, w.gn, nullptr, st);
-        mx8_pf(tmp, b0.gdp.out, w.gn, W, w.upd, st);
+        gdp_scan_tc_tp2(w.conv, w.ab, lab, w.upd, w.upd, W, gs, w.go, st, w.proj, (size_t) W * b0.gdp.in.rows * 4);
+        gdp_gate_norm_mxfp8(w.go, w.proj + gs.conv_cols(), b0.gdp.in.rows, b0.gdp.norm, g.rms_eps, W, gs, tmp.xq, st);
+        mx8_pf_act(tmp, b0.gdp.out, tmp.xq, W, w.upd, st);
     }
     for (const BlockWeights& bk_w : m.blocks(r)) {
         if (bk_w.b.kind == Kind::Mlp) {
@@ -452,19 +438,15 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     cudaMemsetAsync(tmp.pf_mask, 0, (size_t) g.n_expert, st);
     split_peer_ids(w.ids, tmp.pf_mask, tmp.ids_skip, tmp.ids_mine, g.n_used, st);
     mx::quantize_tokens(w.lat, W, g.n_latent, g.n_latent, tmp.xq_lat, st);
+    const bool colmajor_dn = m.tp_experts() && m.tp_experts()->sparse_down();
     expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
                     reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
-                    (int64_t) W * g.n_used, w.ex_rows, st);
+                    (int64_t) W * g.n_used, w.ex_rows, st, colmajor_dn);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);
     rms_norm_fp8_halves_kshard(fp8_z, fp8_z, fp8_z, fp8_z, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                reinterpret_cast<uint16_t*>(w.upd), st);
-    if (const TpExpertStore* ex = m.tp_experts(); ex && ex->sparse_down()) {
-        uint8_t* ub = static_cast<uint8_t*>(tmp.bufs[0]);
-        core::unpermute_mxfp4_down_batch_inplace_gpu(ub, m.stage_slot(), 1, ub + 4 * kMiB, 1, g.n_latent, g.n_ff_exp,
-                                                     st);
-    }
     cudaStreamSynchronize(st);
     free_rank_pf(tmp);
     // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 240 MiB scratch buffer.

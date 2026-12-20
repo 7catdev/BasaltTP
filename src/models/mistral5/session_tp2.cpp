@@ -560,6 +560,7 @@ void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, c
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
+    L.colmajor_down = ex.sparse_down();
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs,
                               w.exq, w.ex_scr, w.ex_rows, st);
@@ -640,8 +641,8 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
                                          w.lat, LT, LT, E, rows, st);
             bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
-            if (rank == 0 && tp_ex->off_card()) tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, st);
             cudaEventRecord(fork_ev, st);
+            if (rank == 0 && tp_ex->off_card()) tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
             if (rank == 0 && tp_ex->off_card()) tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);
             {
