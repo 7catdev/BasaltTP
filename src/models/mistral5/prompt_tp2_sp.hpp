@@ -81,6 +81,7 @@ struct SpCtx {
     const bk::TpSync& sync;
     bk::TpSpPlan plan;
     int64_t kb;
+    int64_t pos_end = 0;
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
@@ -467,6 +468,10 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         }
         kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st);
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
+        uint32_t* k_panels = nullptr;
+        float* q_panels = nullptr;
+        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
+                              k_panels, q_panels, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
@@ -474,8 +479,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             const int gn = std::min(attn_pass, nr - g0);
             for (int o = 0; o < gn; o += pass) {
                 const int nn = std::min(pass, gn - o);
-                idx_scores(w.qf + (size_t) (g0 + o) * H * g.idx_dim, w.qw + (size_t) (g0 + o) * H, pos + g0 + o, nn,
-                           H, g.top_k, sc, c.kb, w.scores, c.kb, st);
+                score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k, c.pos_end, nr,
+                                   c.kb, w.scores, st);
                 idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
             }
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
@@ -508,12 +513,14 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                 [] {}, true);
 }
 
-/// Makes chunk `s` of the pass current: its streams, ids/positions, plan and key bound.
-inline void sp_use_chunk(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs) {
+/// Makes chunk `s` of the pass current: its streams, ids/positions, plan, key bound and causal end position.
+inline void sp_use_chunk(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs,
+                         const std::vector<int64_t>& pos_ends) {
     c.p.w.streams = static_cast<float*>(c.p.pass_streams[(size_t) s]);
     c.p.w.io = c.p.pass_io[(size_t) s];
     c.plan = plans[(size_t) s];
     c.kb = kbs[(size_t) s];
+    c.pos_end = pos_ends[(size_t) s];
 }
 
 /// All blocks of the pass's S chunks on the sequence-parallel residual (each chunk's streams hold this rank's own rows,
@@ -523,10 +530,11 @@ inline void sp_use_chunk(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans
 /// S > 1 sp_readout does, per chunk.
 inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int pf_start_bi,
                           const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs,
-                          const std::function<bool()>& sync_stop, std::string& er) {
+                          const std::vector<int64_t>& pos_ends, const std::function<bool()>& sync_stop,
+                          std::string& er) {
     const int S = (int) plans.size(), nb = (int) blocks.size();
     auto noop = [](int, int) {};
-    sp_use_chunk(c, 0, plans, kbs);
+    sp_use_chunk(c, 0, plans, kbs, pos_ends);
     sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, 0), noop, [] {});
     for (int bi = 0; bi < nb; ++bi) {
         if (sync_stop()) {
@@ -536,7 +544,7 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
         }
         if (pf_start_bi > 0 && bi == pf_start_bi) start_rank_pf(c.m, c.p, c.st);
         for (int s = 0; s < S; ++s) {
-            sp_use_chunk(c, s, plans, kbs);
+            sp_use_chunk(c, s, plans, kbs, pos_ends);
             c.hold_stage = s + 1 < S;
             const int next_s = s + 1 < S ? s + 1 : 0, next_bi = s + 1 < S ? bi : bi + 1;
             SpNext nx;
@@ -550,7 +558,7 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
             }
             sp_run_block(c, blocks, bi, nx);
             if (nx.skip && next_bi < nb) {
-                sp_use_chunk(c, next_s, plans, kbs);
+                sp_use_chunk(c, next_s, plans, kbs, pos_ends);
                 sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, next_bi), noop, [] {});
             }
         }
@@ -561,8 +569,9 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
 }
 
 /// Multi-pass: the model's readout of chunk `s` into w.hn, gathered on both ranks.
-inline void sp_readout(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs) {
-    sp_use_chunk(c, s, plans, kbs);
+inline void sp_readout(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs,
+                       const std::vector<int64_t>& pos_ends) {
+    sp_use_chunk(c, s, plans, kbs, pos_ends);
     SpNext fin;
     fin.final = true;
     sp_exchange(c, nullptr, nullptr, nullptr, fin, [](int, int) {}, [] {});

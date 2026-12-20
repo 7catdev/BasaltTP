@@ -412,6 +412,64 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
     for (int l = 0; l < std::min(2, m.local_geo().n_moe); ++l) issue_rank_pf(m, p, l);
 }
 
+// Reuse dead scratch buffers for paired-head SDSA indexer panels (zero permanent VRAM).
+// In SP mode, `pack_buf` (p.sp_idx_pack, dead after idx_prepare_unpack) holds query panels
+// (R * 512 <= R * 672 bytes). Key panels use w.go (dead after idx_prepare / unused in SP),
+// falling back to w.upd (dead until sdsa_out) when key_bytes > go_bytes.
+inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCache& sc, int64_t pos_end,
+                                  const float* qf, int nr, int heads, uint8_t* pack_buf, size_t pack_bytes,
+                                  uint32_t*& k_panels, float*& q_panels, cudaStream_t st) {
+    k_panels = nullptr;
+    q_panels = nullptr;
+    const int n_panel = (nr / 32) * 32;
+    if (heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX) return false;
+    const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
+    const size_t key_aligned = align256(key_bytes);
+    const size_t q_bytes = idx_panel_query_bytes(n_panel);
+    const size_t go_bytes =
+        (size_t) w.R * (size_t) std::max<int64_t>(g.gdp.out_cols(), (int64_t) heads * g.idx_dim) * 4u;
+    const size_t upd_bytes = (size_t) w.R * (size_t) g.n_embd * 4u;
+    if (pack_buf && q_bytes <= pack_bytes) {
+        q_panels = reinterpret_cast<float*>(pack_buf);
+        if (key_bytes <= go_bytes) k_panels = reinterpret_cast<uint32_t*>(w.go);
+        else if (key_bytes <= upd_bytes) k_panels = reinterpret_cast<uint32_t*>(w.upd);
+    } else if (key_aligned + q_bytes <= go_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w.go);
+        q_panels = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(w.go) + key_aligned);
+    } else if (key_aligned + q_bytes <= upd_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w.upd);
+        q_panels = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(w.upd) + key_aligned);
+    } else if (key_bytes <= go_bytes && q_bytes <= upd_bytes) {
+        k_panels = reinterpret_cast<uint32_t*>(w.go);
+        q_panels = reinterpret_cast<float*>(w.upd);
+    }
+    if (!k_panels || !q_panels || ((uintptr_t) k_panels & 15u) != 0 || ((uintptr_t) q_panels & 15u) != 0 ||
+        ((uintptr_t) qf & 15u) != 0) {
+        k_panels = nullptr;
+        q_panels = nullptr;
+        return false;
+    }
+    idx_panels(sc, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
+    return true;
+}
+
+inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const float* qf, const float* q_panels,
+                               const uint32_t* k_panels, const float* qw, const int32_t* pos, int row_off, int nn,
+                               int heads, int top_k, int64_t pos_end, int nr, int64_t kb, float* scores,
+                               cudaStream_t st) {
+    const int n_panel = (k_panels && q_panels && (row_off % 32 == 0)) ? (nn / 32) * 32 : 0;
+    if (n_panel > 0) {
+        const int live = (int) std::min<int64_t>(pos_end, pos_end - nr + row_off + n_panel);
+        idx_panel_scores(q_panels + (size_t) row_off * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off,
+                         n_panel, top_k, k_panels, live, scores, kb, st);
+    }
+    if (n_panel < nn) {
+        idx_scores(qf + (size_t) (row_off + n_panel) * heads * g.idx_dim, qw + (size_t) (row_off + n_panel) * heads,
+                   pos + row_off + n_panel, nn - n_panel, heads, top_k, sc, kb, scores + (size_t) n_panel * kb, kb,
+                   st);
+    }
+}
+
 // The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
 // warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
 // rows), the sampled top-k (>= 16 rows of >= 16K keys), the chunked top-k with its one- and two-level merges and its
@@ -440,6 +498,8 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     float* att = reinterpret_cast<float*>(take((size_t) AR * qd * 4));
     uint8_t* kv = take((size_t) KB * kv_row_bytes(m.kv_fmt()));
     uint8_t* idx = take((size_t) KB * kIdxRowBytes);
+    uint32_t* kpan = reinterpret_cast<uint32_t*>(take(idx_panel_key_bytes((int) KB)));
+    float* qpan = reinterpret_cast<float*>(take(idx_panel_query_bytes(SR)));
     void* tscr = take(std::max({idx_topk_scratch_bytes(1, TK, 4 * KB), idx_topk_scratch_bytes(1, TK, 8 * KB),
                                 idx_topk_scratch_bytes(few, TK, 4 * KB)}));
     if (cur > cap || TK >= KB) return;
@@ -452,6 +512,11 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
     const SdsaCache sc{kv, idx, m.kv_fmt(), 0};
     idx_scores(qf, qw, pos, SR, H, TK, sc, KB, scores, KB, st);
     idx_scores(qf, qw, pos, 1, H, TK, sc, KB, scores, KB, st);
+    if (H == 4 && g.idx_dim == kIdxDim) {
+        idx_panels(sc, (int) KB, qf, SR, kpan, qpan, st);
+        idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st);
+        idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st);
+    }
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
     idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);

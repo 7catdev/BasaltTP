@@ -433,8 +433,11 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
     const bool sp = tp_->sp_layout && sp_plan_pass(m_.tp_pf(0), R, E, (int) tp_->rk[0].sl_cap, S, rows, sp_plans);
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
-    std::vector<int64_t> sp_kbs((size_t) S);
-    for (int s = 0; s < S; ++s) sp_kbs[(size_t) s] = sess.keys_of(at(s) + n_of(s) - 1);
+    std::vector<int64_t> sp_kbs((size_t) S), sp_pos_ends((size_t) S);
+    for (int s = 0; s < S; ++s) {
+        sp_pos_ends[(size_t) s] = at(s) + n_of(s);
+        sp_kbs[(size_t) s] = sess.keys_of(sp_pos_ends[(size_t) s] - 1);
+    }
     if (tp_->sp_layout && !sp && (S != 1 || n_of(0) > sp_stream_rows(R))) {
         err = "TP=2 prompt: chunk of " + std::to_string(n_of(0)) + " rows does not fit the own-row streams";
         return false;
@@ -492,7 +495,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             const int pf_start_bi = first_moe_bi >= 4 ? first_moe_bi - 4 : 0;
             if (pf_start_bi == 0) start_rank_pf(m_, p, st);
             bool pre_read = false, pre_routed = false, pre_ab = false;
-            const auto run_block = [&](int bi, int s, int nr, int64_t kb, bool hold_stage) {
+            const auto run_block = [&](int bi, int s, int nr, int64_t kb, int64_t pos_end, bool hold_stage) {
                 float* cur_streams = static_cast<float*>(p.pass_streams[(size_t) s]);
                 p.w.streams = cur_streams;
                 p.w.io = p.pass_io[(size_t) s];
@@ -753,6 +756,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     const float head_scale = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) H));
                     kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st);
                     idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
+                    uint32_t* k_panels = nullptr;
+                    float* q_panels = nullptr;
+                    prepare_tp_idx_panels(g, w, sc, pos_end, w.qf, nr, H, nullptr, 0, k_panels, q_panels, st);
                     const float scale = 1.0f / std::sqrt((float) g.head_dim);
                     const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
                     const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(kb, 1)));
@@ -760,8 +766,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         const int gn = std::min(attn_pass, nr - g0);
                         for (int o = 0; o < gn; o += pass) {
                             const int nn = std::min(pass, gn - o);
-                            idx_scores(w.qf + (size_t) (g0 + o) * H * g.idx_dim, w.qw + (size_t) (g0 + o) * H,
-                                       pos + g0 + o, nn, H, g.top_k, sc, kb, w.scores, kb, st);
+                            score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k,
+                                               pos_end, nr, kb, w.scores, st);
                             idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
                                      w.top_scr, st);
                         }
@@ -796,8 +802,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 pre_ab = did_sl && can_preab_next;
             };
 
-            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, rgs, rgconv, caches};
-            if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sync_stop, er)) return false;
+            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches};
+            if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sp_pos_ends, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {
                     er = "cancelled";
@@ -806,15 +812,16 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 if (pf_start_bi > 0 && bi == pf_start_bi) start_rank_pf(m_, p, st);
                 for (int s = 0; s < S; ++s) {
                     const int nr = n_of(s);
-                    const int64_t kb = sess.keys_of(at(s) + nr - 1);
-                    run_block(bi, s, nr, kb, s + 1 < S);
+                    const int64_t pos_end = at(s) + nr;
+                    const int64_t kb = sess.keys_of(pos_end - 1);
+                    run_block(bi, s, nr, kb, pos_end, s + 1 < S);
                 }
             }
 
             // Final readout and local MTP cache history (replicated eh_proj + local sdsa_keys -> zero cross-GPU sync).
             int64_t local_mtp_next = sess.mtp_next_;
             for (int s = 0; s < S; ++s) {
-                if (S != 1 && sp) sp_readout(c, s, sp_plans, sp_kbs);   // sets this chunk's streams / io
+                if (S != 1 && sp) sp_readout(c, s, sp_plans, sp_kbs, sp_pos_ends);   // sets this chunk's streams / io
                 p.w.streams = static_cast<float*>(p.pass_streams[(size_t) s]);
                 p.w.io = p.pass_io[(size_t) s];
                 Work& w = p.w;
