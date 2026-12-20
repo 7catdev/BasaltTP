@@ -8,8 +8,10 @@
 // contiguous and striped layouts and draft-in-verify's kernels (tp_ops_test_wire.inc);
 // `--bench-ar` (or BASALT_BENCH_AR=1) adds their latency.
 // Also on one card: relu2_q8_1 without y, stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_bf16.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -643,6 +645,7 @@ void test_broadcast_i32(Ranks& rk) {
 }
 
 #include "tp_ops_test_wire.inc"
+#include "tp_ops_test_d3.inc"
 
 // ---- 7. the vocab-sharded draft screen: mx_screen_top1_partial + tp_draft_screen_reduce vs one card's mx_screen_top1 --
 // A 33,280-row MXFP8 head (3072 wide), rows 0..16639 on rank 0 and the rest on rank 1, with rows planted near three
@@ -906,6 +909,11 @@ int main(int argc, char** argv) {
     test_conversions();
     test_rms_norm_bf16_halves_kshard();
     test_relu2_q8_1();
+    cudaStream_t s0 = nullptr;
+    CK(cudaSetDevice(0));
+    CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+    test_mx_relu2_fused(s0);
+    if (bench_ar) bench_d3(nullptr, s0);
     test_stream_bf16();
     test_router_bf16();
     test_moe_dispatch();
@@ -923,6 +931,12 @@ int main(int argc, char** argv) {
             test_mtp(rk, "");
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
+            test_d3_gates(rk);
+            if (link == bk::TpLink::P2P) {
+                test_d3_ar(rk, false);
+                test_d3_ar(rk, true);
+                if (bench_ar) bench_d3(&rk, nullptr);
+            }
             test_attn_moe_step(rk, " (16 x 3072 inbox, fp32 two-exchange fallback)", true);
             test_draft_screen(rk, draft);
             if (bench_ar) bench_ar_wire(rk);

@@ -5,6 +5,8 @@
 
 namespace basalt::kernels {
 
+struct TpSync;
+
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d, generic MMVQ.
@@ -189,6 +191,21 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
                             int ncols, float* y, void* stream);
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Most columns of the MXFP8 GEMVs with a fused epilogue below (their blocks hold all columns of 32 output rows).
+inline constexpr int kMxEpiMaxCols = 16;
+/// native_mxfp8_mmvq, then the clamped ReLU^2 of every output (cap * tanh(y / cap) above 0, squared; 0 at or below 0)
+/// quantized to q8_1 rows of n_out values at q_out (column c's at c * n_out / 32 blocks), in one launch: the bits of
+/// native_mxfp8_mmvq into an FP32 buffer and then a separate ReLU^2 + q8_1 kernel, without the FP32 round trip. n_in a
+/// multiple of 128, n_out of 32, ncols 1..kMxEpiMaxCols; q_out must not overlap x_q8_1.
+void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                  float cap, void* stream);
+/// native_mxfp8_mmvq as one rank's partial of a TP=2 decode all-reduce, pushed from the GEMV's epilogue: column c's
+/// n_out outputs rounded to BF16 (nearest even) into y_bf16[c * n_out ..] and into the peer's inbox slot of the next
+/// epoch as the BF16 wire, the epoch published to the peer by the last block (src/kernels/cuda/native_mmvq_mx_epilogue.cuh
+/// has the protocol). The all-reduce's consumer runs next on the stream. false (nothing launched): the shape (n_in a
+/// multiple of 128, n_out of 32, ncols 1..kMxEpiMaxCols) or the pair (P2P, ncols x n_out BF16 in a slot) does not fit.
+bool native_mxfp8_mmvq_tp_push(const void* weights, const void* x_q8_1, uint16_t* y_bf16, int n_in, int n_out,
+                               int ncols, const TpSync& sync, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);

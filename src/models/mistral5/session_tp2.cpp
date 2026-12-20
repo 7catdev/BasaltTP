@@ -10,6 +10,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/native_bf16.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -79,6 +80,38 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp) {
         lay_tp_draft_own(d, b);
     }
     return b.at;
+}
+
+// D3 (the producer-fused decode all-reduce): body_tp2 sets it around a mixer whose output projection may push its BF16
+// wire itself (out_proj), and reads back whether it did.
+thread_local const bk::TpSync* t_d3_sync = nullptr;
+thread_local bool t_d3_pushed = false;
+struct D3Scope {
+    explicit D3Scope(const bk::TpSync* s) { t_d3_sync = s, t_d3_pushed = false; }
+    ~D3Scope() { t_d3_sync = nullptr; }
+    bool pushed() const { return t_d3_pushed; }
+};
+
+// The mixer's output projection into out [rows][m.rows]: under a D3Scope the TP push (out then holds BF16), else FP32.
+void out_proj(const Mx8& m, const void* xq, float* out, int rows, cudaStream_t st) {
+    if (t_d3_sync && bk::native_mxfp8_mmvq_tp_push(m.w, xq, reinterpret_cast<uint16_t*>(out), (int) m.K, (int) m.rows,
+                                                   rows, *t_d3_sync, st)) {
+        t_d3_pushed = true;
+        return;
+    }
+    bk::native_mxfp8_mmvq(m.w, xq, out, (int) m.K, (int) m.rows, rows, st);
+}
+
+// The up projection and its clamped ReLU^2 as q8_1 (the next product's input): one fused launch into w.ffh (D3 on, up
+// to 16 rows, whole q8_1 blocks), else native_mxfp8_mmvq into w.ffh and relu2_q8_1 into w.xq. Returns the codes.
+const void* up_relu2_q8(const Mx8& m, const Work& w, int rows, float cap, cudaStream_t st) {
+    if (tp_d3_enabled() && rows >= 1 && rows <= bk::kMxEpiMaxCols && m.rows % 32 == 0 && m.K % 128 == 0) {
+        bk::native_mxfp8_mmvq_relu2_q8_1(m.w, w.xq, w.ffh, (int) m.K, (int) m.rows, rows, cap, st);
+        return w.ffh;
+    }
+    bk::native_mxfp8_mmvq(m.w, w.xq, w.ffh, (int) m.K, (int) m.rows, rows, st);
+    relu2_q8_1(w.ffh, nullptr, w.xq, (int64_t) rows * m.rows, cap, st);
+    return w.xq;
 }
 
 }  // namespace
@@ -517,7 +550,7 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
         gdp_scan_prompt(w.conv, ab, lab, st_ptr, st_ptr, rows, s, w.go, st);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, w.xq, st);
-    bk::native_mxfp8_mmvq(b.gdp.out.w, w.xq, w.upd, (int) b.gdp.out.K, (int) b.gdp.out.rows, rows, st);
+    out_proj(b.gdp.out, w.xq, w.upd, rows, st);
 }
 
 void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
@@ -556,15 +589,14 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
                          w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
     }
-    bk::native_mxfp8_mmvq(s.out.w, w.xq, out, (int) s.out.K, (int) s.out.rows, rows, st);
+    out_proj(s.out, w.xq, out, rows, st);
 }
 
 void Session::shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     if (!xq) bk::native_quantize_q8_1(x, w.xq, (int) mw.sh_up.K, rows, st);
-    bk::native_mxfp8_mmvq(mw.sh_up.w, w.xq, w.ffh, (int) mw.sh_up.K, (int) mw.sh_up.rows, rows, st);
-    relu2_q8_1(w.ffh, nullptr, w.xq, (int64_t) rows * mw.sh_up.rows, g_.clamp, st);
-    bk::native_mxfp8_mmvq(mw.sh_down.w, w.xq, out, (int) mw.sh_down.K, (int) mw.sh_down.rows, rows, st);
+    const void* hq = up_relu2_q8(mw.sh_up, w, rows, g_.clamp, st);
+    bk::native_mxfp8_mmvq(mw.sh_down.w, hq, out, (int) mw.sh_down.K, (int) mw.sh_down.rows, rows, st);
 }
 
 void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st) {
@@ -633,18 +665,30 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const int nr = block_reads(first, rd);
         if (nr > 0) stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, rd, nr, eps, rows, E, st);
     }
+    // The all-reduce of a residual update in w.upd (+ w.routed): its consumer half when the producer pushed (D3; then
+    // the BF16 partial is in w.routed with u2, else in w.upd), else the whole exchange.
+    auto ar = [&](bool pushed, bool u2, const float* write, const float* retain, const StreamRead* rd, int n,
+                  const void* pfp, size_t pfb) {
+        if (pushed)
+            tp_ar_stream_step_consume(w.streams, reinterpret_cast<const uint16_t*>(u2 ? w.routed : w.upd), write, retain,
+                                      g_.max_forget, rd, n, eps, rows, E, sync, st, pfp, pfb);
+        else
+            tp_ar_stream_step(w.streams, w.upd, u2 ? w.routed : nullptr, write, retain, g_.max_forget, rd, n, eps, rows,
+                              E, sync, st, pfp, pfb);
+    };
 
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
-            bk::native_mxfp8_mmvq(b.up.w, w.xq, w.ffh, (int) b.up.K, (int) b.up.rows, rows, st);
-            relu2_q8_1(w.ffh, nullptr, w.xq, (int64_t) rows * b.up.rows, g_.clamp, st);
-            bk::native_mxfp8_mmvq(b.down.w, w.xq, w.upd, (int) b.down.K, (int) b.down.rows, rows, st);
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
             const auto [pfp, pfb] = next_pf(bi + 1);
-            tp_ar_stream_step(w.streams, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows,
-                              E, sync, st, pfp, pfb);
+            const void* hq = up_relu2_q8(b.up, w, rows, g_.clamp, st);
+            const bool pushed = tp_ar_d3_ok(rows, E, nrd, nn, sync) &&
+                                bk::native_mxfp8_mmvq_tp_push(b.down.w, hq, reinterpret_cast<uint16_t*>(w.upd),
+                                                              (int) b.down.K, (int) b.down.rows, rows, sync, st);
+            if (!pushed) bk::native_mxfp8_mmvq(b.down.w, hq, w.upd, (int) b.down.K, (int) b.down.rows, rows, st);
+            ar(pushed, false, b.ffn.write, b.ffn.retain, nrd, nn, pfp, pfb);
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -668,21 +712,27 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             cudaEventRecord(join_ev, side);
         }
 
-        if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
-        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+        // the mixer's reads after its all-reduce: the next block's, or (MoE) the shared expert's
+        const StreamRead ffn_rd{b.ffn.read, b.ffn_norm, w.xf, w.xq};
+        StreamRead nrd[2];
+        const int nn = b.moe.layer < 0 ? block_reads(bi + 1, nrd) : 0;
+        const StreamRead* ard = b.moe.layer < 0 ? nrd : &ffn_rd;
+        const int an = b.moe.layer < 0 ? nn : 1;
+        bool pushed = false;
+        {
+            const D3Scope d3(tp_ar_d3_ok(rows, E, ard, an, sync) ? &sync : nullptr);
+            if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
+            else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+            pushed = d3.pushed();
+        }
 
         if (b.moe.layer < 0) {
-            StreamRead nrd[2];
-            const int nn = block_reads(bi + 1, nrd);
             const auto [pfp, pfb] = next_pf(bi + 1);
-            tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nrd, nn, eps, rows,
-                              E, sync, st, pfp, pfb);
+            ar(pushed, false, b.attn.write, b.attn.retain, nrd, nn, pfp, pfb);
             continue;
         }
-        const StreamRead ffn_rd{b.ffn.read, b.ffn_norm, w.xf, w.xq};
         const size_t sh_pf_b = l2_pf ? (size_t) b.moe.sh_up.rows * (size_t) (b.moe.sh_up.K / 128) * 132 : 0;
-        tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &ffn_rd, 1, eps, rows,
-                          E, sync, st, l2_pf ? b.moe.sh_up.w : nullptr, sh_pf_b);
+        ar(pushed, false, b.attn.write, b.attn.retain, &ffn_rd, 1, l2_pf ? b.moe.sh_up.w : nullptr, sh_pf_b);
         shared_expert_tp2(rank, w, b.moe, w.xf, rows, w.upd, true);
         cudaStreamWaitEvent(st, join_ev, 0);
         // Fused CPU doorbell wait + host-row merge + latent combine + P2P all-reduce + RMSNorm -> w.latn [rows][LT]
@@ -694,12 +744,16 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                                        db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows, db.bell,
                                        db.seq, sync, st, l2_pf ? b.moe.lat_up.w : nullptr, lu_pf_b);
         // K-split lat_up [E][LT/2] reading half of w.latn (stride LT), fused with sh_down + AR + next stream_step!
-        bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
-        StreamRead nrd[2];
-        const int nn = block_reads(bi + 1, nrd);
+        // D3: lat_up + w.upd pushed as the BF16 wire from the GEMV (its BF16 partial in w.routed)
+        const int fn = block_reads(bi + 1, nrd);
         const auto [pfp, pfb] = next_pf(bi + 1);
-        tp_ar_stream_step(w.streams, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows, E,
-                          sync, st, pfp, pfb);
+        const bool fpushed = tp_ar_d3_ok(rows, E, nrd, fn, sync) &&
+                             bk::bf16_gemv_fp32_mmvf_add_tp_push(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.upd,
+                                                                 reinterpret_cast<uint16_t*>(w.routed), half_lt, E,
+                                                                 rows, sync, st);
+        if (!fpushed)
+            bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
+        ar(fpushed, true, b.ffn.write, b.ffn.retain, nrd, fn, pfp, pfb);
     }
 
     if (only_block >= 0) return;
