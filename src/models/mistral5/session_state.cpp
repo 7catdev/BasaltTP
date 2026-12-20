@@ -176,15 +176,17 @@ void Session::kv_room_take() {
         m_.tp_worker().run_pair(
             [&] { const core::OnDevice on(m_.device(0)); cudaDeviceSynchronize(); },
             [&] { cudaDeviceSynchronize(); });
+        const uint64_t before = ex->gpu_bytes(-1);
         std::string r, e;
         if (!ex->reclaim(m_.tp_worker(), r, true)) {
             basalt::log::warn("basalt mistral5", "TP=2 VRAM expert tier stays closed: %s", r.c_str());
-        } else if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), e)) {
-            basalt::log::warn("basalt mistral5", "TP=2 expert tables after reclaim: %s", e.c_str());
-        } else {
-            m_.tp_worker().run_pair(
-                [&] { const core::OnDevice on(m_.device(0)); cudaStreamSynchronize(stream_); },
-                [&] { cudaStreamSynchronize(r1_.stream); });
+        } else if (ex->gpu_bytes(-1) != before) {
+            if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), e))
+                basalt::log::warn("basalt mistral5", "TP=2 expert tables after reclaim: %s", e.c_str());
+            else
+                m_.tp_worker().run_pair(
+                    [&] { const core::OnDevice on(m_.device(0)); cudaStreamSynchronize(stream_); },
+                    [&] { cudaStreamSynchronize(r1_.stream); });
         }
         return;
     }

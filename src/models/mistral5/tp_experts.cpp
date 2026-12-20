@@ -921,21 +921,20 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker) {
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
     p.settle(worker);
-    for (size_t idx = 0; idx < p.tab_n(); ++idx) {
+    for (size_t idx = 0; idx < p.tab_n(); ++idx)
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
             p.evicted[o].emplace_back((int) (idx / p.NE), (int) (idx % p.NE));
             p.evict((int) (idx / p.NE), (int) (idx % p.NE));
         }
-    }
-    for (int r = 0; r < 2; ++r)
-        if (p.cache[r].valid() && p.cache[r].segmented()) p.shrink_cache(r, 0, worker);
+    for (int r = 0; r < 2; ++r) if (p.cache[r].valid() && p.cache[r].segmented()) p.shrink_cache(r, 0, worker);
     p.dirty_mask = p.all_layers_mask(); ++p.gen;
 }
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     Impl& p = *impl_;
-    p.settle(worker); p.dirty_mask = p.all_layers_mask(); ++p.gen;
+    p.settle(worker);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
+    int64_t gained[2] = {0, 0};
     auto grow_r = [&](int r) {
         if (!p.cache[r].valid() || !p.cache[r].segmented()) return;
         const int64_t mapped = p.cache[r].mapped_bytes(), full = p.cache[r].full_bytes();
@@ -945,13 +944,16 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         const int64_t room = all ? lent : (fr[r] > p.floor_bytes ? (int64_t) (fr[r] - p.floor_bytes) : 0);
         std::string e;
         const bool ok = room <= 0 || p.cache[r].grow(all ? INT64_MAX : mapped + room, e);
+        gained[r] = p.cache[r].mapped_bytes() - mapped;
         p.shrunk[r] = p.cache[r].mapped_bytes() < full;
-        if (!ok || !all)
+        if (!ok || (gained[r] > 0 && !all))
             basalt::log::warn("basalt mistral5", "GPU %d expert tier takes back %.2f of %.2f GiB lent (%lld MiB free)%s%s",
-                              p.dev[r], (double) (p.cache[r].mapped_bytes() - mapped) / 1073741824.0,
-                              (double) lent / 1073741824.0, (long long) (fr[r] >> 20), ok ? "" : ": ", e.c_str());
+                              p.dev[r], (double) gained[r] / 1073741824.0, (double) lent / 1073741824.0,
+                              (long long) (fr[r] >> 20), ok ? "" : ": ", e.c_str());
     };
     worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });
+    if (gained[0] + gained[1] == 0) { if (!restore) { p.evicted[0].clear(); p.evicted[1].clear(); } return true; }
+    p.dirty_mask = p.all_layers_mask(); ++p.gen;
     if (restore) return p.refill(worker, err);
     p.evicted[0].clear(); p.evicted[1].clear();
     return true;
@@ -964,11 +966,11 @@ uint64_t TpExpertStore::closed_wanted(uint64_t free0, uint64_t free1) const {
     const Impl& p = *impl_;
     const uint64_t fr[2] = {free0, free1};
     uint64_t need = 0;
-    for (int r = 0; r < 2; ++r) {
-        if (!p.cache[r].valid() || !p.cache[r].segmented()) continue;
-        const int64_t gap = p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
-        if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r]) need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
-    }
+    for (int r = 0; r < 2; ++r)
+        if (p.cache[r].valid() && p.cache[r].segmented()) {
+            const int64_t gap = p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
+            if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r]) need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
+        }
     return need;
 }
 uint64_t TpExpertStore::generation() const { return impl_->gen; }
@@ -980,8 +982,7 @@ uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
 bool TpExpertStore::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);
     if (impl_->error.empty()) return false;
-    err = "mistral5: TP=2 experts: " + impl_->error;
-    return true;
+    err = "mistral5: TP=2 experts: " + impl_->error; return true;
 }
 int64_t TpExpertStore::gpu_slots(int rank) const { return rank < 0 ? gpu_slots(0) + gpu_slots(1) : impl_->cache[rank & 1].valid() ? impl_->cache[rank & 1].slots() : 0; }
 uint64_t TpExpertStore::gpu_bytes(int rank) const { return rank < 0 ? gpu_bytes(0) + gpu_bytes(1) : impl_->cache[rank & 1].valid() ? (uint64_t) impl_->cache[rank & 1].bytes() : 0; }
