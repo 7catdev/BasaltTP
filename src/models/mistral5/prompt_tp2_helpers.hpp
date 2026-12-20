@@ -50,6 +50,16 @@ inline bool pf_one_pass_route(bool dflt) {
     return dflt;
 }
 
+/// BASALT_M5_TP_PF_W4A4=1: the routed experts' W_up reads MXFP4 latent planes on the SM120 mxf4nvf4 W4A4 tensor cores
+/// (W_down stays W4A8). Opt-in: the latent is rounded to E2M1 instead of E4M3.
+inline bool pf_w4a4_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("BASALT_M5_TP_PF_W4A4");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
 inline void* stream_row_ptr(void* base, int64_t r0, int64_t E, bool bf16_streams) {
     const size_t off = (size_t) r0 * (size_t) kStreams * (size_t) E;
     return bf16_streams ? static_cast<void*>(static_cast<uint16_t*>(base) + off)
@@ -383,6 +393,41 @@ inline void route_pf(const Geometry& g, TpRankPf& p, const float* x, int rows, c
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
+/// The latent rows' planes the routed experts' W_up reads: MXFP4 (act_bytes_fp4) under pf_w4a4_env, else MXFP8.
+inline void quantize_lat_pf(const float* lat, int64_t rows, int64_t LT, void* dst, cudaStream_t st) {
+    if (pf_w4a4_env()) mx::quantize_tokens_fp4(lat, rows, LT, LT, dst, st);
+    else mx::quantize_tokens(lat, rows, LT, LT, dst, st);
+}
+
+/// expert_products (prompt.cpp) of `rows` rows on the latent planes quantize_lat_pf wrote; under pf_w4a4_env the same
+/// sort and products with W_up on the W4A4 kernel (act_fp4), W_down unchanged (W4A8 on the MXFP8 H planes).
+inline void expert_products_pf(const Geometry& g, const ExpertBufs& b, const void* const* up_ptrs,
+                               const void* const* dn_ptrs, const void* xq_lat, const int32_t* ids, int rows, float* out,
+                               cudaStream_t st, bool colmajor_down) {
+    const auto* up_blobs = reinterpret_cast<const unsigned long long*>(up_ptrs);
+    const auto* dn_blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs);
+    const int64_t max_pairs = (int64_t) rows * g.n_used;
+    if (!pf_w4a4_env()) {
+        expert_products(g, b, up_blobs, dn_blobs, xq_lat, rows, ids, rows, max_pairs, out, st, colmajor_down);
+        return;
+    }
+    const int NE = g.n_expert;
+    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+    mx::Product up;
+    up.blobs = up_blobs, up.w_rows = g.n_ff_exp, up.w_cols = g.n_latent, up.n = NE;
+    up.act = xq_lat, up.act_rows = rows, up.act_fp4 = true, up.w_mxfp4 = true;
+    up.bounds = b.bounds, up.blk_off = b.blk, up.blocks = mx::max_blocks_w4(max_pairs, NE), up.ids = b.tok;
+    up.relu2_act = b.xq_h, up.relu2_rows = max_pairs, up.relu2_cap = g.clamp;
+    mx::run(up, st);
+    mx::Product dn = up;
+    dn.relu2_act = nullptr, dn.act_fp4 = false;
+    dn.blobs = dn_blobs, dn.w_rows = g.n_latent, dn.w_cols = g.n_ff_exp;
+    dn.act = b.xq_h, dn.act_rows = max_pairs, dn.ids = nullptr, dn.dst_ids = b.dst;
+    dn.dst = out, dn.ld_dst = g.n_latent, dn.colmajor_w4 = colmajor_down;
+    mx::run(dn, st);
+}
+
 inline void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
     if (!p.staging) return;
     const int b = l & 1;
@@ -414,6 +459,56 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
     cudaEventRecord(p.done[0], st);
     cudaEventRecord(p.done[1], st);
     for (int l = 0; l < std::min(2, m.local_geo().n_moe); ++l) issue_rank_pf(m, p, l);
+}
+
+// The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
+// warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
+// rows), the sampled top-k (>= 16 rows of >= 16K keys), the chunked top-k with its one- and two-level merges and its
+// over-8K-key chunks (a tail group of few rows over >= 32K keys), and the attention of 32 rows of top_k keys. A module
+// first loaded there stalls the context until the cold-expert H2D in flight drains (34.8 ms on pp16384's first SDSA).
+inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t* scratch, size_t cap, cudaStream_t st) {
+    const Geometry& g = m.local_geo();
+    const int H = g.idx_heads, TK = g.top_k, SR = 1024, AR = 32;
+    const int64_t KB = 16384, ld_q = b.sdsa.qkv.rows, qd = (int64_t) g.n_head * g.head_dim;
+    int dev = 0, sms = 1;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+        (void) cudaGetLastError();
+    const int few = std::clamp(sms / 3, 1, 64);   // sms / few >= 3 chunks of over 8K keys each at 64K keys
+    size_t cur = 0;
+    auto take = [&](size_t bytes) {
+        uint8_t* q = scratch + cur;
+        cur += align256(bytes);
+        return q;
+    };
+    float* scores = reinterpret_cast<float*>(take((size_t) SR * KB * 4));   // 64 MiB, then every top-k's scores
+    float* qf = reinterpret_cast<float*>(take((size_t) SR * H * g.idx_dim * 4));
+    float* qw = reinterpret_cast<float*>(take((size_t) SR * H * 4));
+    int32_t* pos = reinterpret_cast<int32_t*>(take((size_t) (SR + 128) * 4));
+    int32_t* sel = reinterpret_cast<int32_t*>(take((size_t) std::max(AR, few) * TK * 4));
+    float* q = reinterpret_cast<float*>(take((size_t) AR * ld_q * 4));
+    float* att = reinterpret_cast<float*>(take((size_t) AR * qd * 4));
+    uint8_t* kv = take((size_t) KB * kv_row_bytes(m.kv_fmt()));
+    uint8_t* idx = take((size_t) KB * kIdxRowBytes);
+    void* tscr = take(std::max({idx_topk_scratch_bytes(1, TK, 4 * KB), idx_topk_scratch_bytes(1, TK, 8 * KB),
+                                idx_topk_scratch_bytes(few, TK, 4 * KB)}));
+    if (cur > cap || TK >= KB) return;
+    // pos: [0, SR) the last of 16K keys, [SR, SR + 64) of 64K, SR + 64 of 128K.
+    std::vector<int32_t> pos_h((size_t) SR + 128, (int32_t) KB - 1);
+    std::fill(pos_h.begin() + SR, pos_h.begin() + SR + 64, (int32_t) (4 * KB - 1));
+    pos_h[(size_t) SR + 64] = (int32_t) (8 * KB - 1);
+    cudaMemsetAsync(scratch, 0, cur, st);
+    cudaMemcpyAsync(pos, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice, st);
+    const SdsaCache sc{kv, idx, m.kv_fmt(), 0};
+    idx_scores(qf, qw, pos, SR, H, TK, sc, KB, scores, KB, st);
+    idx_scores(qf, qw, pos, 1, H, TK, sc, KB, scores, KB, st);
+    cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
+    idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
+    idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);
+    idx_topk(scores, 8 * KB, pos + SR + 64, 1, TK, 8 * KB, sel, tscr, st);
+    idx_topk(scores, 4 * KB, pos + SR, few, TK, 4 * KB, sel, tscr, st);
+    cudaMemsetAsync(sel, 0, (size_t) AR * TK * 4, st);   // every selected key in the 16K-row cache
+    sdsa_attend_rows(q, ld_q, pos, sel, AR, g.n_head, TK, 0.0625f, sc, att, st);
+    cudaStreamSynchronize(st);   // pos_h stays alive until its copy has landed
 }
 
 // Warm ALL prefill CUDA kernels & cuBLAS on a tiny temporary 256-row arena (freed immediately) so Rep 1 hits
@@ -541,11 +636,10 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
     cudaMemsetAsync(w.ids, 0xff, (size_t) W * g.n_used * 4, st);
     cudaMemsetAsync(tmp.pf_mask, 0, (size_t) g.n_expert, st);
     split_peer_ids(w.ids, tmp.pf_mask, tmp.ids_skip, tmp.ids_mine, g.n_used, st);
-    mx::quantize_tokens(w.lat, W, g.n_latent, g.n_latent, tmp.xq_lat, st);
+    // The production latent quantize and products (W_up on W4A4 under BASALT_M5_TP_PF_W4A4=1).
+    quantize_lat_pf(w.lat, W, g.n_latent, tmp.xq_lat, st);
     const bool colmajor_dn = m.tp_experts() && m.tp_experts()->sparse_down();
-    expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
-                    reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
-                    (int64_t) W * g.n_used, w.ex_rows, st, colmajor_dn);
+    expert_products_pf(g, tmp.eb, tmp.up_ptrs, tmp.dn_ptrs, tmp.xq_lat, w.ids, W, w.ex_rows, st, colmajor_dn);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);
@@ -580,6 +674,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
             for (int nr : {14856, 16384})
                 gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, nr, out_big,
                            b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
+        if (b_sdsa) warm_sdsa_pf(m, *b_sdsa, scratch, 208 * kMiB, st);
         cudaStreamSynchronize(st);
         cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
         tmp.blas_ws = nullptr;

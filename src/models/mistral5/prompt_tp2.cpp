@@ -402,9 +402,9 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     const char* res_mode = tp_->f32_ag ? "FP32" : (tp_->fp8_ag ? "FP8" : "BF16");
     const char* lat_mode = tp_->f32_ag ? "FP32" : "BF16";
     basalt::log::info("basalt mistral5",
-                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=%s, route=%s, sp=%s)",
-                      rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode,
-                      bf16_st ? "BF16" : "FP32", tp_->one_pass_route ? "1pass" : "2pass", sp ? "on" : "off");
+                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=%s, route=%s, sp=%s, w_up=%s)",
+                      rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, bf16_st ? "BF16" : "FP32",
+                      tp_->one_pass_route ? "1pass" : "2pass", sp ? "on" : "off", pf_w4a4_env() ? "W4A4" : "W4A8");
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
@@ -653,13 +653,12 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                                  w.lat, st, did_rd ? p.xb : nullptr, one_pass_rt);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
                     }
-                    mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
+                    quantize_lat_pf(w.lat, nr, LT, p.xq_lat, st);
                     if (!defer_gdp_moe) {
                         if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
                         const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
-                        expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
-                                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
-                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st, colmajor_dn);
+                        expert_products_pf(g, p.eb, p.up_ptrs + (size_t) l * NE, p.dn_ptrs + (size_t) l * NE, p.xq_lat,
+                                           p.ids_mine, nr, w.ex_rows, st, colmajor_dn);
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
@@ -747,10 +746,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         ExpertBufs eb_gdp = p.eb;
                         eb_gdp.xq_h = p.gdp_xq_h;
                         const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
-                        expert_products(g, eb_gdp, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
-                                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
-                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, p.gdp_ex_rows, p.moe_st,
-                                        colmajor_dn);
+                        expert_products_pf(g, eb_gdp, p.up_ptrs + (size_t) l * NE, p.dn_ptrs + (size_t) l * NE,
+                                           p.xq_lat, p.ids_mine, nr, p.gdp_ex_rows, p.moe_st, colmajor_dn);
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], p.moe_st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);

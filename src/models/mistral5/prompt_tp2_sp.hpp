@@ -179,16 +179,20 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         ra.gate = bk::RouterGate::Sigmoid;
         route_pf(g, p, w.xr + r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
                  w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb + r0 * E, c.one_pass_rt);
-        // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
+        // The latent's MXFP8 (W4A4: MXFP4, half the code bytes) rows go to their place in the full [nr] planes (codes,
+        // then scales at scale_off(nr) / scale_off_fp4(nr)).
+        const bool fp4 = pf_w4a4_env();
+        const size_t cb = fp4 ? (size_t) LT / 2 : (size_t) LT;
         uint8_t* scr = reinterpret_cast<uint8_t*>(p.xb_slice);
-        mx::quantize_tokens(w.lat + r0 * LT, sn, LT, LT, scr, st);
+        quantize_lat_pf(w.lat + r0 * LT, sn, LT, scr, st);
         uint8_t* xl = static_cast<uint8_t*>(p.xq_lat);
         uint8_t* xl_q = static_cast<uint8_t*>(q.xq_lat);
-        const size_t c_off = (size_t) r0 * LT, s_off = mx::scale_off(nr, LT) + (size_t) r0 * (LT / 32);
-        cudaMemcpyAsync(xl + c_off, scr, (size_t) sn * LT, cudaMemcpyDeviceToDevice, st);
-        cudaMemcpyAsync(xl + s_off, scr + mx::scale_off(sn, LT), (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice,
-                        st);
-        add(xl_q + c_off, xl + c_off, (size_t) sn * LT);
+        const size_t c_off = (size_t) r0 * cb;
+        const size_t s_off = (fp4 ? mx::scale_off_fp4(nr, LT) : mx::scale_off(nr, LT)) + (size_t) r0 * (LT / 32);
+        const size_t scr_s = fp4 ? mx::scale_off_fp4(sn, LT) : mx::scale_off(sn, LT);
+        cudaMemcpyAsync(xl + c_off, scr, (size_t) sn * cb, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(xl + s_off, scr + scr_s, (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice, st);
+        add(xl_q + c_off, xl + c_off, (size_t) sn * cb);
         add(xl_q + s_off, xl + s_off, (size_t) sn * (LT / 32));
         add(q.w.ids + r0 * k, w.ids + r0 * k, (size_t) sn * k * 4);
         add(q.w.rw + r0 * k, w.rw + r0 * k, (size_t) sn * k * 4);
@@ -199,16 +203,15 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
 // After every own slice's push is queued (sl_push streams them to the peer): the next consumer's products that only
 // need own rows, so cs computes instead of idling in tp_sp_end. They write w.upd / w.proj, which no push of this
 // exchange touches (the peer gathers into planes, ab, kw, iq, latent, ids, rw, hn); w.upd's own rows were consumed by
-// the steps and its peer rows packed at begin, and route_pf's w.rlog (in w.proj) is dead after the posts.
+// the steps and its peer rows packed at begin, and route_pf's w.rlog (in w.proj) is dead after the posts. An expert
+// block's experts keep their H planes in dead_pool (sp_run_block), so its in-proj / qkv here survives them.
 inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
     if (nx.skip || nx.final) return;
     TpRankPf& p = c.p;
     Work& w = p.w;
     const int64_t E = c.m.local_geo().n_embd;
     const Mx8* in_w = nullptr;
-    if (nx.nb && nx.nb->b.kind == Kind::Gdp && (nx.nb->moe.layer < 0 || c.gdp_overlap)) in_w = &nx.nb->gdp.in;
-    // Not before an SDSA expert block: its experts use w.proj (p.eb.xq_h) before the qkv.
-    if (nx.nb && nx.nb->b.kind == Kind::Sdsa && nx.nb->moe.layer < 0) in_w = &nx.nb->sdsa.qkv;
+    if (nx.nb) in_w = nx.nb->b.kind == Kind::Gdp ? &nx.nb->gdp.in : &nx.nb->sdsa.qkv;
     if (!in_w && !nx.up) return;
     for (int s = c.plan.own_lo(c.rank); s < c.plan.own_hi(c.rank); ++s) {
         const int64_t r0 = c.plan.r0[s];
@@ -319,19 +322,24 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     auto experts = [&](const ExpertBufs& eb, float* out, cudaStream_t es) {
         const int l = b.moe.layer;
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
-        expert_products(g, eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
-                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
-                        p.ids_mine, nr, (int64_t) nr * k, out, es, colmajor_dn);
+        expert_products_pf(g, eb, p.up_ptrs + (size_t) l * NE, p.dn_ptrs + (size_t) l * NE, p.xq_lat, p.ids_mine,
+                           nr, out, es, colmajor_dn);
         if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
     };
     if (has_moe) {
-        // ids, rw and the latent's MXFP8 planes were gathered by the previous exchange.
+        // ids, rw and the latent's planes were gathered by the previous exchange.
         split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
         if (!defer_gdp_moe) {
-            experts(p.eb, w.ex_rows, st);
+            // H in dead_pool, not w.proj (p.eb.xq_h), which may hold sp_pre_next's own-slice in-proj / qkv. Nothing
+            // there is live at a block's start (xr, xb, xa, xln, p.xq were read by the posts, upd / routed by the
+            // write); the experts read p.xq_lat, ids_mine and the tables and write w.ex_rows, none in it, and the
+            // attention's scores / sel / top_scr (p.xq) and the latent's latn come after them on st.
+            ExpertBufs eb_dead = p.eb;
+            eb_dead.xq_h = p.gdp_xq_h;
+            experts(eb_dead, w.ex_rows, st);
             start_lat_ar(w.ex_rows);
         }
     }
