@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "basalt/log.hpp"
+#include "moe_mxfp4_w4a4.cuh"
 
 namespace basalt::prefill::mxfp8 {
 namespace {
@@ -644,6 +645,9 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
+size_t act_bytes_fp4(int64_t tokens, int64_t cols) {
+    return scale_off_fp4(tokens, cols) + (size_t) tokens * (size_t) (cols >> 5);
+}
 
 static void plan_blocks_for(const int32_t* bounds, int n, int32_t* blk_off, void* stream, const char* name,
                             int block_tokens) {
@@ -758,12 +762,41 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     ck("write_table");
 }
 
+void quantize_tokens_fp4(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* dst, void* stream) {
+    if (tokens <= 0) return;
+    if (cols % 64 != 0) {
+        basalt::log::error("basalt", "prefill mxfp8: quantize_tokens_fp4 cols %lld", (long long) cols);
+        std::exit(1);
+    }
+    const int nblk = (int) (cols >> 5);
+    const int warps = (nblk + 7) / 8;
+    const int threads = warps <= 8 ? warps * 32 : 256;
+    const dim3 grid((unsigned) tokens, (unsigned) (warps <= 8 ? 1 : (warps + 7) / 8));
+    auto* codes = static_cast<uint8_t*>(dst);
+    w4a4::quantize_mxfp4_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(
+        x, tokens, cols, ld, codes, codes + scale_off_fp4(tokens, cols));
+    ck("quantize_tokens_fp4");
+}
+
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
-    if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
+    if (p.w_rows % kBR != 0 || p.w_cols % (p.act_fp4 ? 64 : kBK) != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
         std::exit(1);
+    }
+    if (p.act_fp4) {
+        if (!p.w_mxfp4 || p.swiglu) {
+            basalt::log::error("basalt", "prefill mxfp8: act_fp4 takes w_mxfp4 and the plain product");
+            std::exit(1);
+        }
+        if (p.colmajor_w4 && (p.w_off % 16 != 0 ||
+            (!p.blobs && (p.stride % 16 != 0 || reinterpret_cast<uintptr_t>(p.base) % 16 != 0)))) {
+            basalt::log::error("basalt", "prefill mxfp8: column-major weights take 16-byte aligned matrices");
+            std::exit(1);
+        }
+        w4a4::run_w4a4(p, stream);
+        return;
     }
     static std::atomic<bool> raised[64];
     int dev = 0;
