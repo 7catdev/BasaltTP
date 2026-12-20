@@ -59,13 +59,24 @@ cudaError_t record(cudaEvent_t ev, cudaStream_t st) {
     cudaStreamIsCapturing(st, &cs);
     return cudaEventRecordWithFlags(ev, st, cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
 }
-// Asymmetric 9/16 (56.25%) hotness skew toward GPU 1: GPU 0 also serves CPU doorbell, logits gather, sampling, and
-// host sync (+210-237 us/cycle measured on symmetric 50/50). Set BASALT_M5_TP_SYM_SNAKE=1 for symmetric A/B.
+// Asymmetric hotness skew toward GPU 1: GPU 0 also serves the CPU doorbell and its merge, logits gather, sampling and
+// host sync (+210-237 us/cycle measured on symmetric 50/50; at 9/16 GPU 0 still ran ~6.9 us a MoE layer longer). The
+// 64 hottest ranks of a layer go 1 in BASALT_M5_TP_GPU1_HOT of 16 to GPU 1 (0..16, default 10; 9 is the old 0x55AD),
+// the tail 9/16 (0x55AD: GPU 1 at {0,2,3,5,7,8,10,12,14}). A card whose slots for the layer are full passes the
+// expert to the other (attach, refill), so neither card ever owns more than its slots. BASALT_M5_TP_SYM_SNAKE=1: 50/50.
 int snake(int rr) {
     static const bool sym = [] { const char* e = std::getenv("BASALT_M5_TP_SYM_SNAKE"); return e && e[0] == '1'; }();
     if (sym) return (rr % 4 == 0 || rr % 4 == 3) ? 1 : 0;
-    static constexpr uint16_t kMask = 0x55ADu;   // 9 bits set -> GPU 1 at {0,2,3,5,7,8,10,12,14}, GPU 0 at {1,4,6,9,11,13,15}
-    return (kMask >> (rr & 15)) & 1;
+    static constexpr uint16_t kTail = 0x55ADu;
+    static const uint16_t kHot = [] {
+        const char* e = std::getenv("BASALT_M5_TP_GPU1_HOT");
+        const int n = e && *e ? std::clamp(std::atoi(e), 0, 16) : 10;
+        if (n == 9) return kTail;
+        uint16_t m = 0;   // n of 16 spread evenly, rank 0 (the hottest) on GPU 1 when n > 0
+        for (int i = 0; i < 16; ++i) m |= (uint16_t) (((i * n) % 16 < n ? 1u : 0u) << i);
+        return m;
+    }();
+    return ((rr < 64 ? kHot : kTail) >> (rr & 15)) & 1;
 }
 }  // namespace
 
@@ -96,7 +107,7 @@ struct TpExpertStore::Impl {
     std::vector<std::pair<int, int>> evicted[2];   // (layer, expert) a lend took off each card
     std::vector<Copy> pending[2];
     // device tables (each rank's on its card; the ring table on dev0) and their pinned staging
-    unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring = nullptr, *h_ring = nullptr;
+    unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring[2] = {}, *h_ring = nullptr;   // d_ring: the same on both
     uint8_t *d_mask[2] = {}, *h_mask[2] = {};
     cudaEvent_t up_ev[2] = {};          // the last upload has read the staging
     cudaEvent_t copy_done_ev[2] = {};   // recorded on copy_st[r] after promotion H2D copies
@@ -147,8 +158,7 @@ struct TpExpertStore::Impl {
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
-            for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
-                            r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
+            for (void* d : {(void*) d_tab[r], (void*) d_mask[r], (void*) d_ring[r], r == 0 ? (void*) d_log : nullptr,
                             r == 0 ? (void*) seq : nullptr})
                 if (d) cudaFree(d);
             cache[r].close();
@@ -229,7 +239,7 @@ struct TpExpertStore::Impl {
             if (full) {
                 const size_t tb = full_n * sizeof(unsigned long long);
                 ok[r] = cuda_ok(cudaMemcpyAsync(d_tab[r], h_tab[r], tb, cudaMemcpyHostToDevice, st), "table", e[r]) &&
-                        (r != 0 || cuda_ok(cudaMemcpyAsync(d_ring, h_ring, tb, cudaMemcpyHostToDevice, st), "ring", e[r])) &&
+                        cuda_ok(cudaMemcpyAsync(d_ring[r], h_ring, tb, cudaMemcpyHostToDevice, st), "ring", e[r]) &&
                         cuda_ok(cudaMemcpyAsync(d_mask[r], h_mask[r], full_n, cudaMemcpyHostToDevice, st), "mask", e[r]);
             } else {
                 const size_t row_tb = (size_t) NE * sizeof(unsigned long long);
@@ -237,7 +247,7 @@ struct TpExpertStore::Impl {
                     if (((mask >> l) & 1ull) == 0) continue;
                     const size_t off = (size_t) l * NE;
                     ok[r] = cuda_ok(cudaMemcpyAsync(d_tab[r] + off, h_tab[r] + off, row_tb, cudaMemcpyHostToDevice, st), "table", e[r]) &&
-                            (r != 0 || cuda_ok(cudaMemcpyAsync(d_ring + off, h_ring + off, row_tb, cudaMemcpyHostToDevice, st), "ring", e[r])) &&
+                            cuda_ok(cudaMemcpyAsync(d_ring[r] + off, h_ring + off, row_tb, cudaMemcpyHostToDevice, st), "ring", e[r]) &&
                             cuda_ok(cudaMemcpyAsync(d_mask[r] + off, h_mask[r] + off, (size_t) NE, cudaMemcpyHostToDevice, st), "mask", e[r]);
                 }
             }
@@ -669,8 +679,7 @@ struct TpExpertStore::Impl {
             for (const Host& h : hosts)
                 ok[0] = ok[0] && cuda_ok(cudaHostAlloc(h.p, h.bytes, h.flags), "pinned staging", e[0]) &&
                         (!h.dev || cuda_ok(cudaHostGetDevicePointer(h.dev, *h.p, 0), "mapped staging", e[0]));
-            ok[0] = ok[0] && cuda_ok(cudaMalloc(&d_ring, tb), "ring table", e[0]) &&
-                    cuda_ok(cudaMalloc(&d_log, lb), "choice log", e[0]) && cuda_ok(cudaMemset(d_log, 0xff, lb), "choice log", e[0]) &&
+            ok[0] = ok[0] && cuda_ok(cudaMalloc(&d_log, lb), "choice log", e[0]) && cuda_ok(cudaMemset(d_log, 0xff, lb), "choice log", e[0]) &&
                     cuda_ok(cudaMalloc(&seq, sizeof(uint32_t)), "bell sequence", e[0]) &&
                     cuda_ok(cudaMemset(seq, 0, sizeof(uint32_t)), "bell sequence", e[0]);
             for (cudaEvent_t* ev : {&log_ev[0], &log_ev[1], &win_ev})
@@ -679,6 +688,7 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r)
             on_rank(r, worker, [&] {
                 ok[r] = ok[r] && cuda_ok(cudaMalloc(&d_tab[r], tb), "table", e[r]) &&
+                        cuda_ok(cudaMalloc(&d_ring[r], tb), "ring table", e[r]) &&
                         cuda_ok(cudaMalloc(&d_mask[r], tab_n()), "mask", e[r]) &&
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
@@ -808,7 +818,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
 }
 
 const unsigned long long* TpExpertStore::tab(int rank, int layer) const { return impl_->d_tab[rank & 1] + (size_t) layer * impl_->NE; }
-const unsigned long long* TpExpertStore::ring_tab_r0(int layer) const { return impl_->d_ring + (size_t) layer * impl_->NE; }
+const unsigned long long* TpExpertStore::ring_tab(int rank, int layer) const { return impl_->d_ring[rank & 1] + (size_t) layer * impl_->NE; }
 const uint8_t* TpExpertStore::own_mask(int rank, int layer) const { return impl_->d_mask[rank & 1] + (size_t) layer * impl_->NE; }
 const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
     const Impl& p = *impl_;
@@ -844,6 +854,10 @@ void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
 }
 
 TpExpertStore::DoorbellR0 TpExpertStore::doorbell_r0() const { return {impl_->out_dev, impl_->bell_dev, impl_->seq}; }
+TpExpertStore::RingR0 TpExpertStore::ring_args_r0(int l) const {
+    const Impl& p = *impl_;
+    return {p.x_dev, p.ids_dev, p.bell_dev, p.seq, p.d_log + (size_t) l * p.pairs};
+}
 
 void TpExpertStore::merge_r0(int l, int rows, const int32_t* ids, float* out, cudaStream_t st0, const void* warm, size_t warm_bytes) {
     Impl& p = *impl_;
