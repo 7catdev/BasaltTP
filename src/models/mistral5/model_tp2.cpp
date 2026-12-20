@@ -622,7 +622,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         kreads.push_back({t->offset, j.stage_off, t->bytes});
     };
 
-    if (!mx8_rows_tp2("output", V, E, {V}, reads, file, head_[0], head_[1], err) ||
+    // bk::tp_head_striped(V): 128-row blocks alternate between the cards (sections of 256 rows, 128 to each)
+    if (!mx8_rows_tp2("output", V, E, std::vector<int64_t>(V % 256 ? 1 : V / 256, V % 256 ? V : 256), reads, file,
+                      head_[0], head_[1], err) ||
         !small_rep_tp2("output_norm", (uint64_t) E, reads, file, output_norm_[0], output_norm_[1], err) ||
         !small_rep_tp2("readout", kStreams, reads, file, readout_[0], readout_[1], err))
         return fail(err);
@@ -785,7 +787,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t slot_fixed = slot_bytes(local_geo_, mtp_, /*skip_logits=*/true, /*with_graphs=*/false);
     kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
     kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) kRows * (uint64_t) V * 4;
+    const uint64_t logits_r0 = (uint64_t) kRows * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
     const uint64_t logits_r1 = (uint64_t) kRows * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, want, /*need_lp=*/true, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, want, /*need_lp=*/false, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
@@ -893,17 +895,12 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
         const int64_t rb = (int64_t) mx8_bytes(1, pack_.geo.n_embd);
         if (tp_link_ == bk::TpLink::P2P) {
             bool g0 = false, g1 = false;
-            tp_worker_->run_pair(
-                [&] {
-                    gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dmap_[0], dhead_[0].rows,
-                                    const_cast<uint8_t*>(dhead_[0].w), nullptr);
-                    g0 = cudaDeviceSynchronize() == cudaSuccess;
-                },
-                [&] {
-                    gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dmap_[1], dhead_[1].rows,
-                                    const_cast<uint8_t*>(dhead_[1].w), nullptr);
-                    g1 = cudaDeviceSynchronize() == cudaSuccess;
-                });
+            auto gather = [&](int r, bool& ok) {
+                gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dmap_[r], dhead_[r].rows,
+                                const_cast<uint8_t*>(dhead_[r].w), nullptr, bk::tp_head_striped(pack_.geo.n_vocab));
+                ok = cudaDeviceSynchronize() == cudaSuccess;
+            };
+            tp_worker_->run_pair([&] { gather(0, g0); }, [&] { gather(1, g1); });
             if (!g0 || !g1) return {model::Status::Error, "mistral5: TP=2 sharded draft head gather failed"};
         } else {
             const int64_t n0 = dhead_[0].rows, n1 = dhead_[1].rows, n = n0 + n1;
@@ -972,7 +969,7 @@ void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick
             const cudaStream_t s = stream_[1];
             cudaMemcpyAsync(dctx_ids_[1] + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
             gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dctx_ids_[1] + off, k,
-                            const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, s);
+                            const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, s, bk::tp_head_striped(pack_.geo.n_vocab));
             bk::mx_screen_pack_rows(dhead_[1].w, (int) pack_.geo.n_embd, dhead_[1].rows, local_at, k, head_screen_[1], s);
             cudaMemcpyAsync(dmap_[1] + local_at, dctx_ids_[1] + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
         });

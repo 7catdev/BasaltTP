@@ -195,23 +195,37 @@ namespace detail {
 bool tp_dma_rendezvous(const TpSync& sync, int which, uint64_t ep) noexcept;
 }  // namespace detail
 
+/// Striped 128-row head shards: each 256 vocabulary ids split 128 / 128, ids [256 b, 256 b + 128) on rank 0 and
+/// [256 b + 128, 256 b + 256) on rank 1, so both cards hold the same mix of a tokenizer's frequent and rare ids. Rank r's
+/// local row l is id ((l >> 7) << 8) | (r << 7) | (l & 127). Used when n_vocab % 256 == 0 (else contiguous halves).
+inline constexpr bool tp_head_striped(int64_t n_vocab) { return n_vocab > 0 && n_vocab % 256 == 0; }
+inline constexpr int64_t tp_head_stripe_id(int rank, int64_t local) { return ((local >> 7) << 8) | ((int64_t) rank << 7) | (local & 127); }
+inline constexpr int tp_head_stripe_rank(int64_t id) { return (int) ((id >> 7) & 1); }
+inline constexpr int64_t tp_head_stripe_local(int64_t id) { return ((id >> 8) << 7) | (id & 127); }
+
 /// Rank 1 pushes [T x r1] FP32 logits into Rank 0's peer_logits_dst[t * ld_dst + 0..r1-1] and signals peer_head_sig.
-/// r1 and ld_dst must be divisible by 4.
+/// r1 and ld_dst must be divisible by 4. `striped_128`: peer_logits_dst is the global rows' base and each local column
+/// lands at its striped id (tp_head_stripe_id(1, c)).
 void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int r1, int ld_dst,
-                        const TpSync& sync, void* stream);
+                        const TpSync& sync, void* stream, bool striped_128 = false);
 
 /// Rank 0 waits for Rank 1's tp_push_logits_f32 completion signal.
 void tp_wait_logits(const TpSync& sync, void* stream);
 
 /// Rank 1 distributed LM head push: *keep_d == 1 pushes 64-byte/row greedy argmax, 2..64 pushes per-slice top-k,
-/// 0 pushes full [T x r1] logits. Requires T <= TpSync::kHeadMaxT and r0, r1, ld_dst divisible by 4.
+/// 0 pushes full [T x r1] logits. Requires T <= TpSync::kHeadMaxT and r0, r1, ld_dst divisible by 4. `striped_128`
+/// (r0 == r1): candidates carry striped ids, and full logits go to their ids when peer_logits_dst is the global rows'
+/// base (ld_dst != r1, P2P) or stay in rank 1's order in a host staging of rows of r1 (ld_dst == r1).
 void tp_head_push(const float* local_y, float* peer_logits_dst, const int32_t* keep_d,
-                  int T, int r0, int r1, int ld_dst, const TpSync& sync, void* stream);
+                  int T, int r0, int r1, int ld_dst, const TpSync& sync, void* stream, bool striped_128 = false);
 
 /// Rank 0 distributed LM head merge/finish matching tp_head_push: computes m_out (greedy / full) or populates
 /// head_logits[r0..n_vocab) with -inf + Rank 1's top-k candidates (2..64). Requires T <= TpSync::kHeadMaxT. `r1_rows`:
-/// with the host link, the mapped rows [T][r1] rank 1 pushed full logits into (null over P2P).
+/// with the host link, the mapped rows [T][r1] rank 1 pushed full logits into (null over P2P). `striped_128` with
+/// `r0_rows`: rank 0's logits are the contiguous [T][r0] r0_rows (not head_logits' first r0 columns); greedy and
+/// top-k pick by striped ids, and full / top-k writes put r0_rows' stripes at their ids in head_logits.
 void tp_head_finish(float* head_logits, int32_t* m_out, const float* r1_rows, const int32_t* keep_d,
-                    int T, int r0, int n_vocab, const TpSync& sync, void* stream);
+                    int T, int r0, int n_vocab, const TpSync& sync, void* stream, bool striped_128 = false,
+                    const float* r0_rows = nullptr);
 
 }  // namespace basalt::kernels

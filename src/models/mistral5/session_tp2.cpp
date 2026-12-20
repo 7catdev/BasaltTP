@@ -129,7 +129,9 @@ bool Session::init_tp2(std::string& err) {
     bool ok0 = true;
     const size_t vhs = (m_.vproxy(0) && m_.vproxy(1)) ? bk::mx_vhead_scratch_bytes() : 0;
     logits_ = (float*) alloc((size_t) kRows * (size_t) g_.n_vocab * sizeof(float), ok0);
+    if (bk::tp_head_striped(g_.n_vocab)) r0_logits_ = (float*) alloc((size_t) kRows * (size_t) m_.head(0).rows * 4, ok0);
     keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
+    div_d_[0] = (int32_t*) alloc(4 * sizeof(int32_t), ok0);
     if (vhs > 0) {
         vhead_scr_[0] = alloc(vhs, ok0);
         ok0 = ok0 && cudaMemset(vhead_scr_[0], 0, vhs) == cudaSuccess;
@@ -148,6 +150,7 @@ bool Session::init_tp2(std::string& err) {
         bool mem_ok = true;
         r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) kRows * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
         keep_d_[1] = (int32_t*) core::device_take(r1_.bufs, sizeof(int32_t), mem_ok);
+        div_d_[1] = (int32_t*) core::device_take(r1_.bufs, 4 * sizeof(int32_t), mem_ok);
         if (vhs > 0) {
             vhead_scr_[1] = core::device_take(r1_.bufs, vhs, mem_ok);
             mem_ok = mem_ok && cudaMemset(vhead_scr_[1], 0, vhs) == cudaSuccess;
@@ -160,7 +163,7 @@ bool Session::init_tp2(std::string& err) {
 
     // Audit M3: ALL shared host staging buffers use cudaHostAllocPortable.
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + kStage * 4 * kRows) * 4, cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) (kStage * 2 * kRows + 36 + kStage * 4 * kRows + 4) * 4, cudaHostAllocPortable) != cudaSuccess) {
         err = "cannot pin TP=2 portable staging";
         return false;
     }
@@ -170,6 +173,7 @@ bool Session::init_tp2(std::string& err) {
     static_assert(kStage <= 4, "keep_h_ staging slots");
     keep_h_ = pick_h_ + 32;
     mtp_io_h_ = keep_h_ + 4;
+    div_h_ = mtp_io_h_ + (size_t) kStage * 4 * kRows;
     *keep_h_ = 0;
 
     if (mtp) {
@@ -221,6 +225,7 @@ void Session::destroy_tp2() {
             r1_.graphs.clear();
             r1_.ds.graphs.clear();
             r1_.settle_graphs.clear();
+            r1_.div_graphs.clear();
             for (void* p : r1_.bufs) cudaFree(p);
             r1_.bufs.clear();
         });
@@ -233,6 +238,7 @@ void Session::destroy_tp2() {
     graphs_.clear();
     ds_.graphs.clear();
     settle_graphs_.clear();
+    div_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -317,12 +323,13 @@ void Session::kv_trim_tp2(int64_t positions) {
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
         [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
     backed_ = positions;
+    div_win_ = div_ready_ = false, mtp_exact_ = -1;
     if (positions == 0) stale_ = false;
 }
 
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
-        win_rows_ = 0; mtp_next_ = 0;
+        win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
         m_.tp_worker().run_pair(
             [&] { cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_); cudaMemsetAsync(gconv_, 0, conv_b, stream_); },
@@ -344,13 +351,19 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     }
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
+    div_ready_ = false;
     m_.tp_experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;
-    const int m = (m_.mtp(0) && from < to) ? (int) (to - from) : 0;
+    // draft-in-verify: the window's MTP rows are in the cache for the kept rows when every kept row but the last picked
+    // the next row's token (then the MTP history is done; the last row's pick must be the next anchor, draft_begin_tp2)
+    bool div_ok = div_win_ && m_.mtp(0) && (int) div_pick_.size() >= n;
+    for (int i = 0; div_ok && i + 1 < n; ++i) div_ok = div_pick_[(size_t) i] == win_tok_[(size_t) i + 1];
+    div_win_ = false;
+    const int m = (m_.mtp(0) && from < to && !div_ok) ? (int) (to - from) : 0;
     const bool starts_hlast = (m > 0 && from == win_pos_ - 1);
 
     // Merge ALL m MTP history rows (h_last + tap[0..m-2]) into ONE contiguous staging slot & ONE mtp_history_tp2 call!
@@ -469,6 +482,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;
+    if (div_ok && n - 1 == div_a_) div_ready_ = true, div_pos_ = pos, div_anchor_ = div_pick_[(size_t) n - 1];
     win_pos_ = pos;
     win_rows_ = 0;
     return true;
@@ -705,24 +719,29 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::tp_allmax_f32(bk::mx_vhead_cutoffs(vhead_scr_[rank]), head, sync, st);
             bk::mx_vhead_rescore(m_.head(rank).w, w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld);
         };
+        // striped (r0_logits_): rank 0's rows go to its own buffer, and the finish puts them at their ids in logits_
+        const bool hs = r0_logits_ != nullptr;
         if (rank == 0) {
-            if (use_vhead) vhead(logits_, r0, V);
+            if (use_vhead) vhead(hs ? r0_logits_ : logits_, r0, hs ? 0 : V);
+            else if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w.xq, r0_logits_, E, r0, head, st);
             else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
-            bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st);
+            bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st, hs, r0_logits_);
         } else {
             if (use_vhead) vhead(r1_.logits, r1, 0);
             else
                 bk::native_mxfp8_mmvq(m_.head(1).w, w.xq, r1_.logits, E, r1, head, st);
-            float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (logits_ + r0) : r1_logits_dev1_;
+            float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
             const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
-            bk::tp_head_push(r1_.logits, peer_dst, keep_d_[1], head, r0, r1, ld_dst, sync, st);
+            bk::tp_head_push(r1_.logits, peer_dst, keep_d_[1], head, r0, r1, ld_dst, sync, st, hs);
         }
     }
 }
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits) {
+                          bool exact_logits, bool div) {
     TpExpertStore* ex = m_.tp_experts();
+    div_win_ = div_ready_ = false;
+    div = div && head == rows && div_fits(rows);
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
 
     const int slot = (int) (stage_n_ % kStage);
@@ -744,8 +763,8 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
                            vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
                            bk::mx_vhead_supported(g_.n_embd, (int) m_.head(1).rows, head);
-    const uint64_t key =
-        ((uint64_t) keys << 16) | ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
+                         ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
     // Eagerly capture decode windows (head > 0) so struct/conv never run uncaptured when keys buckets advance;
     // keep one-shot direct skip only for prefill tail windows (head == 0) after lazy modules are warmed.
@@ -760,11 +779,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         if (graphs_.size() >= 8) {
             bool pruned = false;
             for (auto it = graphs_.begin(); it != graphs_.end();)
-                if ((it->first >> 16) != (uint64_t) keys) { it = graphs_.erase(it); pruned = true; } else ++it;
+                if ((it->first >> 17) != (uint64_t) keys) { it = graphs_.erase(it); pruned = true; } else ++it;
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = r1_.graphs.begin(); it != r1_.graphs.end();)
-                        if ((it->first >> 16) != (uint64_t) keys) it = r1_.graphs.erase(it); else ++it;
+                        if ((it->first >> 17) != (uint64_t) keys) it = r1_.graphs.erase(it); else ++it;
                 });
         }
         auto try_cap = [&](core::CapturedGraph& gr0, core::CapturedGraph& gr1, bool& cap0, bool& cap1, std::string& e0,
@@ -777,6 +796,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     if (!gr.begin(st, er)) return false;
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                     body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
+                    if (div) div_rows_tp2(rank, w, rows, keys);
                     return gr.end(st, er);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
@@ -828,6 +848,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             } else {
                 embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
+                if (div) div_rows_tp2(rank, w, rows, keys);
             }
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
@@ -861,7 +882,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
 bool Session::ensure_full_logits_tp2(std::string& err) {
     if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
     const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
-    const bool recompute = !head_exact_;
+    const bool recompute = !head_exact_, hs = r0_logits_ != nullptr;
     const int row_off = std::max(0, win_rows_ - T);
     bool ok0 = false, ok1 = false;
     m_.tp_worker().run_pair(
@@ -869,12 +890,21 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
             if (!m_.tp_gate().arrive(0)) return;
             if (recompute) {
                 bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
-                bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
+                if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
+                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
             }
             bk::tp_wait_logits(m_.tp_dec(0), stream_);
-            if (m_.tp_link() == bk::TpLink::Host)
+            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in logits_
+            const size_t sb = 128 * 4;
+            if (m_.tp_link() == bk::TpLink::Host && hs)
+                cudaMemcpy2DAsync(logits_ + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
+                                  cudaMemcpyDeviceToDevice, stream_);
+            else if (m_.tp_link() == bk::TpLink::Host)
                 cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
                                   (size_t) r1 * 4, (size_t) T, cudaMemcpyDeviceToDevice, stream_);
+            if (hs)
+                cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
+                                  stream_);
             ok0 = cudaStreamSynchronize(stream_) == cudaSuccess;
         },
         [&] {
@@ -883,9 +913,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
                 bk::native_quantize_q8_1(r1_.tap + (size_t) row_off * E, r1_.w.xq, E, T, r1_.stream);
                 bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
             }
-            float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (logits_ + r0) : r1_logits_dev1_;
-            bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, m_.tp_link() == bk::TpLink::P2P ? V : r1,
-                                   m_.tp_dec(1), r1_.stream);
+            const bool p2p = m_.tp_link() == bk::TpLink::P2P;
+            float* peer_dst = p2p ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
+            bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, p2p ? V : r1, m_.tp_dec(1), r1_.stream, hs && p2p);
             ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess;
         });
     if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
