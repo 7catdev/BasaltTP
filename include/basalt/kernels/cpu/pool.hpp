@@ -137,6 +137,8 @@ public:
     /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
     static constexpr int kMaxGroups = 4;
+    /// Reserve the host core for the thread serving the doorbell and split workers by their L3 caches.
+    bool split_for_driver(std::thread& driver);
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
@@ -170,6 +172,9 @@ public:
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
+    /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
+    /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
+    bool idle_finish(const void* ctx);
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -296,7 +301,7 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

@@ -290,3 +290,113 @@ void bench_d3(cudaStream_t st0) {
         std::printf("  %4d x %4d: %6.2f | %6.2f  (%.3fx)\n", sh.first, sh.second, a, b, b / a);
     }
 }
+
+// The MoE block's router and latent projection (3072 x 512 BF16 gate, 768 x 3072 BF16 lat_down, sigmoid top-10) three
+// ways over the decode windows router_select_latent takes:
+//   A: bf16_gemv_fp32_mmvf_pair (router + lat_down) + router_select        (body_tp2 before)
+//   B: router_logits_3072 (1-4 rows) / router_logits_bf16 + router_select_latent   (body_tp2 now, the 1-GPU order)
+//   C: bf16_gemv_fp32_mmvf_multi (router) + router_select_latent           (A's bits, the choice fused with lat_down)
+// C must give A's logits, ids, weights and latent bit for bit; B the logits, ids and weights of router_logits_bf16 (and
+// of the FP32-gate router_logits) + router_select, and A's latent.
+struct RouterLatent {
+    static constexpr int kE = 512, kD = 3072, kL = 768, kK = 10, kMaxRows = 32;
+    DBuf<uint16_t> gate{0, (size_t) kE * kD}, lat{0, (size_t) kL * kD};
+    DBuf<float> gate_f{0, (size_t) kE * kD}, bias{0, kE}, x{0, (size_t) kMaxRows * kD};
+    bk::RouterArgs ra{kE, kD, kK, 2.5f, bk::RouterGate::Sigmoid, 0.f, {}};
+    explicit RouterLatent(Rng& g) {
+        std::vector<uint16_t> gb((size_t) kE * kD), lb((size_t) kL * kD);
+        for (auto& v : gb) v = bf16_rne(g.uni(-0.05f, 0.05f));
+        for (int e : {5, 120}) std::memcpy(&gb[(size_t) (e + 200) * kD], &gb[(size_t) e * kD], kD * 2);   // logit ties
+        for (auto& v : lb) v = bf16_rne(g.uni(-0.03f, 0.03f));
+        std::vector<float> gf(gb.size()), hb(kE), hx((size_t) kMaxRows * kD);
+        for (size_t i = 0; i < gb.size(); ++i) { const uint32_t u = (uint32_t) gb[i] << 16; std::memcpy(&gf[i], &u, 4); }
+        for (int e = 0; e < kE; ++e) hb[e] = g.uni(-0.02f, 0.02f);
+        for (int e : {5, 120}) hb[e] = hb[e + 200] = 0.5f;   // the biased ties inside the top 10
+        for (float& v : hx) v = g.uni(-1.f, 1.f);
+        gate.up(gb); lat.up(lb); gate_f.up(gf); bias.up(hb); x.up(hx);
+    }
+    void a(int rows, float* rlog, int32_t* ids, float* rw, float* y, cudaStream_t st) const {
+        bk::bf16_gemv_fp32_mmvf_pair(x.p, kD, gate.p, rlog, kE, kE, lat.p, y, kL, kL, kD, rows, st);
+        bk::router_select(rlog, bias.p, rows, ra, ids, rw, st);
+    }
+    void b(int rows, float* rlog, int32_t* ids, float* rw, float* y, cudaStream_t st) const {
+        if (rows <= 4) bk::router_logits_3072(x.p, gate.p, rows, rlog, st);
+        else bk::router_logits_bf16(x.p, gate.p, rows, ra, rlog, st);
+        bk::router_select_latent(rlog, bias.p, rows, ra.weight_scale, ids, rw, x.p, lat.p, y, st);
+    }
+    void c(int rows, float* rlog, int32_t* ids, float* rw, float* y, cudaStream_t st) const {
+        bk::bf16_gemv_fp32_mmvf_multi(x.p, kD, gate.p, rlog, kE, kD, kE, rows, st);
+        bk::router_select_latent(rlog, bias.p, rows, ra.weight_scale, ids, rw, x.p, lat.p, y, st);
+    }
+};
+
+struct RouteOut {
+    DBuf<float> rlog{0, (size_t) RouterLatent::kMaxRows * RouterLatent::kE},
+        rw{0, (size_t) RouterLatent::kMaxRows * RouterLatent::kK}, y{0, (size_t) RouterLatent::kMaxRows * RouterLatent::kL};
+    DBuf<int32_t> ids{0, (size_t) RouterLatent::kMaxRows * RouterLatent::kK};
+    void poison(cudaStream_t st) {   // every output must be written
+        CK(cudaMemsetAsync(rlog.p, 0xff, rlog.n * 4, st));
+        CK(cudaMemsetAsync(rw.p, 0xff, rw.n * 4, st));
+        CK(cudaMemsetAsync(y.p, 0xff, y.n * 4, st));
+        CK(cudaMemsetAsync(ids.p, 0xff, ids.n * 4, st));
+    }
+};
+
+template <class T>
+int diff_words(const DBuf<T>& p, const DBuf<T>& q, size_t n) {
+    const auto a = p.down(n), b = q.down(n);
+    int d = 0;
+    for (size_t i = 0; i < n; ++i) d += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
+    return d;
+}
+
+void test_router_latent(cudaStream_t st) {
+    using RL = RouterLatent;
+    Rng g{0x3072a1u};
+    const RL rl(g);
+    RouteOut oa, ob, oc, oref;
+    DBuf<float> rlog_f(0, (size_t) RL::kMaxRows * RL::kE);
+    CK(cudaSetDevice(0));
+    for (int rows : {1, 2, 3, 4, 6, 8, 12, 16, 32}) {
+        expect(bk::router_select_latent_rows(rows), "router_select_latent_rows(%d)", rows);
+        for (RouteOut* o : {&oa, &ob, &oc, &oref}) o->poison(st);
+        rl.a(rows, oa.rlog.p, oa.ids.p, oa.rw.p, oa.y.p, st);
+        rl.b(rows, ob.rlog.p, ob.ids.p, ob.rw.p, ob.y.p, st);
+        rl.c(rows, oc.rlog.p, oc.ids.p, oc.rw.p, oc.y.p, st);
+        bk::router_logits_bf16(rl.x.p, rl.gate.p, rows, rl.ra, oref.rlog.p, st);
+        bk::router_select(oref.rlog.p, rl.bias.p, rows, rl.ra, oref.ids.p, oref.rw.p, st);
+        bk::router_logits(rl.x.p, rl.gate_f.p, rows, rl.ra, rlog_f.p, st);
+        CK(cudaStreamSynchronize(st));
+        const size_t nl = (size_t) rows * RL::kE, nk = (size_t) rows * RL::kK, ny = (size_t) rows * RL::kL;
+        const int cl = diff_words(oc.rlog, oa.rlog, nl), ci = diff_words(oc.ids, oa.ids, nk),
+                  cw = diff_words(oc.rw, oa.rw, nk), cy = diff_words(oc.y, oa.y, ny);
+        expect(cl == 0 && ci == 0 && cw == 0 && cy == 0,
+               "router C (mmvf_multi + router_select_latent) rows=%d vs A (mmvf_pair + router_select): %d logits, %d ids, "
+               "%d weights, %d latent differ", rows, cl, ci, cw, cy);
+        const int bl = diff_words(ob.rlog, oref.rlog, nl), bi = diff_words(ob.ids, oref.ids, nk),
+                  bw = diff_words(ob.rw, oref.rw, nk), by = diff_words(ob.y, oa.y, ny), bf = diff_words(ob.rlog, rlog_f, nl);
+        expect(bl == 0 && bi == 0 && bw == 0 && by == 0 && bf == 0,
+               "router B (%s + router_select_latent) rows=%d vs router_logits_bf16 + router_select: %d logits (%d vs the "
+               "FP32 gate), %d ids, %d weights differ; latent vs A: %d differ", rows <= 4 ? "router_logits_3072" :
+               "router_logits_bf16", rows, bl, bf, bi, bw, by);
+        // B against A: the logits' order differs (router vs mmvf columns), so this is information, not a check
+        const int al = diff_words(ob.rlog, oa.rlog, nl), ai = diff_words(ob.ids, oa.ids, nk), aw = diff_words(ob.rw, oa.rw, nk);
+        std::printf("INFO router B vs A rows=%d: %d of %zu logits, %d of %zu ids, %d weights differ in bits\n", rows, al, nl,
+                    ai, nk, aw);
+    }
+}
+
+void bench_router_latent(cudaStream_t st0) {
+    using RL = RouterLatent;
+    Rng g{0xb3072u};
+    const RL rl(g);
+    RouteOut o;
+    std::printf("bench router + lat_down (us a call, a graph of %d, best of 5): A mmvf_pair + select | B router_3072 + "
+                "select_latent | C mmvf_multi + select_latent\n", kD3Calls);
+    for (int rows : {1, 2, 3, 4, 6, 8, 12, 16, 32}) {
+        const double a = d3_time(st0, [&](cudaStream_t st) { rl.a(rows, o.rlog.p, o.ids.p, o.rw.p, o.y.p, st); });
+        const double b = d3_time(st0, [&](cudaStream_t st) { rl.b(rows, o.rlog.p, o.ids.p, o.rw.p, o.y.p, st); });
+        const double c = d3_time(st0, [&](cudaStream_t st) { rl.c(rows, o.rlog.p, o.ids.p, o.rw.p, o.y.p, st); });
+        std::printf("  rows %2d: A %6.2f | B %6.2f (%.3fx) | C %6.2f (%.3fx)\n", rows, a, b, b / a, c, c / a);
+    }
+}

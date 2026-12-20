@@ -12,8 +12,12 @@ int SessionRuntime::init_before_input() {
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    // a session that verifies 32-row windows of copied drafts: its neural chain keeps the width it measured last
+    // within 1.5% (DraftPolicy::neural_rate)
+    constexpr int kWideVerifyRows = 32;
+    const bool wide = session().max_verify_window() >= kWideVerifyRows && session().copy_drafts();
+    policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, wide);
+    bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, wide);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);

@@ -374,6 +374,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
+        // the doorbell's thread on the host core, the workers split by their L3 caches (a 2-CCD part: each CCD's
+        // workers take their own share of an expert's rows)
+        if (!tier.peer() && tier.pool()->split_for_driver(p.server))
+            basalt::log::info("basalt mistral5", "expert workers grouped by %d L3 caches", tier.pool()->groups());
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
     }
