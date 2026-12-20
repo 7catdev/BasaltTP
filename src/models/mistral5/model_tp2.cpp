@@ -722,16 +722,21 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("TP=2 sharded draft head 2-bit screen out of VRAM");
     }
 
-    // #3508 sharded 50/50 2-bit verify-head proxy (120 MiB/card; disable via BASALT_M5_TP_NO_VHEAD=1 for A/B).
+    // Sharded 2-bit verify-head proxy (disable via BASALT_M5_TP_NO_VHEAD=1).
     const bool want_vhead =
         (!std::getenv("BASALT_M5_TP_NO_VHEAD") || std::getenv("BASALT_M5_TP_NO_VHEAD")[0] != '1') &&
-        bk::mx_vhead_supported((int) E, (int) head_[0].rows, kRows);
+        bk::mx_vhead_supported((int) E, (int) head_[0].rows, kRows) &&
+        bk::mx_vhead_supported((int) E, (int) head_[1].rows, kRows);
     if (want_vhead) {
         const size_t vb0 = bk::mx_vproxy_bytes((int) E, head_[0].rows);
         const size_t vb1 = bk::mx_vproxy_bytes((int) E, head_[1].rows);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(vb0, 0));
         vproxy_[1] = static_cast<uint8_t*>(device_buf(vb1, 1));
         if (!vproxy_[0] || !vproxy_[1]) {
+            if (vproxy_[0] && !dev_[0].empty() && dev_[0].back() == vproxy_[0]) { cudaFree(vproxy_[0]); dev_[0].pop_back(); }
+            if (vproxy_[1] && !dev_[1].empty() && dev_[1].back() == vproxy_[1]) {
+                tp_worker_->run([p = vproxy_[1]] { cudaFree(p); }); dev_[1].pop_back();
+            }
             vproxy_[0] = vproxy_[1] = nullptr;
             basalt::log::warn("basalt mistral5", "TP=2 mx_vhead proxy skipped (insufficient VRAM)");
         } else {

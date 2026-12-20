@@ -1,13 +1,13 @@
 // src/models/mistral5/kernels/gdp_scan_tc.cu - 2-Stage Chunk-16 BF16 Tensor-Core WY DeltaProduct prompt scan (sm_120a).
 //
 // Exact chunked WY reformulation for N=3 Householder steps/token, K=128, V=64, C=16 tokens/chunk (M=48 steps/chunk):
-//   Stage A (embarrassingly parallel over ALL (head, chunk) blocks on all 70 SMs):
+//   Stage A (parallel across all (head, chunk) blocks):
 //     - Loads Q[16][128], K[48][128], ab[16][4] from `conv`/`ab`, converts Q/K -> XOR-swizzled BF16.
 //     - Log-domain cumulative decays gamma_t = sum_{u<=t} log(g_u) with exact zero-count tracking.
 //     - Computes KK^T (48x48) and QK^T (16x48) via BF16 mma.m16n8k16 + ldmatrix.
 //     - Computes the EXACT full 48x48 unit lower-triangular inverse T^{-1} via:
-//         * Parallel exact (I+N)(I+N^2)(I+N^4)(I+N^8) on the 3 diagonal 16x16 blocks (N^16 === 0 identically).
-//         * Block Schur off-diagonal assembly: B10 = -L1 T10 L0, B21 = -L2 T21 L1, B20 = -L2 (T20 L0 + T21 B10).
+//         * Exact FP32 16-step forward substitution on the 3 diagonal 16x16 blocks.
+//         * Block Schur off-diagonal assembly: B10 = -L1 T10 L0, B21 = -L2 T21 L1, B20 = L2 P2 + B21 P0.
 //     - Writes packed (Q_b, K_b, T_inv, M_QK, meta) into a cached per-device workspace (zero cudaMalloc per call).
 //   Stage B (recurrent over chunks, 4 CTAs/head => 48 CTAs for 12 heads, ZERO KK^T/QK^T/inv/cvt inside the loop!):
 //     - Double-buffered hybrid producer (TMA K_b, Q_b, T_inv, M_QK + cp.async.cg V, meta).
@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -715,8 +716,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kSmemB = sizeof(StageBSmem);
     static_assert(kSmemB <= 101376, "StageBSmem exceeds SM120 dynamic SMEM limit");
-    static int set_smem[16][2] = {};
-    const int di = (dev >= 0 && dev < 16) ? dev : 0;
+    static std::atomic<int> set_smem[64][2];
     const int mi = (mode == 2) ? 1 : 0;
     const int64_t conv_cols = s.conv_cols();
     const int64_t out_cols = s.out_cols();
@@ -737,13 +737,14 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
         check_tc("gdp_scan_tc_stage_a");
 
         auto go = [&](auto kernel) {
-            if ((int) kSmemB > set_smem[di][mi]) {
+            const bool cached = dev >= 0 && dev < 64;
+            if (!cached || (int) kSmemB > set_smem[dev][mi].load(std::memory_order_acquire)) {
                 if (const cudaError_t e =
                         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
                     e != cudaSuccess)
                     throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") +
                                              cudaGetErrorString(e));
-                set_smem[di][mi] = (int) kSmemB;
+                if (cached) set_smem[dev][mi].store((int) kSmemB, std::memory_order_release);
             }
             const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
             bk::launch_pdl(kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in, state_out, sn,

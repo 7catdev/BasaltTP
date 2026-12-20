@@ -1,8 +1,8 @@
 // src/kernels/cuda/tp_allreduce_fp8.cu - block-scaled INT8 (Q8_0, BF16 scale) sliced 2-GPU P2P all-reduce for prefill.
 //
 // Each 32-element block along a row encodes as 32 signed INT8 codes (32 B) + 1 BF16 exact scale (2 B), cutting
-// P2P traffic by 1.88x relative to BF16 (1.0625 vs 2 B/elem) while preserving full 7-bit mantissa precision
-// (~45 dB SNR vs ~25 dB for FP8+UE8M0) and reusing the existing TpSync sliced receive buffers with zero extra VRAM.
+// P2P traffic relative to BF16 (1.0625 vs 2 B/elem) while preserving 7-bit mantissa precision and reusing the
+// existing TpSync sliced receive buffers with zero extra VRAM.
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 

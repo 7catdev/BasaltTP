@@ -295,7 +295,10 @@ inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const u
     const size_t smem = sp_smem_bytes((int) (L.n_ff / 32), CH);
     const dim3 grid((unsigned) (L.n_embd / (64 * CH)), gy);
     if (dep) {
-        if (!sp_opt_in<true, CH>(smem)) return;
+        if (!sp_opt_in<true, CH>(smem)) {
+            basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
+            std::exit(1);
+        }
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -309,7 +312,10 @@ inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const u
         (void) cudaLaunchKernelEx(&cfg, native_down_colmajor_sparse_kernel<true, CH>, grp_ptr, grp_start, n_groups, ent_dst,
                                   hq, act_mask, L, out);   // an error stays for the caller's check
     } else {
-        if (!sp_opt_in<false, CH>(smem)) return;
+        if (!sp_opt_in<false, CH>(smem)) {
+            basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
+            std::exit(1);
+        }
         native_down_colmajor_sparse_kernel<false, CH><<<grid, kSpWarps * 32, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq,
                                                                                act_mask, L, out);
     }

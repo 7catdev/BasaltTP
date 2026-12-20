@@ -19,7 +19,7 @@ constexpr int kTileGroups = 16;
 constexpr int kTileRowStride = kTileGroups * 17;   // 272 bytes (a multiple of 16)
 constexpr int kTileBytes = kTileRows * kTileRowStride;
 constexpr unsigned kThreads = 256;
-constexpr int kAutoSlotsCap = 32;   // the strided call's own scratch: at most this many W_down (53 MiB at 768 x 4096)
+constexpr int kAutoSlotsCap = 32;   // cap on the strided call's temporary scratch slots
 
 bool shape_ok(int64_t n_out, int64_t n_in) {
     return n_out > 0 && n_in > 0 && n_out % 64 == 0 && n_in % 32 == 0 && n_out <= INT_MAX && n_in <= INT_MAX;
@@ -164,8 +164,7 @@ cudaError_t unpermute_mxfp4_down_batch_inplace_gpu(uint8_t* down_base, size_t sl
     if (!down_base || !scratch_dev || n_experts < 0 || scratch_slots <= 0 || !shape_ok(n_embd, n_ff) ||
         (n_experts > 1 && slot_stride < db))
         return cudaErrorInvalidValue;
-    // every tile of up to scratch_slots experts at once into the scratch, then the rows back over them in one copy
-    // (a block an expert at a time, #3406's first form, ran a 768 x 4096 batch of 8 at a hundredth of the bandwidth)
+    // Unpermute up to scratch_slots experts in parallel into scratch, then copy all rows back in one 2D copy.
     const int n_groups = n_ff / 32;
     const unsigned gx = (unsigned) ((n_groups + kTileGroups - 1) / kTileGroups), gy = (unsigned) (n_embd / kTileRows);
     for (int b0 = 0; b0 < n_experts; b0 += scratch_slots) {

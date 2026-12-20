@@ -31,18 +31,27 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         if (m_.tp2()) {
-            const bool want_greedy_only =
-                want && !(last && r.logits) && draws_.bias() == nullptr &&
-                (r.history == nullptr || r.history_len == 0) &&
+            const bool no_modifiers =
+                draws_.bias() == nullptr &&
                 (r.sampling == nullptr ||
-                 ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f &&
-                  r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
-                  r.sampling->top_ids == nullptr &&
+                 (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
+                  r.sampling->top_ids == nullptr && !r.sampling->draw_drafts &&
                   (r.sampling->penalty_last_n == 0 ||
                    (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
                     r.sampling->penalty_present == 0.0f))));
+            const bool want_greedy_only =
+                want && !(last && r.logits) && no_modifiers &&
+                (r.history == nullptr || r.history_len == 0) &&
+                (r.sampling == nullptr ||
+                 ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
+            // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
+            // MMVQ whenever logits are returned, modifiers/masks/penalties/draw_drafts apply, or top_k is unbounded.
+            const bool vhead_safe =
+                want_greedy_only ||
+                (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
+                 r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
             const int keep_mode = want_greedy_only ? 1 : 0;
-            const bool exact_logits = (last && r.logits != nullptr);
+            const bool exact_logits = !vhead_safe;
             if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

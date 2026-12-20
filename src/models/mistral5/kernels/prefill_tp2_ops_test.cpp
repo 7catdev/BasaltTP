@@ -651,6 +651,39 @@ void test_gdp_scan_tc_tp2() {
                             srel <= 5e-3 && orel <= 5e-3;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
+            if (heads == 12 && rows == 100) {   // direct CPU FP64 reference check
+                std::vector<double> cs(h_st.begin(), h_st.end()), co(out_sz, 0.0);
+                const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols(), K = m5::kGdpK, V = m5::kGdpV;
+                const double qsc = 1.0 / std::sqrt((double) K);
+                for (int r = 0; r < rows; ++r) {
+                    const float* cr = h_conv.data() + (size_t) r * cols;
+                    for (int h = 0; h < heads; ++h) {
+                        double* sh = cs.data() + (size_t) h * V * K;
+                        const double g = h_ab[(size_t) r * ld_ab + h];
+                        for (int i = 0; i < V * K; ++i) sh[i] *= g;
+                        for (int j = 0; j < 3; ++j) {
+                            const double b = h_ab[(size_t) r * ld_ab + heads + h * 3 + j];
+                            const float *kj = cr + qc + ((size_t) h * 3 + j) * K, *vj = cr + qc + kc + ((size_t) h * 3 + j) * V;
+                            for (int v = 0; v < V; ++v) {
+                                double d = 0.0; for (int c = 0; c < K; ++c) d += sh[v * K + c] * (double) kj[c];
+                                const double u = b * ((double) vj[v] - d);
+                                for (int c = 0; c < K; ++c) sh[v * K + c] += u * (double) kj[c];
+                            }
+                        }
+                        const float* qh = cr + (size_t) h * K;
+                        for (int v = 0; v < V; ++v) {
+                            double d = 0.0; for (int c = 0; c < K; ++c) d += sh[v * K + c] * (double) qh[c];
+                            co[(size_t) r * s.out_cols() + (size_t) h * V + v] = d * qsc;
+                        }
+                    }
+                }
+                std::vector<float> fcs(cs.begin(), cs.end()), fco(co.begin(), co.end());
+                double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
+                check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
+                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 5e-3 && c_or <= 5e-3,
+                       "gdp_scan_tc_tp2 vs CPU FP64 H=12 R=100 (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)",
+                       c_oc, c_or, c_sc, c_sr);
+            }
         }
         // In-place state_out == state, out == nullptr, and extreme small-decay stability (g_t = 0.01)
         if (heads == 12) {
@@ -932,24 +965,16 @@ void test_pf_turbo_and_moe_sort() {
         const int valid = ref_bounds[NE];
         ref_tok.resize(valid); ref_dst.resize(valid); ref_exp.resize(valid);
         std::vector<int> cur(ref_bounds.begin(), ref_bounds.begin() + NE);
-        for (int i = 0; i < P; ++i) {
-            const int e = h_ids[i];
-            if (e >= 0) {
-                const int at = cur[e]++;
-                ref_tok[at] = i / K; ref_dst[at] = i; ref_exp[at] = e;
-            }
-        }
+        for (int i = 0; i < P; ++i) if (h_ids[i] >= 0) { const int at = cur[h_ids[i]]++; ref_tok[at] = i / K; ref_dst[at] = i; ref_exp[at] = h_ids[i]; }
         DBuf<int32_t> d_ids(0, P), d_bounds(0, NE + 1), d_tok(0, P), d_dst(0, P), d_exp(0, P);
         DBuf<uint8_t> d_scr(0, bk::moe_sort_scratch(P, NE));
         d_ids.up(h_ids);
         bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st);
         CK(cudaStreamSynchronize(st));
         const auto gb = d_bounds.down(), gt = d_tok.down(valid), gd = d_dst.down(valid), ge = d_exp.down(valid);
-        const bool ok = gb == ref_bounds && gt == ref_tok && gd == ref_dst && ge == ref_exp;
-        expect(ok, "moe_sort exact stable R=%d K=%d NE=%d (valid=%d)", R, K, NE, valid);
-        const float ms = bench([&] {
-            bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st);
-        }, 50);
+        expect(gb == ref_bounds && gt == ref_tok && gd == ref_dst && ge == ref_exp,
+               "moe_sort exact stable R=%d K=%d NE=%d (valid=%d)", R, K, NE, valid);
+        const float ms = bench([&] { bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st); }, 50);
         std::printf("BENCH moe_sort (R=%d K=%d NE=%d): %.3f ms (%.1f us)\n", R, K, NE, ms, ms * 1000.f);
     }
     CK(cudaStreamDestroy(st));
@@ -957,18 +982,9 @@ void test_pf_turbo_and_moe_sort() {
 
 int main() {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
-        std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n");
-        return 77;
-    }
-    test_gdp_scan_prompt_tp2();
-    test_tp_sliced_fp8_halves();
-    test_gdp_conv_prep_gram_prompt();
-    test_gdp_gate_norm_mxfp8();
-    test_gdp_scan_tc_tp2();
-    test_pf_turbo_and_moe_sort();
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n"); return 77; }
+    test_gdp_scan_prompt_tp2(); test_tp_sliced_fp8_halves(); test_gdp_conv_prep_gram_prompt();
+    test_gdp_gate_norm_mxfp8(); test_gdp_scan_tc_tp2(); test_pf_turbo_and_moe_sort();
     std::printf("mistral5_prefill_tp2_ops_test: %d passed, %d failed\n", g_pass, g_fail);
-    if (g_fail > 0) return 1;
-    if (ndev < 2) return 77;
-    return 0;
+    return g_fail > 0 ? 1 : (ndev < 2 ? 77 : 0);
 }
