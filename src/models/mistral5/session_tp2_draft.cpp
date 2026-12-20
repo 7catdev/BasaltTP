@@ -187,8 +187,11 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
     // Overlap main-layer (0..27) expert table rebuild + copy-stream H2D completely behind the 450 us draft chain!
-    if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err))
+    if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err)) {
+        ds_.pending = 0;
+        std::string re; (void) m_.tp_recover_all(2000, re);
         return {model::Status::Error, "mistral5: " + err};
+    }
     return {};
 }
 

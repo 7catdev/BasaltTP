@@ -417,11 +417,11 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
                                reinterpret_cast<uint16_t*>(w.upd), st);
     cudaStreamSynchronize(st);
     free_rank_pf(tmp);
-    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 224 MiB scratch buffer.
+    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 240 MiB scratch buffer.
     uint8_t* scratch = nullptr;
-    if (cudaMalloc(&scratch, 224 * kMiB) == cudaSuccess) {
-        cudaMemsetAsync(scratch, 0, 224 * kMiB, st);
-        tmp.blas_ws = scratch + 192 * kMiB;
+    if (cudaMalloc(&scratch, 240 * kMiB) == cudaSuccess) {
+        cudaMemsetAsync(scratch, 0, 240 * kMiB, st);
+        tmp.blas_ws = scratch + 208 * kMiB;
         const uint16_t* xb_big = reinterpret_cast<const uint16_t*>(scratch);
         float* out_big = reinterpret_cast<float*>(scratch + 96 * kMiB);
         if (b_gdp) {

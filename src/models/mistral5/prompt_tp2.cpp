@@ -575,11 +575,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
 
                 bk::TpSlicedF32 lat_sl{};
                 bk::TpSlicedBf16 lat_sl_bf16{};
-                bk::TpSlicedFp8 lat_sl_fp8{};
                 const bool has_moe = b.moe.layer >= 0;
                 // Keep the tiny [rows, 768] latent AR in BF16 (100% hidden behind GDP/SDSA, zero speed cost, much higher
                 // accuracy before lat_norm + lat_up); use FP8 only on the 4x wider [rows, 3072] residual ARs.
-                const bool lat_fp8 = false;
                 const bool lat_bf16 = has_moe && !f32_ag && bk::tp_sliced_bf16_fits(sync, nr, LT);
                 bool xa_bf16_ready = false;
                 if (has_moe) {
@@ -607,8 +605,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         latent_peer_sum(w.ex_rows + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
                                         p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
                     };
-                    if (lat_fp8) lat_sl_fp8 = bk::tp_sliced_begin_fp8(w.lat, nr, LT, sync, st, sum_lat);
-                    else if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
+                    if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
                     else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
                 } else {
                     xa_bf16_ready = read_only({b.attn.read, b.attn_norm, w.xa, nullptr, p.xb}, {}, 1);
@@ -617,18 +614,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 const int half_lt = LT / 2;
                 auto finish_lat = [&] {
                     if (!has_moe) return;
-                    if (lat_fp8) {
-                        uint16_t* lat_out16 = reinterpret_cast<uint16_t*>(w.latn);
-                        for (int sl = 0; sl < lat_sl_fp8.slices; ++sl) {
-                            int r0 = 0, sn = 0;
-                            bk::tp_sliced_fp8_rows(lat_sl_fp8, sl, r0, sn);
-                            const uint8_t *lc = nullptr, *ls = nullptr, *hc = nullptr, *hs = nullptr;
-                            bk::tp_sliced_slice_fp8(lat_sl_fp8, sl, sync, st, lc, ls, hc, hs);
-                            rms_norm_fp8_halves_kshard(lc, ls, hc, hs, b.moe.lat_norm, sn, LT, rank, eps,
-                                                       lat_out16 + (size_t) r0 * half_lt, st);
-                        }
-                        bk::tp_sliced_end_fp8(lat_sl_fp8, sync, st);
-                    } else if (lat_bf16) {
+                    if (lat_bf16) {
                         uint16_t* lat_out16 = reinterpret_cast<uint16_t*>(w.latn);
                         for (int sl = 0; sl < lat_sl_bf16.slices; ++sl) {
                             int r0 = 0, sn = 0;
@@ -648,7 +634,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 // Run ONE full-chunk lat_up GEMM between gdp.out/sdsa.out begin and consume -> 100% hidden behind P2P DMA!
                 auto run_lat_up = [&] {
                     if (!has_moe) return;
-                    if (lat_fp8 || lat_bf16)
+                    if (lat_bf16)
                         gemm_xb_pf(p, b.moe.lat_up.w, E, half_lt, nr, w.routed, E, false, st,
                                    reinterpret_cast<const uint16_t*>(w.latn));
                     else

@@ -427,10 +427,12 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
     const int n_out = hi ? n1 : n0;
     const int r0 = (hi ? (int) blockIdx.x - b0_count : (int) blockIdx.x) * R;
     if (t == 0) {
-        const uintptr_t lo = reinterpret_cast<uintptr_t>(w + (size_t) r0 * N_IN) & ~(uintptr_t) 15;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(w + (size_t) r0 * N_IN);
         const uintptr_t end = reinterpret_cast<uintptr_t>(w + (size_t) min(r0 + R, n_out) * N_IN);
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) ((end - lo + 15) & ~(uintptr_t) 15))
-                     : "memory");
+        const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
+        const uintptr_t hi = end & ~(uintptr_t) 15;
+        if (hi > lo)
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi - lo)) : "memory");
     }
     pdl_wait();
     const int k0 = blockIdx.y * NT;

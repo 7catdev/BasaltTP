@@ -410,7 +410,7 @@ router_logits_3072_bf16_kernel(const float* __restrict__ x, const uint16_t* __re
     }
 }
 
-// Warp-register Top-k router selection for NE in {128, 256, 512} (4 warps = 4 tokens per block, zero barriers): bitwise identical to
+// Warp-register Top-k router selection for NE in {128, 256} (4 warps = 4 tokens per block, zero barriers): bitwise identical to
 // router_select_kernel, with or without a bias, the softmax gate included.
 template <int NE>
 __global__ void __launch_bounds__(128)

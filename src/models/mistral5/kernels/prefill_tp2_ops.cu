@@ -454,16 +454,17 @@ void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
             (size_t) kScanStages * kScanBatchRows * (kGdpK * (1 + n) + kScanRec + n * BlkRows) * sizeof(float) +
             2 * kScanStages * 8;
         if (smem > 48 * 1024) {
-            static int set_smem[16] = {};
+            static int set_smem[16][5] = {};
             int dev = 0;
             cudaGetDevice(&dev);
             const int di = (dev >= 0 && dev < 16) ? dev : 0;
-            if ((int) smem > set_smem[di]) {
+            const int ni = (n >= 1 && n <= 4) ? n : 0;
+            if ((int) smem > set_smem[di][ni]) {
                 if (const cudaError_t e =
                         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
                     e != cudaSuccess)
                     throw std::runtime_error(std::string("mistral5 gdp_scan_prompt_tp2 smem: ") + cudaGetErrorString(e));
-                set_smem[di] = (int) smem;
+                set_smem[di][ni] = (int) smem;
             }
         }
         bk::launch_pdl(kernel, grid, dim3((BlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows,
