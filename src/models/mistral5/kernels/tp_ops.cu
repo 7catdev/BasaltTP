@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/tp_ops.cu - Mistral 5 TP=2 CUDA kernels (basalt/models/mistral5/kernels.hpp, the "2-GPU
 // tensor parallelism" section): the vocab-sharded head's row gather, the masked MoE latent partial, and the fused
-// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce.
+// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (the decode stream step may send
+// its partial as BF16 or MXFP8, tp_ar_wire.cuh: both ranks still sum the same decoded values, rank 0's first).
 //
 // The fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
 // 4-slot ring at `slot = ep & 3`, a system-scope release of the epoch into the peer's signal, an acquire spin on our
@@ -19,9 +20,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -494,149 +499,15 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     }
 }
 
-// ---- tp_ar_stream_step ----------------------------------------------------------------------------------------------
+// ---- tp_ar_stream_step (its kernel and wire formats: tp_ar_wire.cuh) ------------------------------------------------
 
-__device__ __forceinline__ float tp_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+}  // namespace
+}  // namespace basalt::models::mistral5
 
-struct TpStepArgs {
-    float* streams;
-    const float *update, *update2, *write, *retain;
-    float max_forget, eps;
-    int width, reads;
-    StreamRead read[2];
-    const void* pf_ptr;
-    size_t pf_bytes;
-};
+#include "tp_ar_wire.cuh"
 
-// 8 consecutive lanes hold 8 x 4 = 32 consecutive floats = 1 exact Q81 block.
-__device__ __forceinline__ void q8_1_put4(float4 y, Q81* qrow, int tid) {
-    float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
-    float sum = (y.x + y.y) + (y.z + y.w);
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-    sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    const float d = bk::q8_1_finite(amax / 127.0f);
-    Q81& dst = qrow[tid >> 3];
-    const int base = (tid & 7) << 2;
-    dst.qs[base + 0] = bk::q8_1_quant(y.x, d, amax);
-    dst.qs[base + 1] = bk::q8_1_quant(y.y, d, amax);
-    dst.qs[base + 2] = bk::q8_1_quant(y.z, d, amax);
-    dst.qs[base + 3] = bk::q8_1_quant(y.w, d, amax);
-    if ((tid & 7) == 0) dst.ds = bk::q8_1_ds(d, sum);
-}
-
-template <bool kMulti, bool kP2P, bool kHasU2>
-__global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArgs a, SyncArgs sa) {
-    bk::pdl_wait();
-    __shared__ uint64_t s_ep;
-    __shared__ float2 part[32];
-    __shared__ float2 tot;
-    const int tid = threadIdx.x;
-    const int r = blockIdx.x;
-    const int W = a.width, nv = W >> 2;
-    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
-    __syncthreads();
-    const uint64_t ep = s_ep;
-    const int slot = (int) (ep & (TpSync::kSlots - 1));
-    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride + (size_t) r * W);
-    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * W);
-
-    float4 u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[tid];
-    if constexpr (kHasU2) u = add4(u, reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[tid]);
-    st_wt_v4_f32(peer_v + tid, u);
-    __syncthreads();
-    uint32_t arrived = 0u;
-    if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
-
-    // Preload gates, residual streams, and next-read norms WHILE our P2P writes & peer signal are in flight!
-    float wr[kStreams], ret[kStreams];
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        wr[s] = 2.0f * tp_sigmoidf(a.write[s]);
-        ret[s] = 1.0f - a.max_forget * tp_sigmoidf(-a.retain[s]);
-    }
-    float4* xr = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
-    float4 xv[kStreams];
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) xv[s] = xr[(size_t) s * nv + tid];
-    float f[2][kStreams];
-    float4 nrm[2];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        if (j < a.reads) {
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) f[j][s] = tp_sigmoidf(a.read[j].logit[s]);
-            nrm[j] = reinterpret_cast<const float4*>(a.read[j].norm)[tid];
-        } else {
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) f[j][s] = 0.f;
-            nrm[j] = make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-    }
-
-    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
-    else if (tid >= 32 && a.pf_ptr) prefetch_l2_slice(a.pf_ptr, a.pf_bytes, tid - 32, blockDim.x - 32, blockIdx.x, gridDim.x);
-    __syncthreads();
-
-    u = pair_sum(sa.rank, u, ld_cg_v4_f32(my_v + tid));
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        xv[s].x = xv[s].x * ret[s] + u.x * wr[s];
-        xv[s].y = xv[s].y * ret[s] + u.y * wr[s];
-        xv[s].z = xv[s].z * ret[s] + u.z * wr[s];
-        xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
-        xr[(size_t) s * nv + tid] = xv[s];
-    }
-    bk::pdl_launch_dependents();
-    if (a.reads == 0) return;
-
-    float4 ov[2];
-    float ss[2] = {0.f, 0.f};
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        if (j < a.reads) {
-            float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                t.x += f[j][s] * xv[s].x;
-                t.y += f[j][s] * xv[s].y;
-                t.z += f[j][s] * xv[s].z;
-                t.w += f[j][s] * xv[s].w;
-            }
-            ov[j] = t;
-            ss[j] = sq4(t);
-        } else {
-            ov[j] = make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
-        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
-    }
-    if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
-    if (tid == 0) {
-        float2 t = make_float2(0.f, 0.f);
-        const int nw = blockDim.x >> 5;
-        for (int w = 0; w < nw; ++w) t.x += part[w].x, t.y += part[w].y;
-        tot = t;
-    }
-    __syncthreads();
-    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        if (j >= a.reads) break;
-        const StreamRead& rd = a.read[j];
-        const float4 y = make_float4(ov[j].x * inv[j] * nrm[j].x, ov[j].y * inv[j] * nrm[j].y,
-                                     ov[j].z * inv[j] * nrm[j].z, ov[j].w * inv[j] * nrm[j].w);
-        reinterpret_cast<float4*>(rd.out + (size_t) r * W)[tid] = y;
-        if (rd.out_q) q8_1_put4(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W >> 5), tid);
-    }
-}
+namespace basalt::models::mistral5 {
+namespace {
 
 // ---- gdp_scan_layers (batched 32-layer state settle scan) -----------------------------------------------------------
 
@@ -842,6 +713,29 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
     check("tp_draft_screen_reduce");
 }
 
+// The decode stream step's wire (0 fp32, 1 bf16, 2 fp8): set >= 0 pins it (the parity test's A/B), -1 unpins it, and -2
+// reads it for a link: the pin, else BASALT_M5_TP_DEC_AR (fp32 | bf16 | fp8, read once), else bf16 over P2P and fp32
+// over host memory. The pin and the environment are read on the host at launch, so a captured graph keeps its wire.
+int tp_dec_ar_wire_mode(int set, bool p2p);   // also declared by tp_ops_test_wire.inc
+int tp_dec_ar_wire_mode(int set, bool p2p) {
+    static std::atomic<int> pin{-1};
+    static const int env = [] {
+        const char* e = std::getenv("BASALT_M5_TP_DEC_AR");
+        if (!e || !*e) return -1;
+        if (!std::strcmp(e, "fp32")) return (int) kWireF32;
+        if (!std::strcmp(e, "bf16")) return (int) kWireBF16;
+        if (!std::strcmp(e, "fp8")) return (int) kWireFP8;
+        throw std::runtime_error(std::string("mistral5: BASALT_M5_TP_DEC_AR must be fp32, bf16 or fp8, not ") + e);
+    }();
+    if (set >= -1) {
+        pin.store(set > kWireFP8 ? -1 : set, std::memory_order_relaxed);
+        return set;
+    }
+    if (const int p = pin.load(std::memory_order_relaxed); p >= 0) return p;
+    if (env >= 0) return env;
+    return p2p ? kWireBF16 : kWireF32;
+}
+
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
                        int width, const basalt::kernels::TpSync& sync, void* stream, const void* pf_ptr,
@@ -871,12 +765,21 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
     const SyncArgs sa = sync_args(sync);
     const unsigned threads = (unsigned) (width >> 2);
     const bool multi = rows > 1, p2p = sync.link == TpLink::P2P, u2 = update2 != nullptr;
-    if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<false, true, false>, dim3(1), dim3(threads), 0, cs, a, sa);
-    else if (!multi && u2) bk::launch_pdl(tp_ar_stream_step_kernel<false, true, true>, dim3(1), dim3(threads), 0, cs, a, sa);
-    else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, true, false>, dim3(rows), dim3(threads), 0, cs, a, sa);
-    else if (p2p && u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, true, true>, dim3(rows), dim3(threads), 0, cs, a, sa);
-    else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<true, false, false>, dim3(rows), dim3(threads), 0, cs, a, sa);
-    else bk::launch_pdl(tp_ar_stream_step_kernel<true, false, true>, dim3(rows), dim3(threads), 0, cs, a, sa);
+    auto go = [&](auto wire) {
+        constexpr int w = decltype(wire)::value;
+        const dim3 g((unsigned) rows), b(threads);
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
+        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
+        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+    };
+    switch (tp_dec_ar_wire_mode(-2, p2p)) {
+    case kWireBF16: go(std::integral_constant<int, kWireBF16>{}); break;
+    case kWireFP8: go(std::integral_constant<int, kWireFP8>{}); break;
+    default: go(std::integral_constant<int, kWireF32>{}); break;
+    }
     check("tp_ar_stream_step");
 }
 

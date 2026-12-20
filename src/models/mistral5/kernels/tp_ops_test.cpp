@@ -3,7 +3,8 @@
 // Every kernel runs on two real cards (exit 77 with fewer): the row gather across both halves of a vocab-sharded head
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
-// exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN.
+// exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
+// stream step's wires (tp_ops_test_wire.inc); `--bench-ar` (or BASALT_BENCH_AR=1) adds their 2-GPU latency.
 // Also on one card: relu2_q8_1 without y, stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -15,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -637,78 +639,7 @@ void test_broadcast_i32(Ranks& rk) {
     }
 }
 
-void test_ar_stream_step(Ranks& rk) {
-    constexpr int W = 3072, qbytes = (W / 32) * 36;
-    constexpr float max_forget = 0.9f, eps = 1e-5f;
-    Rng rng{0xfeedfacecafebeefull};
-    for (int rows : {1, 5, 16}) {
-        for (int has_u2 : {0, 1}) {
-            std::vector<float> s0((size_t) rows * m5::kStreams * W), u0((size_t) rows * W), u1((size_t) rows * W),
-                v0((size_t) rows * W), v1((size_t) rows * W), wr(m5::kStreams), ret(m5::kStreams),
-                rl0(m5::kStreams), rl1(m5::kStreams), n0(W), n1(W);
-            for (float& x : s0) x = rng.uni(-1.f, 1.f);
-            for (float& x : u0) x = rng.uni(-1.f, 1.f);
-            for (float& x : u1) x = rng.uni(-1.f, 1.f);
-            for (float& x : v0) x = rng.uni(-1.f, 1.f);
-            for (float& x : v1) x = rng.uni(-1.f, 1.f);
-            for (float& x : wr) x = rng.uni(-1.f, 1.f);
-            for (float& x : ret) x = rng.uni(-1.f, 1.f);
-            for (float& x : rl0) x = rng.uni(-1.f, 1.f);
-            for (float& x : rl1) x = rng.uni(-1.f, 1.f);
-            for (float& x : n0) x = rng.uni(0.5f, 1.5f);
-            for (float& x : n1) x = rng.uni(0.5f, 1.5f);
-
-            DBuf<float> ds[2] = {{0, s0.size()}, {1, s0.size()}};
-            DBuf<float> du[2] = {{0, u0.size()}, {1, u0.size()}};
-            DBuf<float> dv[2] = {{0, v0.size()}, {1, v0.size()}};
-            DBuf<float> dwr[2] = {{0, wr.size()}, {1, wr.size()}};
-            DBuf<float> dret[2] = {{0, ret.size()}, {1, ret.size()}};
-            DBuf<float> drl0[2] = {{0, rl0.size()}, {1, rl0.size()}};
-            DBuf<float> drl1[2] = {{0, rl1.size()}, {1, rl1.size()}};
-            DBuf<float> dn0[2] = {{0, n0.size()}, {1, n0.size()}};
-            DBuf<float> dn1[2] = {{0, n1.size()}, {1, n1.size()}};
-            DBuf<float> do0[2] = {{0, u0.size()}, {1, u0.size()}};
-            DBuf<float> do1[2] = {{0, u0.size()}, {1, u0.size()}};
-            DBuf<uint8_t> dq1[2] = {{0, (size_t) rows * qbytes}, {1, (size_t) rows * qbytes}};
-            for (int r = 0; r < 2; ++r) {
-                ds[r].up(s0); du[r].up(r == 0 ? u0 : u1); dv[r].up(r == 0 ? v0 : v1);
-                dwr[r].up(wr); dret[r].up(ret); drl0[r].up(rl0); drl1[r].up(rl1); dn0[r].up(n0); dn1[r].up(n1);
-            }
-            rk.run([&](int r, cudaStream_t st) {
-                const m5::StreamRead rd[2] = {{drl0[r].p, dn0[r].p, do0[r].p, nullptr},
-                                              {drl1[r].p, dn1[r].p, do1[r].p, dq1[r].p}};
-                m5::tp_ar_stream_step(ds[r].p, du[r].p, has_u2 ? dv[r].p : nullptr, dwr[r].p, dret[r].p, max_forget,
-                                      rd, 2, eps, rows, W, rk.sync[r], st);
-            });
-            // Compare against unfused reference on GPU 0 (tp_allreduce + stream_step)
-            DBuf<float> rs(0, s0.size()), ru(0, u0.size()), ro0(0, u0.size()), ro1(0, u0.size());
-            DBuf<uint8_t> rq1(0, (size_t) rows * qbytes);
-            std::vector<float> sum_u(u0.size());
-            for (size_t i = 0; i < u0.size(); ++i)
-                sum_u[i] = (has_u2 ? (u0[i] + v0[i]) : u0[i]) + (has_u2 ? (u1[i] + v1[i]) : u1[i]);
-            rs.up(s0); ru.up(sum_u);
-            CK(cudaSetDevice(0));
-            const m5::StreamRead rrd[2] = {{drl0[0].p, dn0[0].p, ro0.p, nullptr},
-                                           {drl1[0].p, dn1[0].p, ro1.p, rq1.p}};
-            m5::stream_step(rs.p, ru.p, nullptr, dwr[0].p, dret[0].p, max_forget, rrd, 2, eps, rows, W, rk.st[0]);
-            CK(cudaStreamSynchronize(rk.st[0]));
-            const auto g_s0 = ds[0].down(), g_s1 = ds[1].down(), r_s = rs.down();
-            const auto g_o0 = do0[0].down(), g_o0_1 = do0[1].down(), r_o0 = ro0.down();
-            const auto g_o1 = do1[0].down(), g_o1_1 = do1[1].down(), r_o1 = ro1.down();
-            const auto g_q1 = dq1[0].down(), g_q1_1 = dq1[1].down(), r_q1 = rq1.down();
-            const bool bit_same = (g_s0 == g_s1) && (g_o0 == g_o0_1) && (g_o1 == g_o1_1) && (g_q1 == g_q1_1);
-            double md_s = 0, md_0 = 0, md_1 = 0;
-            for (size_t i = 0; i < r_s.size(); ++i) md_s = std::max(md_s, (double) std::abs(g_s0[i] - r_s[i]));
-            for (size_t i = 0; i < r_o0.size(); ++i) md_0 = std::max(md_0, (double) std::abs(g_o0[i] - r_o0[i]));
-            for (size_t i = 0; i < r_o1.size(); ++i) md_1 = std::max(md_1, (double) std::abs(g_o1[i] - r_o1[i]));
-            int qdiff = 0;
-            for (size_t i = 0; i < r_q1.size(); ++i) qdiff += (g_q1[i] != r_q1[i]);
-            expect(bit_same && md_s == 0.0 && md_0 <= 1e-5 && md_1 <= 1e-5 && qdiff <= 16 && rk.healthy(),
-                   "tp_ar_stream_step %s rows=%d u2=%d: bit_same=%d md_s=%.2e md_0=%.2e md_1=%.2e qdiff=%d",
-                   rk.name(), rows, has_u2, bit_same, md_s, md_0, md_1, qdiff);
-        }
-    }
-}
+#include "tp_ops_test_wire.inc"
 
 // ---- 7. the vocab-sharded draft screen: mx_screen_top1_partial + tp_draft_screen_reduce vs one card's mx_screen_top1 --
 // A 33,280-row MXFP8 head (3072 wide), rows 0..16639 on rank 0 and the rest on rank 1, with rows planted near three
@@ -946,7 +877,7 @@ void test_router_bf16() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2) {
         std::printf("mistral5_tp_ops_test: SKIP (needs 2 CUDA devices, have %d)\n", n_dev);
@@ -963,6 +894,8 @@ int main() {
             if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) CK(e);
             (void) cudaGetLastError();
         }
+    const char* bench_env = std::getenv("BASALT_BENCH_AR");
+    const bool bench_ar = (argc > 1 && std::strcmp(argv[1], "--bench-ar") == 0) || (bench_env && bench_env[0] == '1');
     const bk::PdlScope pdl(true);   // the decode chain's launches: programmatic dependents where the card has them
 
     test_gather(p2p);
@@ -986,6 +919,7 @@ int main() {
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
             test_draft_screen(rk, draft);
+            if (bench_ar) bench_ar_wire(rk);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths
