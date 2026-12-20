@@ -70,6 +70,10 @@ struct NativeExpertLayout {
     /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
     /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;
+    /// With relu2_cap and MXFP4 down rows: the down matrix is in the column-major layout of
+    /// cpu::mxfp4_permute_down_colmajor (the same bytes at down_off), and native_expert_grouped reads only the columns
+    /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
+    bool colmajor_down = false;
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.
