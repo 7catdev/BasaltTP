@@ -14,6 +14,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <utility>
 
@@ -54,6 +55,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
+            window_cold_ = true;
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
@@ -62,23 +64,29 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+                window_cold_ = true;
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
+                const auto cap_t0 = std::chrono::steady_clock::now();
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
-                    ok = gr.end(stream_, err) && gr.launch(stream_, err);
+                    using Priority = core::CapturedGraph::Priority;
+                    ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured);
                 }
+                capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
                 if (ok) {
-                    graphs_.emplace(key, std::move(gr));
+                    ok = gr.launch(stream_, err);
+                    if (ok) graphs_.emplace(key, std::move(gr));
                 } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
                     (void) cudaGetLastError();
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
+                    window_cold_ = true;
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = true;

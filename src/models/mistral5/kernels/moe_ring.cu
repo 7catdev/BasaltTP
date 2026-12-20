@@ -28,10 +28,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows[kBatchCap / 32], any;
+    __shared__ uint32_t off_rows[kBatchCap / 32];
     const int n = rows * k;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
-    if (threadIdx.x == 0) any = 0;
+    int any = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
@@ -40,8 +40,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             any = 1;
         }
     }
-    __syncthreads();
-    if (!any) return;
+    if (!__syncthreads_or(any)) return;
     // The abort word is loaded relaxed here and consumed only after the ticket's read-back: its PCIe round trip overlaps
     // the payload, so the ring costs one exposed round trip (the read-back) instead of two. An abort that is already set
     // still sends no ring; the payload it lets through goes to mapped staging nothing reads once the bell is released.
