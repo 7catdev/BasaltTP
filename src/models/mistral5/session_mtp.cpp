@@ -162,7 +162,8 @@ void Session::draft_chain(int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
-        bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+        // the experts' and the mixer's norms of the one row in one launch (w.xa is free once mtp_concat has read it)
+        bk::rms_norm_pair(ds_.x, mt.moe.norm, mt.attn_norm, E, eps, w.xr, w.xa, stream_);
         // ring the peer doorbell BEFORE attention (CUDA graphs ignore stream priority), then overlap local experts beside attention
         moe_route_ring(w, mt.moe, w.xr, 1, false);
         cudaEventRecord(fork_ev_, stream_);
@@ -171,16 +172,14 @@ void Session::draft_chain(int n, int64_t keys) {
         moe_local(w, mt.moe, 1);
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
-        bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
-        add(ds_.x, w.upd, ds_.res, E, stream_);
-        bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
+        // res = x + upd and its norm in one launch (add then rms_norm_rows, bit for bit)
+        bk::rms_norm_sum(ds_.x, w.upd, nullptr, mt.ffn_norm, E, eps, ds_.res, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, mt.moe, 1, false, w.routed);
-        add(w.routed, w.upd, w.upd, E, stream_);
-        add(w.upd, ds_.res, w.upd, E, stream_);
-        bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
+        // norm((routed + upd) + res), the two adds' order, without storing the sum
+        bk::rms_norm_sum(w.routed, w.upd, ds_.res, mt.norm, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();

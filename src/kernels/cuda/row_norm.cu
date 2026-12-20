@@ -4,6 +4,7 @@
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -68,6 +69,46 @@ rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, i
         if (i < n4) v[c] = xr[i];
     }
     rms_scale_store(v, n, w, eps, out + (size_t) blockIdx.x * n, red);
+}
+
+// One input row, two weight rows: block 0 writes a = norm(x) * wa, block 1 b = norm(x) * wb, each rms_norm_rows' bits.
+__global__ void __launch_bounds__(kThreads)
+rms_norm_pair_kernel(const float* x, const float* wa, const float* wb, int n, float eps, float* a, float* b) {
+    __shared__ float red[kThreads / 32];
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int i = 0; i < kMaxVec; ++i) {
+        const int k = threadIdx.x + i * kThreads;
+        if (k < n / 4) v[i] = reinterpret_cast<const float4*>(x)[k];
+    }
+    rms_scale_store(v, n, blockIdx.x ? wb : wa, eps, blockIdx.x ? b : a, red);
+}
+
+// One row of (a + b) [+ c], added in that order, then normalised with rms_scale_store's arithmetic. Without c the sum
+// is also stored to `residual`.
+template <bool Third>
+__global__ void __launch_bounds__(kThreads)
+rms_norm_sum_kernel(const float4* a, const float4* b, const float4* c, const float* w, int n, float eps,
+                    float4* residual, float* out) {
+    pdl_wait();
+    __shared__ float red[kThreads / 32];
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int i = 0; i < kMaxVec; ++i) {
+        const int k = threadIdx.x + i * kThreads;
+        if (k < n / 4) {
+            const float4 u = a[k], t = b[k];
+            float4 sum = make_float4(u.x + t.x, u.y + t.y, u.z + t.z, u.w + t.w);
+            if constexpr (Third) {
+                const float4 r = c[k];
+                sum = make_float4(sum.x + r.x, sum.y + r.y, sum.z + r.z, sum.w + r.w);
+            } else {
+                residual[k] = sum;
+            }
+            v[i] = sum;
+        }
+    }
+    rms_scale_store(v, n, w, eps, out, red);
 }
 
 // Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
@@ -183,6 +224,22 @@ void check_geometry(int n) {
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
     rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void rms_norm_pair(const float* x, const float* wa, const float* wb, int n, float eps, float* a, float* b, void* stream) {
+    check_geometry(n);
+    rms_norm_pair_kernel<<<2, kThreads, 0, (cudaStream_t) stream>>>(x, wa, wb, n, eps, a, b);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void rms_norm_sum(const float* a, const float* b, const float* c, const float* w, int n, float eps, float* residual,
+                  float* out, void* stream) {
+    check_geometry(n);
+    if (!c && !residual) throw std::invalid_argument("row norm: missing residual output");
+    launch_pdl(c ? rms_norm_sum_kernel<true> : rms_norm_sum_kernel<false>, dim3(1), dim3(kThreads), 0,
+               (cudaStream_t) stream, (const float4*) a, (const float4*) b, (const float4*) c, w, n, eps,
+               (float4*) residual, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

@@ -661,10 +661,23 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
             ra.gate = bk::RouterGate::Sigmoid;
-            // Fused x-stationary router + lat_down in one launch (reads w.xr once, removes fork/join overhead).
-            bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
-                                         w.lat, LT, LT, E, rows, st);
-            bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
+            const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
+            if (bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
+                !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
+                // The 1-GPU router's logits (router order, gate staged before the wait for up to four rows), then the
+                // top-10 choice and lat_down in one launch (lat_down: bf16_gemv_fp32_mmvf's bits).
+                if (rows <= 4 && !(xr_bits & 15u) && !(reinterpret_cast<uintptr_t>(b.moe.router.w) & 7u))
+                    bk::router_logits_3072(w.xr, b.moe.router.w, rows, w.rlog, st);
+                else
+                    bk::router_logits_bf16(w.xr, b.moe.router.w, rows, ra, w.rlog, st);
+                bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
+                                         w.lat, st);
+            } else {
+                // Fused x-stationary router + lat_down in one launch (reads w.xr once, removes fork/join overhead).
+                bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
+                                             w.lat, LT, LT, E, rows, st);
+                bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
+            }
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
             if (rank == 0 && tp_ex->off_card()) {

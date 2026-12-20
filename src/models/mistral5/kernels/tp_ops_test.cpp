@@ -6,8 +6,8 @@
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
 // stream step's wires, the vocab-sharded head in contiguous and striped layouts and draft-in-verify's kernels
 // (tp_ops_test_wire.inc); `--bench-ar` (or BASALT_BENCH_AR=1) adds their latency.
-// Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue (tp_ops_test_d3.inc),
-// stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
+// Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue and the router fused with the
+// latent projection (tp_ops_test_d3.inc), stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
@@ -914,7 +914,8 @@ int main(int argc, char** argv) {
     test_mx_relu2_fused(s0);
     test_moe_plan_q8(s0);
     test_mx_pair_and_full32(s0);
-    if (bench_ar) bench_d3(s0);
+    test_router_latent(s0);
+    if (bench_ar) bench_d3(s0), bench_router_latent(s0);
     test_stream_bf16();
     test_router_bf16();
     const Draft draft = make_draft();

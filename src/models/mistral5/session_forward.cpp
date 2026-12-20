@@ -262,8 +262,20 @@ void Session::moe_route_ring(Work& w, const MoeWeights& mw, const float* x, int 
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    if (!prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+        g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
+        // the same logits, choice and latent bits as router_bf16 + bf16 below, in two launches: the top-10 choice
+        // shares its launch with the latent projection; up to four rows of a solo window stage the gate before the wait
+        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+            !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
+            bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
+        else
+            bk::router_logits_bf16(x, mw.router.w, rows, ra, w.rlog, stream_);
+        bk::router_select_latent(w.rlog, mw.bias, rows, ra.weight_scale, w.ids, w.rw, x, mw.lat_down.w, w.lat, stream_);
+    } else {
+        bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+        bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    }
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);

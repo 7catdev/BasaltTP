@@ -66,7 +66,8 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::native_quantize_q8_1(ds.cat, w.xq, (int) mt.eh.K, 1, st);
         bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
 
-        bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
+        // the experts' and the mixer's norms of the one row in one launch (w.xa is free once mtp_concat has read it)
+        bk::rms_norm_pair(ds.x, mt.moe.norm, mt.attn_norm, E, eps, w.xr, w.xa, st);
         bk::RouterArgs ra;
         ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
         ra.gate = bk::RouterGate::Sigmoid;
@@ -81,7 +82,6 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
         sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
         cudaStreamWaitEvent(st, join_ev, 0);
 
