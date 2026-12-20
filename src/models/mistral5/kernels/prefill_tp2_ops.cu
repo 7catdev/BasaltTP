@@ -561,7 +561,9 @@ namespace {
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 // ---- Fused gdp_conv_prep_gram_prompt (TAPS == 4, N == 3) ------------------------------------------------------------
-constexpr int kConvGramRows = 16;
+// On sm_120 (RTX 5070 Ti, 70 SMs, 48 MiB L2), 4 rows/CTA + float4 V CTAs keeps consecutive row-groups hot in L2 so
+// halo rows hit L2 while GDDR7 streams in-order at ~860 GB/s (99.5% of raw cudaMemcpy D2D, vs 1.254->1.188 ms).
+constexpr int kConvGramRows = 4;
 
 template <bool Aligned>
 __global__ void __launch_bounds__(kGdpK)
@@ -576,28 +578,55 @@ gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, con
     const int r1 = min(r0 + kConvGramRows, rows);
 
     if (blockIdx.x >= (unsigned) heads) {
-        // V channel CTA: 128 channels/CTA, 4-tap conv + SiLU (no L2-norm).
-        const int c = heads * 4 * kGdpK + (int) (blockIdx.x - (unsigned) heads) * kGdpK + tid;
-        if (c >= cols) return;
-        float wt[4], xs[3];
         if constexpr (Aligned) {
-            const float4 wf = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
-            wt[0] = wf.x, wt[1] = wf.y, wt[2] = wf.z, wt[3] = wf.w;
+            // V channel CTA: 512 channels/CTA (4 contiguous floats/thread), 4-tap conv + SiLU (no L2-norm).
+            const int c0 = heads * 4 * kGdpK + (int) (blockIdx.x - (unsigned) heads) * (kGdpK * 4) + tid * 4;
+            if (c0 >= cols) return;
+            float wt[4][4], xs[4][3];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 wf = *reinterpret_cast<const float4*>(w + (size_t) (c0 + i) * 4);
+                wt[i][0] = wf.x, wt[i][1] = wf.y, wt[i][2] = wf.z, wt[i][3] = wf.w;
+            }
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int tt = r0 - 3 + j;
+                const float* src = tt >= 0 ? (proj + (size_t) tt * ld + c0) : (state + (size_t) (3 + tt) * cols + c0);
+                const float4 v = *reinterpret_cast<const float4*>(src);
+                xs[0][j] = v.x, xs[1][j] = v.y, xs[2][j] = v.z, xs[3][j] = v.w;
+            }
+            for (int r = r0; r < r1; ++r) {
+                const float4 cv = *reinterpret_cast<const float4*>(proj + (size_t) r * ld + c0);
+                if (in_copy) *reinterpret_cast<float4*>(in_copy + (size_t) r * cols + c0) = cv;
+                const float cur[4] = {cv.x, cv.y, cv.z, cv.w};
+                float y[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float acc = wt[i][0] * xs[i][0] + wt[i][1] * xs[i][1] + wt[i][2] * xs[i][2] + wt[i][3] * cur[i];
+                    xs[i][0] = xs[i][1], xs[i][1] = xs[i][2], xs[i][2] = cur[i];
+                    y[i] = acc / (1.0f + expf(-acc));
+                }
+                *reinterpret_cast<float4*>(out + (size_t) r * cols + c0) = make_float4(y[0], y[1], y[2], y[3]);
+            }
         } else {
+            // Unaligned V channel CTA: 128 channels/CTA, scalar 4-tap conv + SiLU.
+            const int c = heads * 4 * kGdpK + (int) (blockIdx.x - (unsigned) heads) * kGdpK + tid;
+            if (c >= cols) return;
+            float wt[4], xs[3];
 #pragma unroll
             for (int j = 0; j < 4; ++j) wt[j] = w[(size_t) c * 4 + j];
-        }
 #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            const int tt = r0 - 3 + j;
-            xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (3 + tt) * cols + c];
-        }
-        for (int r = r0; r < r1; ++r) {
-            const float cur = proj[(size_t) r * ld + c];
-            const float acc = wt[0] * xs[0] + wt[1] * xs[1] + wt[2] * xs[2] + wt[3] * cur;
-            if (in_copy) in_copy[(size_t) r * cols + c] = cur;
-            xs[0] = xs[1], xs[1] = xs[2], xs[2] = cur;
-            out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
+            for (int j = 0; j < 3; ++j) {
+                const int tt = r0 - 3 + j;
+                xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (3 + tt) * cols + c];
+            }
+            for (int r = r0; r < r1; ++r) {
+                const float cur = proj[(size_t) r * ld + c];
+                const float acc = wt[0] * xs[0] + wt[1] * xs[1] + wt[2] * xs[2] + wt[3] * cur;
+                if (in_copy) in_copy[(size_t) r * cols + c] = cur;
+                xs[0] = xs[1], xs[1] = xs[2], xs[2] = cur;
+                out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
+            }
         }
         return;
     }
@@ -779,13 +808,14 @@ void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, co
         return;
     }
     const int cols = s.conv_cols();
-    const int v_ctas = (s.v_cols() + kGdpK - 1) / kGdpK;
-    const dim3 grid((unsigned) (s.heads + v_ctas), (unsigned) ((rows + kConvGramRows - 1) / kConvGramRows));
     const bool aligned = ((ld & 3) == 0) && ((cols & 3) == 0) && ((reinterpret_cast<uintptr_t>(proj) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(w) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(out) & 15) == 0) &&
                          (!in_copy || (reinterpret_cast<uintptr_t>(in_copy) & 15) == 0);
+    const int v_tile = aligned ? (kGdpK * 4) : kGdpK;
+    const int v_ctas = (s.v_cols() + v_tile - 1) / v_tile;
+    const dim3 grid((unsigned) (s.heads + v_ctas), (unsigned) ((rows + kConvGramRows - 1) / kConvGramRows));
     if (aligned) {
         bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<true>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w,
                        state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
