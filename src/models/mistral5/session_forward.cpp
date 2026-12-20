@@ -270,8 +270,13 @@ void Session::moe_route_ring(Work& w, const MoeWeights& mw, const float* x, int 
 void Session::moe_local(Work& w, const MoeWeights& mw, int rows) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    if (rows <= kRows && k == 10 && g_.n_expert == 512 && LT == 768) {
+        moe_plan_q8(w.ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                    stream_);
+    } else {
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+        bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+    }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;

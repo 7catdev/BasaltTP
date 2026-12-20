@@ -582,8 +582,14 @@ void Session::shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const f
 void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st) {
     const int LT = g_.n_latent, k = g_.n_used;
     TpExpertStore& ex = *m_.tp_experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, st);
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
+    if (rows <= kRows && k == 10 && g_.n_expert == 512 && LT == 768) {
+        moe_plan_q8(w.ids, rows, ex.tab(rank, mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+                    w.ex_tok, st);
+    } else {
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, st);
+        bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+                     w.ex_tok, st);
+    }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     L.colmajor_down = ex.sparse_down();

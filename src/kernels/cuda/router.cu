@@ -209,11 +209,17 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior>
-__device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
-                                    int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
-    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
+template <bool kPrior, bool kSigmoid10 = false>
+__device__ __forceinline__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                    int n_expert, int k, float scale, int gate, int32_t* __restrict__ ids,
+                                                    float* __restrict__ weights, SelectScratch& sh, const ResidentTabs& held,
+                                                    float prior) {
+    if constexpr (kSigmoid10) {
+        n_expert = 512;
+        k = 10;
+        gate = (int) RouterGate::Sigmoid;
+    }
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = kSigmoid10 ? 16 : n_expert >> 5;
     float s = score(logits[e], gate);
     float b = bias ? s + bias[e] : s;
     if (kPrior && held.held(e)) b += prior;
@@ -244,6 +250,34 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         const int i = atomicAdd(&sh.n, 1);
         sh.lb[i] = b;
         sh.le[i] = e;
+    }
+    if constexpr (kSigmoid10) {
+        __shared__ float unbiased[512];
+        if (cand) unbiased[e] = s;
+        __syncthreads();
+        for (int i = warp; i < sh.n; i += 16) {
+            const float v = sh.lb[i];
+            const int id = sh.le[i];
+            int rank = 0;
+            for (int base = 0; base < sh.n; base += 32) {
+                const int j = base + lane;
+                const bool ahead = j < sh.n && (sh.lb[j] > v || (sh.lb[j] == v && sh.le[j] < id));
+                rank += __popc(__ballot_sync(0xffffffffu, ahead));
+                if (rank >= k) break;
+            }
+            if (rank < k && lane == 0) {
+                sh.sel[rank] = unbiased[id];
+                ids[rank] = id;
+            }
+        }
+        __syncthreads();
+        if (e < k) {
+            float sum = 0.f;
+#pragma unroll
+            for (int r = 0; r < 10; ++r) sum += sh.sel[r];
+            weights[e] = sh.sel[e] / (sum + 1e-20f) * scale;
+        }
+        return;
     }
     __syncthreads();
     if (cand) {
@@ -283,7 +317,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     }
 }
 
-template <bool kPrior>
+template <bool kPrior, bool kSigmoid10 = false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                      ResidentTabs held, float prior) {
@@ -291,8 +325,8 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
-    router_select_token<kPrior>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate, ids + (size_t) t * k,
-                                weights + (size_t) t * k, sh, held, prior);
+    router_select_token<kPrior, kSigmoid10>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
+                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
 }
 
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
@@ -588,6 +622,9 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
+    else if (a.n_expert == 512 && a.k == 10 && a.gate == RouterGate::Sigmoid)
+        launch_pdl(router_select_kernel<false, true>, dim3(n_tokens), dim3(512), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
+                   (int) a.gate, ids, weights, a.held, 0.0f);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);

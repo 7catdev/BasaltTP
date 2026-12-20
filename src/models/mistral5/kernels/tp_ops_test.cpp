@@ -9,6 +9,7 @@
 // Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue (tp_ops_test_d3.inc),
 // stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -911,6 +912,7 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(0));
     CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
     test_mx_relu2_fused(s0);
+    test_moe_plan_q8(s0);
     if (bench_ar) bench_d3(s0);
     test_stream_bf16();
     test_router_bf16();

@@ -89,6 +89,58 @@ double d3_time(cudaStream_t st0, const std::function<void(cudaStream_t)>& f) {
     return best;
 }
 
+void test_moe_plan_q8(cudaStream_t st) {
+    Rng g{0x91a8u};
+    constexpr int kExp = 512, kTop = 10, kLat = 768;
+    std::vector<unsigned long long> tab(kExp, 0);
+    for (int e = 0; e < kExp; ++e)
+        if (g.below(100) < 75) tab[e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
+    DBuf<unsigned long long> d_tab(0, kExp), d_tab_zero(0, kExp);
+    d_tab.up(tab);
+    d_tab_zero.up(std::vector<unsigned long long>(kExp, 0));
+    for (int rows : {1, 2, 4, 6, 7, 9, 12, 16, 17, 24, 32}) {
+        const int pairs = rows * kTop;
+        const size_t qbytes = (size_t) rows * (kLat / 32) * 36;
+        std::vector<int32_t> ids(pairs);
+        for (int i = 0; i < pairs; ++i) ids[i] = (i == pairs - 1 && rows == 7) ? -1 : (int32_t) g.below(rows <= 4 ? 20 : kExp);
+        std::vector<float> lat((size_t) rows * kLat);
+        for (float& v : lat) v = g.uni(-4.f, 4.f);
+        DBuf<int32_t> d_ids(0, pairs);
+        DBuf<float> d_lat(0, lat.size());
+        d_ids.up(ids);
+        d_lat.up(lat);
+        for (int all_off = 0; all_off <= (rows == 4 || rows == 32 ? 1 : 0); ++all_off) {
+            const auto& dt = all_off ? d_tab_zero : d_tab;
+            DBuf<uint8_t> q0(0, qbytes), q1(0, qbytes);
+            DBuf<unsigned long long> ptr0(0, pairs), ptr1(0, pairs);
+            DBuf<int32_t> st0(0, pairs + 2), st1(0, pairs + 2), ng0(0, 1), ng1(0, 1), dst0(0, pairs), dst1(0, pairs),
+                tok0(0, pairs), tok1(0, pairs);
+            CK(cudaSetDevice(0));
+            bk::native_quantize_q8_1(d_lat.p, q0.p, kLat, rows, st);
+            bk::moe_plan(d_ids.p, rows, kTop, kExp, dt.p, ptr0.p, st0.p, ng0.p, dst0.p, tok0.p, st);
+            m5::moe_plan_q8(d_ids.p, rows, dt.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+            CK(cudaStreamSynchronize(st));
+            const auto hq0 = q0.down(), hq1 = q1.down();
+            const int hng0 = ng0.down()[0], hng1 = ng1.down()[0];
+            const auto hst0 = st0.down(), hst1 = st1.down();
+            const auto hptr0 = ptr0.down(), hptr1 = ptr1.down();
+            const auto hdst0 = dst0.down(), hdst1 = dst1.down();
+            const auto htok0 = tok0.down(), htok1 = tok1.down();
+            int qd = 0, pd = 0, sd = 0, dd = 0, td = 0;
+            for (size_t i = 0; i < hq0.size(); ++i) qd += hq0[i] != hq1[i];
+            if (hng0 == hng1) {
+                for (int i = 0; i < hng0; ++i) pd += hptr0[i] != hptr1[i];
+                for (int i = 0; i <= hng0 + 1; ++i) sd += hst0[i] != hst1[i];
+                const int n = hst0[hng0];
+                for (int i = 0; i < n; ++i) dd += hdst0[i] != hdst1[i], td += htok0[i] != htok1[i];
+            }
+            expect(qd == 0 && hng0 == hng1 && pd == 0 && sd == 0 && dd == 0 && td == 0,
+                   "moe_plan_q8 rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d",
+                   rows, all_off, qd, hng0, hng1, pd, sd, dd, td);
+        }
+    }
+}
+
 void bench_d3(cudaStream_t st0) {
     Rng g{0xbd3u};
     std::printf("bench D3 relu2 (us a call, a graph of %d, best of 5): mmvq + relu2_q8_1 | fused\n", kD3Calls);
@@ -107,5 +159,26 @@ void bench_d3(cudaStream_t st0) {
             });
             std::printf("  n_out %4d ncols %2d: %7.2f | %7.2f  (%.3fx)\n", n_out, nc, a, b, b / a);
         }
+    }
+    std::printf("bench moe_plan_q8 (us a call, graph of %d): separate | fused\n", kD3Calls);
+    std::vector<unsigned long long> tab(512, 0);
+    for (int e = 0; e < 512; ++e) if (e < 384) tab[e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
+    DBuf<unsigned long long> d_tab(0, 512), ptr(0, 320);
+    d_tab.up(tab);
+    DBuf<int32_t> ids(0, 320), start(0, 322), ng(0, 1), dst(0, 320), tok(0, 320);
+    DBuf<float> lat(0, 32 * 768);
+    DBuf<uint8_t> q8(0, 32 * 24 * 36);
+    std::vector<int32_t> hids(320);
+    for (int i = 0; i < 320; ++i) hids[i] = (int32_t) g.below(512);
+    ids.up(hids);
+    for (int rows : {1, 4, 8, 16, 32}) {
+        const double a = d3_time(st0, [&](cudaStream_t st) {
+            bk::native_quantize_q8_1(lat.p, q8.p, 768, rows, st);
+            bk::moe_plan(ids.p, rows, 10, 512, d_tab.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
+        });
+        const double b = d3_time(st0, [&](cudaStream_t st) {
+            m5::moe_plan_q8(ids.p, rows, d_tab.p, lat.p, q8.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
+        });
+        std::printf("  rows %2d: %6.2f | %6.2f  (%.3fx)\n", rows, a, b, b / a);
     }
 }
