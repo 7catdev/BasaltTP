@@ -4,8 +4,10 @@
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
-// stream step's wires (tp_ops_test_wire.inc); `--bench-ar` (or BASALT_BENCH_AR=1) adds their 2-GPU latency.
+// stream step's wires, the piggybacked attention + latent all-reduce and the fused MoE dispatch (tp_ops_test_wire.inc);
+// `--bench-ar` (or BASALT_BENCH_AR=1) adds their latency.
 // Also on one card: relu2_q8_1 without y, stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -905,6 +907,8 @@ int main(int argc, char** argv) {
     test_relu2_q8_1();
     test_stream_bf16();
     test_router_bf16();
+    test_moe_dispatch();
+    if (bench_ar) bench_moe_dispatch();
     const Draft draft = make_draft();
     std::vector<bk::TpLink> links;
     if (p2p) links.push_back(bk::TpLink::P2P);
@@ -918,8 +922,14 @@ int main(int argc, char** argv) {
             test_mtp(rk, "");
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
+            test_attn_moe_step(rk, " (16 x 3072 inbox, fp32 two-exchange fallback)", true);
             test_draft_screen(rk, draft);
             if (bench_ar) bench_ar_wire(rk);
+        }
+        {
+            Ranks dec(link, 65536);      // the decode pair's inbox (model_tp2.cpp)
+            test_attn_moe_step(dec, "");
+            if (bench_ar) bench_attn_moe(dec);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths

@@ -12,6 +12,11 @@
 //   kWireBF16 a row is W bf16, round to nearest even (8 B a thread);
 //   kWireFP8  a row is W E4M3 codes (4 B a thread) then W / 32 UE8M0 block scales (a warp's four in one 32-bit word):
 //             each 32-value block (8 lanes) is scaled by the smallest power of two that brings its |max| to 448 or less.
+//
+// With the MoE latent (kLat, tp_ar_attn_moe_stream_step): when no pair of the layer is off the cards, the same slot also
+// carries each row's masked weighted latent sum in FP32 after the wire's rows (from byte LatArgs::off), threads
+// [0, lat width / 4) a float4 each - tp_latent_ar_norm_kernel's thread mapping for a latent of 1024 or less, so its sum,
+// its block sum and its norm are that kernel's bits. One epoch, one signal, one wait for both.
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
@@ -120,6 +125,15 @@ __device__ __forceinline__ float4 wire_pull(const char* my_slot, int r, int W, i
 
 __device__ __forceinline__ float tp_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+struct LatArgs {   // the latent that rides along (kLat)
+    const float *ex_rows, *rw;
+    const int32_t* ids;
+    const uint8_t *own_mask, *has_cpu;   // has_cpu: the layer's device byte (null: always ride)
+    const float* norm;
+    float* out;
+    int k, width, off;                   // off: the latent rows' first byte in the slot (16-byte aligned)
+};
+
 struct TpStepArgs {
     float* streams;
     const float *update, *update2, *write, *retain;
@@ -128,6 +142,7 @@ struct TpStepArgs {
     StreamRead read[2];
     const void* pf_ptr;
     size_t pf_bytes;
+    LatArgs lat;
 };
 
 // 8 consecutive lanes hold 8 x 4 = 32 consecutive floats = 1 exact Q81 block.
@@ -151,12 +166,13 @@ __device__ __forceinline__ void q8_1_put4(float4 y, Q81* qrow, int tid) {
 }
 
 // A block per row, a thread per 4 columns (width % 128 == 0, so every warp holds whole 32-value blocks).
-template <int kWire, bool kMulti, bool kP2P, bool kHasU2>
+template <int kWire, bool kMulti, bool kP2P, bool kHasU2, bool kLat = false>
 __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArgs a, SyncArgs sa) {
     basalt::kernels::pdl_wait();
     __shared__ uint64_t s_ep;
     __shared__ float2 part[32];
     __shared__ float2 tot;
+    __shared__ float lpart[32], ltot;
     const int tid = threadIdx.x;
     const int r = blockIdx.x;
     const int W = a.width, nv = W >> 2;
@@ -170,6 +186,19 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     float4 u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[tid];
     if constexpr (kHasU2) u = add4(u, reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[tid]);
     u = wire_push<kWire>(u, peer_slot, r, W, tid);
+    // the latent's row (kLat, no pair off the cards): tp_latent_ar_norm_kernel's partial, pushed beside the update
+    const bool dl = kLat && (a.lat.has_cpu == nullptr || *a.lat.has_cpu == 0);   // the same on every block and rank
+    const bool lt = dl && tid < (a.lat.width >> 2);
+    const size_t lrow = (size_t) a.lat.off + (size_t) r * a.lat.width * 4;
+    float4 lv = make_float4(0.f, 0.f, 0.f, 0.f), lg = lv;
+    if constexpr (kLat) {
+        if (lt) {
+            Slots sl;
+            load_slots(sl, a.lat.rw, a.lat.ids, a.lat.own_mask, nullptr, r, a.lat.k);
+            lv = masked_vec(sl, a.lat.ex_rows, nullptr, false, r, a.lat.k, a.lat.width, tid);
+            st_wt_v4_f32(reinterpret_cast<float4*>(peer_slot + lrow) + tid, lv);
+        }
+    }
     __syncthreads();
     uint32_t arrived = 0u;
     if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
@@ -200,6 +229,10 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         }
     }
 
+    if constexpr (kLat) {
+        if (lt) lg = reinterpret_cast<const float4*>(a.lat.norm)[tid];
+    }
+
     if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
     else if (tid >= 32 && a.pf_ptr) prefetch_l2_slice(a.pf_ptr, a.pf_bytes, tid - 32, blockDim.x - 32, blockIdx.x, gridDim.x);
     __syncthreads();
@@ -214,7 +247,16 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         xr[(size_t) s * nv + tid] = xv[s];
     }
     basalt::kernels::pdl_launch_dependents();
-    if (a.reads == 0) return;
+    float ls = 0.f;
+    if constexpr (kLat) {
+        if (lt) {
+            lv = pair_sum(sa.rank, lv, ld_cg_v4_f32(reinterpret_cast<const float4*>(my_slot + lrow) + tid));
+            ls += sq4(lv);
+        }
+        if (a.reads == 0 && !dl) return;
+    } else {
+        if (a.reads == 0) return;
+    }
 
     float4 ov[2];
     float ss[2] = {0.f, 0.f};
@@ -239,16 +281,32 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     for (int o = 16; o; o >>= 1) {
         ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+        if constexpr (kLat) ls += __shfl_xor_sync(0xffffffffu, ls, o);
     }
-    if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
+    if ((tid & 31) == 0) {
+        part[tid >> 5] = make_float2(ss[0], ss[1]);
+        if constexpr (kLat) lpart[tid >> 5] = ls;
+    }
     __syncthreads();
     if (tid == 0) {
         float2 t = make_float2(0.f, 0.f);
         const int nw = blockDim.x >> 5;
         for (int w = 0; w < nw; ++w) t.x += part[w].x, t.y += part[w].y;
         tot = t;
+        if constexpr (kLat) {   // block_sum's order: the warps in turn from 0 (past the latent's warps, + 0 changes nothing)
+            float l = 0.f;
+            for (int w = 0; w < nw; ++w) l += lpart[w];
+            ltot = l;
+        }
     }
     __syncthreads();
+    if constexpr (kLat) {
+        if (lt) {
+            const float il = 1.0f / sqrtf(ltot / (float) a.lat.width + a.eps);
+            reinterpret_cast<float4*>(a.lat.out + (size_t) r * a.lat.width)[tid] =
+                make_float4(lv.x * il * lg.x, lv.y * il * lg.y, lv.z * il * lg.z, lv.w * il * lg.w);
+        }
+    }
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
