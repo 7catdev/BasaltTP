@@ -28,7 +28,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
+    __shared__ uint32_t off_rows[kBatchCap / 32], any;
     const int n = rows * k;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
     if (threadIdx.x == 0) any = 0;
@@ -42,15 +42,16 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     }
     __syncthreads();
     if (!any) return;
-    uint32_t ticket = 0;
+    // The abort word is loaded relaxed here and consumed only after the ticket's read-back: its PCIe round trip overlaps
+    // the payload, so the ring costs one exposed round trip (the read-back) instead of two. An abort that is already set
+    // still sends no ring; the payload it lets through goes to mapped staging nothing reads once the bell is released.
+    uint32_t ticket = 0, stopped = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
-        stopped = bk::doorbell_load_acquire(&bell->abort);
+        stopped = bk::doorbell_load_relaxed(&bell->abort);
     }
-    __syncthreads();
-    if (stopped) return;
     // The payload is published at system scope (relaxed), ahead of the system fence and the ring's release.
     for (int i = threadIdx.x; i < n; i += kRingThreads)
         cuda::atomic_ref<int32_t, cuda::thread_scope_system>(ids_m[i]).store(ids[i], cuda::memory_order_relaxed);
@@ -70,7 +71,9 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         cuda::atomic_thread_fence(cuda::memory_order_seq_cst, cuda::thread_scope_system);
         // A system-scope fence alone can leave earlier posted writes to ids_m/x_m behind ring on PCIe;
         // read ticket back from host memory so the non-posted read completion flushes prior posted writes.
-        if (bk::doorbell_load_acquire(&bell->ticket) == ticket)
+        const uint32_t back = bk::doorbell_load_acquire(&bell->ticket);
+        if (stopped) return;
+        if (back == ticket)
             bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
         else
             bk::doorbell_store_release(&bell->abort, 1u);
