@@ -19,6 +19,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <utility>
@@ -445,6 +446,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
                   : settle_nocapture_.count(skey) != 0                            ? SMode::Direct
                                                                                   : SMode::Capture;
     if (smode == SMode::Capture) {
+        const auto cap_t0 = std::chrono::steady_clock::now();
         auto do_cap = [&](int rank, core::CapturedGraph& gr, std::string& er) -> bool {
             const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
             try {
@@ -458,6 +460,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         bool cap0 = false, cap1 = false;
         std::string e0, e1;
         m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
+        capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
             settle_graphs_.emplace(skey, std::move(gr0));
             r1_.settle_graphs.emplace(skey, std::move(gr1));
@@ -647,15 +650,32 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                                          w.lat, LT, LT, E, rows, st);
             bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
             cudaEventRecord(fork_ev, st);
-            if (rank == 0 && tp_ex->off_card()) tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
-            if (rank == 0 && tp_ex->off_card()) tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);
+            if (rank == 0 && tp_ex->off_card()) {
+                tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, side);
+                tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);
+            }
             {
                 const bk::PdlScope pdl(true, true);
                 moe_local_tp2(rank, w, b.moe, rows, side);
             }
-            // Record done_ev on side stream right after moe_local (off critical path: eliminates 4.8 us x 28 barrier on st!).
+            // Record done_ev on side stream right after moe_local (before latent AR / lat_up, which do not read expert slots).
             if (tp_ex->off_card()) tp_ex->mark_done(rank, b.moe.layer, side);
+            // Fused CPU doorbell wait + host-row merge + latent combine + P2P all-reduce + RMSNorm -> w.latn [rows][LT],
+            // then K-split lat_up -> w.routed: all on `side` over dedicated `tp_lat` sync, overlapped with
+            // gdp/sdsa + attn AR + sh_up + sh_down on `st`. Keep lat_up (and sh_up below) non-PDL after the two
+            // concurrent spinning AR kernels so neither can fill all SMs with pdl_wait() blocks while the other spins.
+            {
+                const bk::PdlScope pdl(false);
+                const auto db = (rank == 0 && tp_ex->off_card()) ? tp_ex->doorbell_r0() : TpExpertStore::DoorbellR0{};
+                const int half_lt = LT / 2;
+                tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
+                                               b.moe.lat_norm, eps, w.latn,
+                                               db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows,
+                                               db.bell, db.seq, m_.tp_lat(rank), side);
+                bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E,
+                                              rows, side);
+            }
             cudaEventRecord(join_ev, side);
         }
 
@@ -672,17 +692,11 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const StreamRead ffn_rd{b.ffn.read, b.ffn_norm, w.xf, w.xq};
         tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &ffn_rd, 1, eps, rows,
                           E, sync, st);
-        shared_expert_tp2(rank, w, b.moe, w.xf, rows, w.upd, true);
+        {
+            const bk::PdlScope sh_pdl(true, true);
+            shared_expert_tp2(rank, w, b.moe, w.xf, rows, w.upd, true);
+        }
         cudaStreamWaitEvent(st, join_ev, 0);
-        // Fused CPU doorbell wait + host-row merge + latent combine + P2P all-reduce + RMSNorm -> w.latn [rows][LT]
-        const auto db = (rank == 0 && tp_ex->off_card()) ? tp_ex->doorbell_r0() : TpExpertStore::DoorbellR0{};
-        const int half_lt = LT / 2;
-        tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
-                                       b.moe.lat_norm, eps, w.latn,
-                                       db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows, db.bell,
-                                       db.seq, sync, st);
-        // K-split lat_up [E][LT/2] reading half of w.latn (stride LT), fused with sh_down + AR + next stream_step!
-        bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
         StreamRead nrd[2];
         const int nn = block_reads(bi + 1, nrd);
         tp_ar_stream_step(w.streams, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows, E,
@@ -763,6 +777,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
 
     // Keep VRAM bounded at 64K context: prune graphs from older keys buckets and retry once on OOM before nocapture_.
     if (mode == Mode::Capture) {
+        const auto cap_t0 = std::chrono::steady_clock::now();
         if (graphs_.size() >= 8) {
             bool pruned = false;
             for (auto it = graphs_.begin(); it != graphs_.end();)
@@ -804,6 +819,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
             try_cap(gr0, gr1, cap0, cap1, e0, e1);
         }
+        capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
             graphs_.emplace(key, std::move(gr0));
             r1_.graphs.emplace(key, std::move(gr1));
@@ -816,6 +832,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             mode = Mode::Direct;
         } else { err = !cap0 ? e0 : e1; return false; }
     }
+    if (mode == Mode::Direct) window_cold_ = true;
 
     bool ok0 = false, ok1 = false;
     std::string e0, e1;

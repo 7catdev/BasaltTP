@@ -259,5 +259,59 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     }
 }
 
+// Fused MTP FFN all-reduce + residual add + RMSNorm (+ optional Q8_1 quantization): 1 block/row, W/4 threads.
+template <bool kMulti, bool kP2P>
+__global__ void __launch_bounds__(1024)
+tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ res,
+                          const float* __restrict__ norm, float eps, int W, float* __restrict__ out,
+                          void* __restrict__ out_q, SyncArgs sa) {
+    basalt::kernels::pdl_wait();
+    __shared__ uint64_t s_ep;
+    __shared__ float part[32];
+    __shared__ float tot;
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x;
+    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
+    __syncthreads();
+    const uint64_t ep = s_ep;
+    const int slot = (int) (ep & (basalt::kernels::TpSync::kSlots - 1));
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride + (size_t) r * W);
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * W);
+
+    const size_t off = (size_t) r * W;
+    const float4 loc = add4(reinterpret_cast<const float4*>(a + off)[tid],
+                            reinterpret_cast<const float4*>(b + off)[tid]);
+    st_wt_v4_f32(peer_v + tid, loc);
+    __syncthreads();
+    uint32_t arrived = 0u;
+    if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
+
+    // Preload residual and norm weights while the P2P write & peer signal fly.
+    const float4 rv = reinterpret_cast<const float4*>(res + off)[tid];
+    const float4 nm = reinterpret_cast<const float4*>(norm)[tid];
+
+    basalt::kernels::pdl_launch_dependents();
+    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    __syncthreads();
+
+    const float4 x = add4(rv, pair_sum(sa.rank, loc, ld_cg_v4_f32(my_v + tid)));
+    float ss = sq4(x);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((tid & 31) == 0) part[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) t += part[w];
+        tot = t;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(tot / (float) W + eps);
+    const float4 y = make_float4(x.x * inv * nm.x, x.y * inv * nm.y, x.z * inv * nm.z, x.w * inv * nm.w);
+    reinterpret_cast<float4*>(out + off)[tid] = y;
+    if (out_q) q8_1_put4(y, static_cast<Q81*>(out_q) + (size_t) r * (W >> 5), tid);
+}
+
 }  // namespace
 }  // namespace basalt::models::mistral5

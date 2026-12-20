@@ -925,6 +925,7 @@ int main(int argc, char** argv) {
             test_latent_ar(rk);
             test_add_ar(rk, "");
             test_mtp(rk, "");
+            test_mtp_ffn_ar_norm(rk);
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
             test_draft_screen(rk, draft);

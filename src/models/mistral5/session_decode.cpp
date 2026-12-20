@@ -19,6 +19,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
+    window_cold_ = false;
+    capture_ms_ = 0.0;
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = true;   // until the window is in

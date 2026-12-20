@@ -14,6 +14,7 @@
 #include "basalt/kernels/tp_allreduce.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -92,16 +93,12 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         shared_expert_tp2(rank, w, mt.moe, w.xf, 1, w.upd, false);
         const int half_lt = LT / 2;
         bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, 1, st);
-        // Second 1-CTA fused P2P all-reduce for sh_down + lat_up (3072)!
-        tp_add_allreduce_f32(w.upd, w.routed, w.upd, E, sync, st);
-
-        add(w.upd, ds.res, w.upd, E, st);
-        bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, st);
+        // Fused P2P all-reduce (sh_down + lat_up) + residual add + RMSNorm + Q8_1 quantization in 1 launch!
+        tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
 
         // Both GPUs screen 50% of the subset draft vocab in parallel, then reduce the 16-byte partial over P2P
         // into identical (token_id, prob) on both ranks (cuts mx_screen_score_kernel time in half!).
         float* lp = ds.lp + (size_t) j * bk::kLogprobStride;
-        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, st);
         bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
                                    partial, st);
         tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st);
@@ -157,9 +154,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
     const int half_lt = LT / 2;
     bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
-    tp_add_allreduce_f32(w.upd, w.routed, w.upd, rows * E, sync, st);
-    add(w.upd, res, w.upd, (int64_t) rows * E, st);
-    bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, st);
+    tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, w.hn, nullptr, sync, st);
 
     tp_accept_row(pick, w.io, rows, w.hn, E, ds.hin, out, st);
     bk::native_quantize_q8_1(ds.hin, w.xq, E, 1, st);
@@ -197,6 +192,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                                                                     : Mode::Capture;
 
     if (steps > 0 && mode == Mode::Capture) {
+        const auto cap_t0 = std::chrono::steady_clock::now();
         if (ds_.graphs.size() >= 8) {
             bool pruned = false;
             for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();)
@@ -226,6 +222,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
             ds_.graphs.clear(); graphs_.clear(); gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
             m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
         }
+        capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
             ds_.graphs.emplace(key, std::move(gr0)); r1_.ds.graphs.emplace(key, std::move(gr1));
             mode = Mode::Replay;

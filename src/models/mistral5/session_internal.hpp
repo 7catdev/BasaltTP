@@ -137,6 +137,8 @@ public:
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
+    bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
@@ -375,6 +377,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool window_cold_ = false;               // the last window ran uncaptured (window_cold)
+    double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
 };
 
 }  // namespace basalt::models::mistral5

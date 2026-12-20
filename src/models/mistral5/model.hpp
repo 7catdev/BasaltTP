@@ -151,6 +151,7 @@ public:
     TpWorker& tp_worker() const { return *tp_worker_; }
     TpLaunchGate& tp_gate() const { return tp_gate_; }
     basalt::kernels::TpSync& tp_dec(int rank) { return tp_dec_[rank]; }
+    basalt::kernels::TpSync& tp_lat(int rank) { return tp_lat_[rank]; }
     basalt::kernels::TpSync& tp_mtp(int rank) { return tp_mtp_[rank]; }
     basalt::kernels::TpSync& tp_pf(int rank) { return tp_pf_[rank]; }
     void tp_abort_all();
@@ -217,6 +218,7 @@ private:
     std::unique_ptr<TpWorker> tp_worker_;
     mutable TpLaunchGate tp_gate_;
     basalt::kernels::TpSync tp_dec_[2];
+    basalt::kernels::TpSync tp_lat_[2];
     basalt::kernels::TpSync tp_mtp_[2];
     basalt::kernels::TpSync tp_pf_[2];
     std::vector<uint8_t> kshard_stage_;

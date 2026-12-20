@@ -11,7 +11,9 @@
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/tp_sync.cuh"
 #include "q8_1_put.cuh"
@@ -878,6 +880,35 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
         tp_mtp_sdsa_piece(x_in + off, sdsa_partial + off, res_out + off, std::min(cap, width_e - off), sync, cs);
     if (width_l > 0)
         tp_latent_combine_allreduce_norm(ex_rows, rw, ids, own_mask, 1, k, width_l, lat_norm, eps, lat_out, sync, stream);
+}
+
+void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const float* norm, float eps, int rows,
+                        int width, float* out, void* out_q, const basalt::kernels::TpSync& sync, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || !aligned16(a) || !aligned16(b) || !aligned16(res) || !aligned16(norm) || !aligned16(out))
+        throw std::runtime_error("mistral5 tp_mtp_ffn_ar_norm: width % 4 and 16-byte alignment required");
+    need_sync(sync, "tp_mtp_ffn_ar_norm");
+    cudaStream_t cs = (cudaStream_t) stream;
+    const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
+                      (int64_t) rows * width <= sync.max_f32_elems;
+    if (!fast) {
+        tp_add_allreduce_f32(a, b, out, rows * width, sync, stream);
+        add(out, res, out, (int64_t) rows * width, stream);
+        bk::rms_norm_rows(out, norm, rows, width, eps, out, stream);
+        if (out_q) bk::native_quantize_q8_1(out, out_q, width, rows, stream);
+        return;
+    }
+    const dim3 grid((unsigned) rows), thr((unsigned) (width >> 2));
+    if (rows == 1)
+        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<false, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
+                       out_q, sync_args(sync));
+    else if (sync.link == TpLink::P2P)
+        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
+                       out_q, sync_args(sync));
+    else
+        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, false>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
+                       out_q, sync_args(sync));
+    check("tp_mtp_ffn_ar_norm");
 }
 
 void f32_to_bf16_strided(const float* x, int64_t ldx, uint16_t* y, int rows, int64_t cols, void* stream) {

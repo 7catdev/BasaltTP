@@ -68,15 +68,13 @@ void add_dev_peer(core::LoadPlan& reads, const void* src, int from_device, uint6
 
 void Mistral5Model::tp_abort_all() {
     tp_gate_.abort();
-    if (tp_dec_[0].valid()) bk::tp_sync_abort(tp_dec_[0]);
-    if (tp_mtp_[0].valid()) bk::tp_sync_abort(tp_mtp_[0]);
-    if (tp_pf_[0].valid()) bk::tp_sync_abort(tp_pf_[0]);
+    for (auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid()) bk::tp_sync_abort(p[0]);
 }
 
 bool Mistral5Model::tp_timed_out_any() const {
-    return (tp_dec_[0].valid() && (bk::tp_sync_timed_out(tp_dec_[0]) || bk::tp_sync_timed_out(tp_dec_[1]))) ||
-           (tp_mtp_[0].valid() && (bk::tp_sync_timed_out(tp_mtp_[0]) || bk::tp_sync_timed_out(tp_mtp_[1]))) ||
-           (tp_pf_[0].valid() && (bk::tp_sync_timed_out(tp_pf_[0]) || bk::tp_sync_timed_out(tp_pf_[1])));
+    for (const auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_})
+        if (p[0].valid() && (bk::tp_sync_timed_out(p[0]) || bk::tp_sync_timed_out(p[1]))) return true;
+    return false;
 }
 
 bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
@@ -85,7 +83,7 @@ bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
         if (!pair[0].valid()) return true;
         return bk::tp_sync_recover(pair, wait_ms, err);
     };
-    const bool ok = rec(tp_dec_) && rec(tp_mtp_) && rec(tp_pf_);
+    const bool ok = rec(tp_dec_) && rec(tp_lat_) && rec(tp_mtp_) && rec(tp_pf_);
     if (ok) tp_gate_.reset();
     return ok;
 }
@@ -581,7 +579,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     // Allocate decode (and MTP) TpSync pairs up front so their mailboxes are accounted for in free VRAM.
     // Decode max_f32_elems = 65536 (>= 65536 enables head top-k inbox; holds up to 16 rows x 3072 = 49152 floats).
+    // Side-stream latent AR sync (tp_lat_) holds up to 16 rows x 768 = 12288 floats (256 KiB/card).
     if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 65536, 0, tp_link_, err)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, 16384, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
     if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, 4096, 0, tp_link_, err)) return fail(err);
 

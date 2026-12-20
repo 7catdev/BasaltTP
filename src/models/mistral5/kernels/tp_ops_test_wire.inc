@@ -429,3 +429,61 @@ void test_div_misc(Ranks& rk, bool p2p, bool once) {
         expect(bad == 0, "gather_rows_tp2 striped on GPU %d: %zu bytes differ", dev, bad);
     }
 }
+
+void test_mtp_ffn_ar_norm(Ranks& rk) {
+    const int W = 3072;
+    const float eps = 1e-5f;
+    for (const int rows : {1, 5}) {
+        const size_t n = (size_t) rows * W, qb = (size_t) rows * (W / 32) * 36;
+        Rng rng{(uint64_t) (9910 + rows * 31 + (rk.link == bk::TpLink::P2P ? 0 : 7))};
+        std::vector<float> ha[2], hb[2], hres(n), hnm(W);
+        for (int r = 0; r < 2; ++r) {
+            ha[r].resize(n); hb[r].resize(n);
+            for (size_t i = 0; i < n; ++i) { ha[r][i] = rng.uni(-2.f, 2.f); hb[r][i] = rng.uni(-2.f, 2.f); }
+        }
+        for (float& v : hres) v = rng.uni(-2.f, 2.f);
+        for (float& v : hnm) v = rng.uni(0.5f, 1.5f);
+        // FP64 reference per row.
+        std::vector<float> ref(n);
+        for (int row = 0; row < rows; ++row) {
+            double ss = 0.0;
+            std::vector<double> tmp(W);
+            for (int c = 0; c < W; ++c) {
+                const size_t i = (size_t) row * W + c;
+                const float s0 = ha[0][i] + hb[0][i], s1 = ha[1][i] + hb[1][i];
+                const double x = (double) (hres[i] + (s0 + s1));
+                tmp[c] = x; ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / (double) W + (double) eps);
+            for (int c = 0; c < W; ++c) ref[(size_t) row * W + c] = (float) (tmp[c] * inv * (double) hnm[c]);
+        }
+        DBuf<float> da[2] = {{0, n}, {1, n}}, db[2] = {{0, n}, {1, n}}, dres[2] = {{0, n}, {1, n}},
+                    dnm[2] = {{0, (size_t) W}, {1, (size_t) W}}, dout[2] = {{0, n}, {1, n}};
+        DBuf<uint8_t> dq[2] = {{0, qb}, {1, qb}}, dq_ref(0, qb);
+        for (int r = 0; r < 2; ++r) { da[r].up(ha[r]); db[r].up(hb[r]); dres[r].up(hres); dnm[r].up(hnm); }
+        const bool want_q = rows == 1;
+        auto op = [&](int r, cudaStream_t s) {
+            m5::tp_mtp_ffn_ar_norm(da[r].p, db[r].p, dres[r].p, dnm[r].p, eps, rows, W, dout[r].p,
+                                   want_q ? dq[r].p : nullptr, rk.sync[r], s);
+        };
+        rk.run(op);
+        const auto o0 = dout[0].down(), o1 = dout[1].down();
+        expect(o0 == o1 && rk.healthy(), "tp_mtp_ffn_ar_norm %s rows=%d: ranks bit-identical", rk.name(), rows);
+        float max_d = 0.f;
+        for (size_t i = 0; i < n; ++i) max_d = std::max(max_d, std::fabs(o0[i] - ref[i]));
+        expect(max_d < 1e-5f, "tp_mtp_ffn_ar_norm %s rows=%d: max diff %.2e vs FP64", rk.name(), rows, max_d);
+        if (want_q) {
+            CK(cudaSetDevice(0));
+            bk::native_quantize_q8_1(dout[0].p, dq_ref.p, W, rows, rk.st[0]);
+            CK(cudaStreamSynchronize(rk.st[0]));
+            expect(dq[0].down() == dq_ref.down() && dq[0].down() == dq[1].down(),
+                   "tp_mtp_ffn_ar_norm %s rows=%d: q8_1 bits match native_quantize_q8_1", rk.name(), rows);
+        }
+        Graphs gr(rk, op);
+        for (int rep = 0; rep < 6; ++rep) {
+            gr.replay();
+            expect(dout[0].down() == o0 && dout[1].down() == o1,
+                   "tp_mtp_ffn_ar_norm %s rows=%d replay %d: exact", rk.name(), rows, rep);
+        }
+    }
+}

@@ -83,6 +83,7 @@ Mistral5Model::~Mistral5Model() {
         tp_experts_.reset();
         basalt::kernels::tp_sync_free(tp_pf_);
         basalt::kernels::tp_sync_free(tp_mtp_);
+        basalt::kernels::tp_sync_free(tp_lat_);
         basalt::kernels::tp_sync_free(tp_dec_);
         if (tp_worker_ && tp_worker_->active()) {
             tp_worker_->run([this] {
