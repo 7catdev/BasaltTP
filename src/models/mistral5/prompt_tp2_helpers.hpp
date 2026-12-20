@@ -43,12 +43,11 @@ inline bool pf_bf16_streams_env() {
     return v;
 }
 
-inline bool pf_one_pass_route() {
-    static const bool v = [] {
-        const char* e = std::getenv("BASALT_M5_TP_PF_1PASS_ROUTE");
-        return !(e && e[0] == '0');
-    }();
-    return v;
+/// BASALT_M5_TP_PF_1PASS_ROUTE=1|0 picks the one-pass (BF16 hi) or two-pass (hi + lo) router; unset, `dflt`.
+inline bool pf_one_pass_route(bool dflt) {
+    const char* e = std::getenv("BASALT_M5_TP_PF_1PASS_ROUTE");
+    if (e && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
+    return dflt;
 }
 
 inline void* stream_row_ptr(void* base, int64_t r0, int64_t E, bool bf16_streams) {
@@ -588,6 +587,47 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
     } else {
         (void) cudaGetLastError();
     }
+}
+
+// One 256-row BF16 and FP8 sliced all-reduce and SP exchange on both ranks, so their kernels are loaded before
+// start_rank_pf queues the cold-expert H2D: a lazily loaded module stalls the context until in-flight copies drain.
+// Symmetric on both ranks (every begin has its end), it leaves the pair's epochs and events as a real exchange does.
+inline void warm_tp_exchange(Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1) {
+    const Geometry& g = m.local_geo();
+    const int E = g.n_embd, LT = g.n_latent, W = 256;
+    auto run = [&](int r, TpRankPf& p) {
+        const cudaStream_t st = m.stream(r);
+        const bk::TpSync& sync = m.tp_pf(r);
+        cudaMemsetAsync(p.w.upd, 0, (size_t) W * E * 4, st);
+        if (bk::tp_sliced_bf16_fits(sync, W, LT)) {
+            const bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(p.w.upd, W, LT, sync, st);
+            for (int s = 0; s < sl.slices; ++s) {
+                const uint16_t *lo = nullptr, *hi = nullptr;
+                bk::tp_sliced_slice_bf16(sl, s, sync, st, lo, hi);
+            }
+            bk::tp_sliced_end_bf16(sl, sync, st);
+        }
+        if (bk::tp_sliced_fp8_fits(sync, W, E)) {
+            const bk::TpSlicedFp8 sl = bk::tp_sliced_begin_fp8(p.w.upd, W, E, sync, st);
+            for (int s = 0; s < sl.slices; ++s) {
+                const uint8_t *lc = nullptr, *ls = nullptr, *hc = nullptr, *hs = nullptr;
+                bk::tp_sliced_slice_fp8(sl, s, sync, st, lc, ls, hc, hs);
+            }
+            bk::tp_sliced_end_fp8(sl, sync, st);
+        }
+        bk::TpSpPlan pl{};
+        if (bk::tp_sp_plan(sync, W, E, W, pl)) {
+            const bk::TpSp op = bk::tp_sp_begin(pl, p.w.upd, nullptr, sync, st);
+            for (int s = pl.own_lo(r); s < pl.own_hi(r); ++s) {
+                const uint8_t *qc = nullptr, *qs = nullptr;
+                bk::tp_sp_peer_partial(op, s, sync, st, qc, qs);
+                bk::tp_sp_push(op, s, nullptr, 0, sync, st);
+            }
+            bk::tp_sp_end(op, sync, st);
+        }
+        cudaStreamSynchronize(st);
+    };
+    m.tp_worker().run_pair([&] { run(0, rk0); }, [&] { run(1, rk1); });
 }
 
 template <class Produce, class Between, class OnSlice>
