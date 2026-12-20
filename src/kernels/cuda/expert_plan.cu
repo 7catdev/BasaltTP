@@ -116,9 +116,11 @@ __global__ void __launch_bounds__(256) sort_count_kernel(const int32_t* __restri
 // One block: each expert's first entry (bounds) and each counting block's first entry of each expert (counts, in place).
 __global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restrict__ counts, int n_blocks, int n_expert,
                                                                int pairs, int32_t* __restrict__ bounds) {
-    __shared__ int32_t total[kMaxExpert];
+    constexpr int kWarps = kMaxExpert / 32;
+    __shared__ int32_t wsum[kWarps];
     __shared__ int32_t all;
     const int e = threadIdx.x;
+    const int lane = e & 31, warp = e >> 5;
     int run = 0;
     if (e < n_expert)
         for (int b = 0; b < n_blocks; ++b) {
@@ -126,49 +128,87 @@ __global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restri
             counts[(size_t) b * n_expert + e] = run;
             run += c;
         }
-    total[e] = e < n_expert ? run : 0;
+    const int t = e < n_expert ? run : 0;
+    int inc = t;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 31) wsum[warp] = inc;
     __syncthreads();
-    if (e == 0) {
-        int at = 0;
-        for (int x = 0; x < n_expert; ++x) {
-            const int t = total[x];
-            total[x] = at;
-            at += t;
+    if (warp == 0) {
+        int ws = lane < kWarps ? wsum[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < kWarps; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, ws, o);
+            if (lane >= o) ws += v;
         }
-        all = at;
+        if (lane < kWarps) wsum[lane] = ws;
+        if (lane == kWarps - 1) all = ws;
     }
     __syncthreads();
+    const int exc = (warp > 0 ? wsum[warp - 1] : 0) + (inc - t);
     if (e < n_expert) {
-        bounds[e] = total[e];
-        for (int b = 0; b < n_blocks; ++b) counts[(size_t) b * n_expert + e] += total[e];
+        bounds[e] = exc;
+        for (int b = 0; b < n_blocks; ++b) counts[(size_t) b * n_expert + e] += exc;
     }
     if (e == 0) bounds[n_expert] = all;
 }
 
-// One warp a counting block: its pairs in order, 32 at a time; a pair's place is its expert's next entry plus the lanes
-// before it with the same expert, so the entries of an expert keep the pairs' order.
-__global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_expert,
-                                                          const int32_t* __restrict__ counts, int32_t* __restrict__ tok,
-                                                          int32_t* __restrict__ dst, int32_t* __restrict__ exp) {
-    __shared__ int32_t next[kMaxExpert];
-    const int lane = threadIdx.x;
-    for (int e = lane; e < n_expert; e += 32) next[e] = counts[(size_t) blockIdx.x * n_expert + e];
+// 8 warps a counting block: each warp counts its contiguous slice of pairs in order (saving each pair's local rank in
+// registers), then a coalesced cross-warp prefix scan computes each warp's exact starting offset per expert so all 8
+// warps scatter in parallel with zero atomics and exact pair-order stability.
+constexpr int kScatWarps = 8;
+template <int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_expert,
+                    const int32_t* __restrict__ counts, int32_t* __restrict__ tok, int32_t* __restrict__ dst,
+                    int32_t* __restrict__ exp) {
+    constexpr int kChunk = kSortPairs / kWarps;
+    constexpr int kIters = kChunk / 32;
+    static_assert(kChunk * kWarps == kSortPairs && kIters * 32 == kChunk, "scatter tiling");
+    __shared__ int32_t s_wcnt[kWarps * kMaxExpert];
+    const int tid = threadIdx.x;
+    const int w = tid >> 5, lane = tid & 31;
+    for (int e = lane; e < n_expert; e += 32) s_wcnt[w * kMaxExpert + e] = 0;
     __syncwarp();
     const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
-    for (int i0 = lo; i0 < hi; i0 += 32) {
-        const int i = i0 + lane;
+    const int wlo = lo + w * kChunk;
+    int ev[kIters], lr[kIters];
+#pragma unroll
+    for (int j = 0; j < kIters; ++j) {
+        const int i = wlo + j * 32 + lane;
         const int e = i < hi ? ids[i] : -1;
         const unsigned same = __match_any_sync(0xffffffffu, e);
         const int rank = __popc(same & ((1u << lane) - 1u));
+        ev[j] = e;
+        if (e >= 0) lr[j] = s_wcnt[w * kMaxExpert + e] + rank;
+        __syncwarp();
+        if (e >= 0 && rank == 0) s_wcnt[w * kMaxExpert + e] += __popc(same);
+        __syncwarp();
+    }
+    __syncthreads();
+    for (int e = tid; e < n_expert; e += kWarps * 32) {
+        int acc = counts[(size_t) blockIdx.x * n_expert + e];
+#pragma unroll
+        for (int ww = 0; ww < kWarps; ++ww) {
+            const int c = s_wcnt[ww * kMaxExpert + e];
+            s_wcnt[ww * kMaxExpert + e] = acc;
+            acc += c;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kIters; ++j) {
+        const int e = ev[j];
         if (e >= 0) {
-            const int at = next[e] + rank;
+            const int i = wlo + j * 32 + lane;
+            const int at = s_wcnt[w * kMaxExpert + e] + lr[j];
             tok[at] = i / k;
             dst[at] = i;
             exp[at] = e;
         }
-        __syncwarp();
-        if (e >= 0 && rank == 0) next[e] += __popc(same);
-        __syncwarp();
     }
 }
 
@@ -223,7 +263,7 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
     check("moe_sort/count");
     sort_scan_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_expert, pairs, bounds);
     check("moe_sort/scan");
-    sort_scatter_kernel<<<nb, 32, 0, s>>>(ids, pairs, k, n_expert, counts, tok, dst, exp);
+    sort_scatter_kernel<kScatWarps><<<nb, kScatWarps * 32, 0, s>>>(ids, pairs, k, n_expert, counts, tok, dst, exp);
     check("moe_sort/scatter");
 }
 
