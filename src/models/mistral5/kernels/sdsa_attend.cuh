@@ -155,10 +155,10 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
 template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
-__device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
-                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+__device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+                                  const int32_t* __restrict__ sel, int heads, int top_k, float scale,
+                                  const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
+                                  float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
     static_assert(MAX_H == 8 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8 or kSdsaMaxHeads");
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
@@ -169,7 +169,6 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
     const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
-    __shared__ __align__(16) AttnSmem<MAX_H> sm;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -367,6 +366,16 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
         }
         if (tid < heads) parts[pi + tid] = {sm.m[tid], sm.l[tid]};
     }
+}
+
+template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+__device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
+                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
+                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+    __shared__ __align__(16) AttnSmem<MAX_H> sm;
+    attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
+                                           r0, sm);
 }
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,

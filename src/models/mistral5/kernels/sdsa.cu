@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
+#include "sdsa_attend_tc.cuh"
 #include "sdsa_topk.cuh"
 
 #include <cuda_fp8.h>
@@ -591,6 +592,59 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(
                                        out, r0);
 }
 
+template <KvFmt F, int MAX_H = kSdsaMaxHeads>
+__global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
+    const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    const int r = r0 + (int) blockIdx.x;
+    const int32_t n = pos[r] + 1;
+    const int32_t nk = n > top_k ? top_k : n;
+    constexpr bool kCanTc = (F == KvFmt::Int8)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                            || (F == KvFmt::Fp8)
+#endif
+        ;
+    if constexpr (kCanTc) {
+        if (nk > kAttnChunk) return;
+    }
+    attend_tiles_stage<F, true, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr,
+                                       out, r0);
+}
+
+template <KvFmt F, int MAX_H = kSdsaMaxHeads>
+__global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
+    const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    const int r = r0 + (int) blockIdx.x;
+    const int32_t n = pos[r] + 1;
+    const int32_t nk = n > top_k ? top_k : n;
+    constexpr bool kCanTc = (F == KvFmt::Int8)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                            || (F == KvFmt::Fp8)
+#endif
+        ;
+    if constexpr (kCanTc) {
+        if (nk <= kAttnChunk) return;
+        attend_rows_tc_stage<F, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
+                                       *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem));
+    }
+}
+
+template <KvFmt F, int MAX_H>
+void ensure_attend_tc_smem(cudaStream_t st) {
+    (void) st;
+    static std::atomic<int> state[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (state[dev].load(std::memory_order_acquire) != 0) return;
+    constexpr int smem = (int) sizeof(AttnTcSmem<MAX_H>);
+    const bool ok = cudaFuncSetAttribute(attend_rows_tc_kernel<F, MAX_H>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         smem) == cudaSuccess;
+    if (!ok) throw std::runtime_error("mistral5 sdsa_attend_rows: failed to opt in dynamic smem");
+    state[dev].store(1, std::memory_order_release);
+}
+
 template <bool Q8>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
@@ -856,20 +910,36 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     const bool h8 = heads <= 8;
     switch (c.fmt) {
         case KvFmt::Fp8:
-            if (h8)
-                attend_rows_kernel<KvFmt::Fp8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
-                                                                                            top_k, scale, c.kv, cs, out, 0);
-            else
-                attend_rows_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+            if (h8) {
+                ensure_attend_tc_smem<KvFmt::Fp8, 8>(st);
+                attend_rows_tc_kernel<KvFmt::Fp8, 8><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
                     q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                attend_rows_small_kernel<KvFmt::Fp8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            } else {
+                ensure_attend_tc_smem<KvFmt::Fp8, kSdsaMaxHeads>(st);
+                attend_rows_tc_kernel<KvFmt::Fp8, kSdsaMaxHeads>
+                    <<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<kSdsaMaxHeads>), st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                attend_rows_small_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            }
             break;
         case KvFmt::Int8:
-            if (h8)
-                attend_rows_kernel<KvFmt::Int8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
-                                                                                             top_k, scale, c.kv, cs, out, 0);
-            else
-                attend_rows_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+            if (h8) {
+                ensure_attend_tc_smem<KvFmt::Int8, 8>(st);
+                attend_rows_tc_kernel<KvFmt::Int8, 8><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
                     q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                attend_rows_small_kernel<KvFmt::Int8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            } else {
+                ensure_attend_tc_smem<KvFmt::Int8, kSdsaMaxHeads>(st);
+                attend_rows_tc_kernel<KvFmt::Int8, kSdsaMaxHeads>
+                    <<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<kSdsaMaxHeads>), st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                attend_rows_small_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            }
             break;
         case KvFmt::Bf16:
             if (h8)
