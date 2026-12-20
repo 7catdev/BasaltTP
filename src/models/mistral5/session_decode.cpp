@@ -38,7 +38,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 draws_.bias() == nullptr &&
                 (r.sampling == nullptr ||
                  (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
-                  r.sampling->top_ids == nullptr && !r.sampling->draw_drafts &&
+                  r.sampling->top_ids == nullptr &&
                   (r.sampling->penalty_last_n == 0 ||
                    (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
                     r.sampling->penalty_present == 0.0f))));
@@ -48,7 +48,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 (r.sampling == nullptr ||
                  ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
             // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
-            // MMVQ whenever logits are returned, modifiers/masks/penalties/draw_drafts apply, or top_k is unbounded.
+            // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
+            // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
             const bool vhead_safe =
                 want_greedy_only ||
                 (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
