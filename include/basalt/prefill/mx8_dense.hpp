@@ -34,4 +34,15 @@ void dense(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t t
 /// kDenseMaxOut outputs. The caller sends any other product elsewhere.
 bool dense_fits(int64_t cols, const DenseOut* outs, int n);
 
+/// Whether `dense_relu2_mxfp8` takes a product of this shape: cols a multiple of 512, rows a multiple of 128, and
+/// 16-byte-aligned `w` and `out_mxfp8`.
+bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8);
+
+/// Single-weight dense product fused with clamped squared ReLU and MXFP8 activation quantization:
+/// h[t][r] = max(cap * fast_tanh(y[t][r] / cap), 0)^2 written directly into MXFP8 planes `out_mxfp8`
+/// (act_bytes(tokens, rows): E4M3 codes [tokens][rows], then UE8M0 scales at scale_off(tokens, rows)),
+/// matching moe_mxfp8::run with relu2_act bit for bit.
+void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* act, int64_t tokens,
+                       float cap, void* out_mxfp8, void* stream);
+
 }  // namespace basalt::prefill::mxfp8

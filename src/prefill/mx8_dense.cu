@@ -25,6 +25,7 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -80,8 +81,16 @@ struct Args {
     TmaDesc tm[1 + kDenseMaxOut];   // the activation codes, then each segment's weight codes
     Seg seg[kDenseMaxOut];
     const uint8_t* a_scale;         // [tokens][cols / 32] UE8M0
+    uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (when RELU2)
+    float relu2_cap;                // soft clamp for squared ReLU (when RELU2)
     int nseg, ntok, tok_tiles, row_tiles, group, k_tiles, tiles, bf16;   // k_tiles: blocks (128 K) a row
 };
+
+__device__ __forceinline__ float fast_tanh_r2(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
 
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa, unsigned sfb,
@@ -98,7 +107,7 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 // The whole product for the tiles of CTA `cta` of `ctas` (tiles cta, cta + ctas, ...): the producer warp's copies, the consumers'
 // mma chains and stores. `raw`: the dynamic shared memory, 1024-byte aligned (the 128-byte swizzle's atoms).
-template <class C>
+template <class C, bool RELU2 = false>
 __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, unsigned char* raw) {
     constexpr int BT = C::BT, WT = C::WT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
     constexpr int ACT = C::ACT;
@@ -212,8 +221,70 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         }
         const Seg& sg = p.seg[si];
         const int rw = row0 + wrw * WROW;
+        if constexpr (RELU2) {
+            static_assert(WROW == 64 && MR == 8, "relu2 epilogue expects 64 rows (2 MXFP8 blocks) per warp");
+            const float cap = p.relu2_cap, inv_cap = 1.0f / cap;
+            const int64_t F = sg.rows;
+            const int blk0 = rw >> 5;
+            uint8_t* out_codes = static_cast<uint8_t*>(sg.dst);
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = tok0 + wtk * WTOK + mt * 16 + g + h * 8;
+                    const bool live = tk < p.ntok;
+                    unsigned sbs[2];
+#pragma unroll
+                    for (int hb = 0; hb < 2; ++hb) {
+                        float v[8];
+                        float amax = 0.0f;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r)
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                const float x = acc[mt][hb * 4 + r][2 * h + e];
+                                const float c = x > 0.0f ? cap * fast_tanh_r2(x * inv_cap) : 0.0f;
+                                v[2 * r + e] = c * c;
+                                amax = fmaxf(amax, v[2 * r + e]);
+                            }
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                        uint8_t sb = 0u;
+                        float inv = 0.0f;
+                        if (amax > 0.0f) {
+                            const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                            int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                            e = max(-127, min(127, e));
+                            sb = (uint8_t) (e + 127);
+                            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+                        }
+                        sbs[hb] = sb;
+                        unsigned pp[4];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r)
+                            pp[r] = (unsigned) (uint16_t) __nv_cvt_float2_to_fp8x2(
+                                make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                        // Transpose 4 lanes x 4 uint16_t pairs -> 1 coalesced 8B (uint2) store per lane (32B sector).
+                        const unsigned odd_q = (unsigned) (q & 1);
+                        const unsigned y01 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[0] : pp[1], 1);
+                        const unsigned r01 = odd_q ? (y01 | (pp[1] << 16)) : (pp[0] | (y01 << 16));
+                        const unsigned y23 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[2] : pp[3], 1);
+                        const unsigned r23 = odd_q ? (y23 | (pp[3] << 16)) : (pp[2] | (y23 << 16));
+                        const bool hi_q = (q & 2) != 0;
+                        const unsigned got = __shfl_xor_sync(0xffffffffu, hi_q ? r01 : r23, 2);
+                        const uint2 packed = hi_q ? make_uint2(got, r23) : make_uint2(r01, got);
+                        if (live) {
+                            *reinterpret_cast<uint2*>(out_codes + (int64_t) tk * F + rw + hb * 32 + q * 8) = packed;
+                        }
+                    }
+                    if (live && q == 0) {
+                        *reinterpret_cast<uint16_t*>(p.relu2_scales + (int64_t) tk * (F >> 5) + blk0) =
+                            (uint16_t) (sbs[0] | (sbs[1] << 8));
+                    }
+                }
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int tk = tok0 + wtk * WTOK + mt * 16 + g + h * 8;
@@ -265,13 +336,14 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                             make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
                 }
             }
+        }
     }
 }
 
-template <class C>
+template <class C, bool RELU2 = false>
 __global__ void __launch_bounds__(C::NT, 1) dense_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(1024) unsigned char raw[];
-    dense_tiles<C>(p, (int) blockIdx.x, (int) gridDim.x, raw);
+    dense_tiles<C, RELU2>(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -346,9 +418,15 @@ bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
     return true;
 }
 
+bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8) {
+    return cols > 0 && cols % 512 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0 &&
+           ((uintptr_t) out_mxfp8 & 15) == 0;
+}
+
 namespace {
-template <class C>
-void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16, void* stream) {
+template <class C, bool RELU2 = false>
+void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16, float relu2_cap,
+            uint8_t* relu2_scales, void* stream) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -357,14 +435,14 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
         std::exit(1);
     }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(dense_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(dense_kernel<C, RELU2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
             basalt::log::error("basalt", "prefill mxfp8 dense: shared-memory opt-in failed");
             std::exit(1);
         }
         // the swizzled reads need the dynamic shared memory on a 1024-byte boundary; static shared memory in the kernel
         // that is not whole 1024-byte units could move it, so the kernel is checked once here, not on every load
         cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, dense_kernel<C>) != cudaSuccess || fa.sharedSizeBytes % 1024 != 0) {
+        if (cudaFuncGetAttributes(&fa, dense_kernel<C, RELU2>) != cudaSuccess || fa.sharedSizeBytes % 1024 != 0) {
             basalt::log::error("basalt", "prefill mxfp8 dense: %zu bytes of static shared memory break the 1024-byte base",
                                fa.sharedSizeBytes);
             std::exit(1);
@@ -388,6 +466,8 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
         tiles += (int) ((o.rows + BR - 1) / BR);
     }
     p.a_scale = static_cast<const uint8_t*>(act) + scale_off(tokens, cols);
+    p.relu2_scales = relu2_scales;
+    p.relu2_cap = relu2_cap;
     p.nseg = n;
     p.ntok = (int) tokens;
     p.tok_tiles = (int) ((tokens + BT - 1) / BT);
@@ -398,8 +478,8 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     // the group's activation codes a quarter of the L2, every token tile when they all fit
     p.group = (int) std::max<int64_t>(1, std::min<int64_t>(p.tok_tiles, (int64_t) l2_bytes() / 4 / ((int64_t) BT * cols)));
     const int grid = std::min(p.tiles, sm_count());
-    dense_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
-    ck("gemm");
+    dense_kernel<C, RELU2><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
+    ck(RELU2 ? "gemm_relu2_mxfp8" : "gemm");
 }
 }  // namespace
 
@@ -411,7 +491,21 @@ void dense(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t t
                            (long long) tokens);
         std::exit(1);
     }
-    launch<Tile>(outs, n, cols, act, tokens, bf16, stream);
+    launch<Tile, false>(outs, n, cols, act, tokens, bf16, 0.0f, nullptr, stream);
+}
+
+void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* act, int64_t tokens,
+                       float cap, void* out_mxfp8, void* stream) {
+    if (tokens <= 0) return;
+    if (!dense_relu2_fits(cols, w, rows, out_mxfp8) || tokens >= (int64_t) 1 << 24 || ((uintptr_t) act & 15) != 0 ||
+        !(cap > 0.0f)) {
+        basalt::log::error("basalt", "prefill mxfp8 dense_relu2_mxfp8: [%lld x %lld], %lld tokens, cap=%g",
+                           (long long) rows, (long long) cols, (long long) tokens, cap);
+        std::exit(1);
+    }
+    const DenseOut out = {w, rows, out_mxfp8, rows};
+    uint8_t* scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, rows);
+    launch<Tile, true>(&out, 1, cols, act, tokens, false, cap, scales, stream);
 }
 
 }  // namespace basalt::prefill::mxfp8
