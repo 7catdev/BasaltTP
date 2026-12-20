@@ -9,6 +9,8 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -52,7 +54,13 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                  r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
             const int keep_mode = want_greedy_only ? 1 : 0;
             const bool exact_logits = !vhead_safe;
-            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits))
+            // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
+            // holding every position before it; greedy picks run its MTP rows in the window's graph, drawn ones after
+            static const bool no_div = [] { const char* e = std::getenv("BASALT_M5_TP_NO_DIV"); return e && e[0] == '1'; }();
+            const bool div = !no_div && div_fits(n) && r.tokens && t0 == 0 && last && head == n &&
+                             mtp_exact_ == r.pos && mtp_anchor_ == r.tokens[0] && mtp_next_ == r.pos - 1;
+            mtp_exact_ = -1;
+            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits, div && keep_mode == 1))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = head;
@@ -72,7 +80,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 p = pick_h_;
             } else {
                 p = draw(r, t0, head, stream_, err);
+                if (p && div && !div_run_tp2(n, keys_of(r.pos + n - 1), err)) return {model::Status::Error, "mistral5: " + err};
             }
+            if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};
             bool sync_ok = false;
             if (p) {
                 if (last) {
@@ -89,6 +100,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 std::string re;
                 (void) m_.tp_recover_all(2000, re);
                 return {model::Status::Error, "mistral5: the pick failed" + (re.empty() ? "" : ": " + re)};
+            }
+            if (div) {   // the picks its MTP rows took, the accepted row and its draft (settle_tp2, draft_begin_tp2)
+                div_win_ = true;
+                div_pick_.assign(p, p + n);
+                div_a_ = div_h_[0], div_tok_ = div_h_[1];
+                std::memcpy(&div_prob_, div_h_ + 2, sizeof(float));
             }
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
             if (last && r.next_token) *r.next_token = p[head - 1];

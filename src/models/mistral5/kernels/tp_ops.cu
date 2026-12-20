@@ -232,11 +232,14 @@ SyncArgs sync_args(const TpSync& s) {
 
 __global__ void __launch_bounds__(kRowThreads)
 gather_rows_tp2_kernel(const uint8_t* __restrict__ h0, const uint8_t* __restrict__ h1, int64_t r0, int64_t row_bytes,
-                       const int32_t* __restrict__ ids, uint8_t* __restrict__ dst, bool vec) {
+                       const int32_t* __restrict__ ids, uint8_t* __restrict__ dst, bool vec, bool striped) {
     const int64_t i = blockIdx.x;
     const int32_t id = ids[i];
     if (id < 0) return;
-    const uint8_t* src = id < r0 ? h0 + (int64_t) id * row_bytes : h1 + ((int64_t) id - r0) * row_bytes;
+    // striped: bk::tp_head_stripe_rank / tp_head_stripe_local
+    const bool hi = striped ? ((id >> 7) & 1) != 0 : id >= r0;
+    const int64_t local = striped ? (int64_t) (((id >> 8) << 7) | (id & 127)) : hi ? (int64_t) id - r0 : (int64_t) id;
+    const uint8_t* src = (hi ? h1 : h0) + local * row_bytes;
     uint8_t* out = dst + i * row_bytes;
     int64_t done = 0;
     if (vec) {
@@ -345,24 +348,43 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     }
 }
 
-__global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, SyncArgs sa) {
+// One warp: lane l carries val[4 l .. 4 l + 3] (n <= 128).
+__global__ void __launch_bounds__(32) tp_broadcast_i32_kernel(int32_t* val, int n, SyncArgs sa) {
     bk::pdl_wait();
-    if (threadIdx.x != 0) return;
-    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    __shared__ uint64_t s_ep;
+    const int lane = threadIdx.x;
+    if (lane == 0) s_ep = next_epoch<false>(sa.my_epoch);
+    __syncwarp();
+    const uint64_t ep = s_ep;
     const int slot = (int) (ep & (TpSync::kSlots - 1));
     float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
     const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
-    if (sa.rank == 0) {
-        const float f = __int_as_float(*val);
-        st_wt_v4_f32(peer_v, make_float4(f, 0.f, 0.f, 0.f));
+    auto at = [&](int j) { return 4 * lane + j < n ? __int_as_float(val[4 * lane + j]) : 0.f; };
+    if (sa.rank == 0 && 4 * lane < n) st_wt_v4_f32(peer_v + lane, make_float4(at(0), at(1), at(2), at(3)));
+    __syncwarp();
+    if (lane == 0) {
+        __threadfence_system();
+        st_release_sys_u64(sa.peer_sig, ep);
+        spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
     }
-    __threadfence_system();
-    st_release_sys_u64(sa.peer_sig, ep);
-    spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
-    if (sa.rank == 1) {
-        const float4 r = ld_cg_v4_f32(my_v);
-        *val = __float_as_int(r.x);
+    __syncwarp();
+    if (sa.rank == 1 && 4 * lane < n) {
+        const float4 r = ld_cg_v4_f32(my_v + lane);
+        const float f[4] = {r.x, r.y, r.z, r.w};
+        for (int j = 0; j < 4 && 4 * lane + j < n; ++j) val[4 * lane + j] = __float_as_int(f[j]);
     }
+}
+
+// The verify window's accepted row as a greedy check sees it (the first row whose pick is not the next row's token, else
+// the last) into *a_out, and that row of `h` [rows][width] into `out`: the drafter's input after the window.
+__global__ void __launch_bounds__(256) tp_accept_row_kernel(const int32_t* pick, const int32_t* tok, int rows,
+                                                            const float* h, int width, float* out, int32_t* a_out) {
+    bk::pdl_wait();
+    int a = 0;
+    while (a < rows - 1 && pick[a] == tok[a + 1]) ++a;
+    if (threadIdx.x == 0) *a_out = a;
+    const float4* src = reinterpret_cast<const float4*>(h + (size_t) a * width);
+    for (int v = threadIdx.x; v < (width >> 2); v += blockDim.x) reinterpret_cast<float4*>(out)[v] = src[v];
 }
 
 // The draft pick of a vocab-sharded head from both ranks' 16-byte MxScreenPartial {id, best_ex, lse_m, lse_sum}, rank 0's
@@ -440,9 +462,11 @@ tp_add_ar_kernel(const float* a, const float* b, float* out, int n_elems, SyncAr
 
 // ---- tp_mtp_sdsa_moe_ar ---------------------------------------------------------------------------------------------
 
-// One block: the payload [sdsa partial (width_e) | masked latent partial of row 0 (width_l)] in one exchange; then
-// res_out = x_in + sdsa sum and lat_out = rms_norm(latent sum) * lat_norm. width_l == 0: the sdsa part alone (the
-// fallback's pieces). res_out may alias x_in or sdsa_partial (each element is read before its own thread writes it).
+// A block per row: the payload [sdsa partial (width_e) | masked latent partial (width_l)] of each row in one exchange;
+// then res_out = x_in + sdsa sum and lat_out = rms_norm(latent sum) * lat_norm, a row's bits the same at any row count.
+// width_l == 0: the sdsa part alone (the fallback's pieces). res_out may alias x_in or sdsa_partial (each element is
+// read before its own thread writes it).
+template <bool kMulti, bool kP2P>
 __global__ void __launch_bounds__(kOneThreads)
 tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows, const float* rw,
                  const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l, const float* lat_norm,
@@ -451,18 +475,21 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     bk::pdl_wait();
     __shared__ uint64_t s_ep;
     const int tid = threadIdx.x;
-    if (tid == 0) s_ep = next_epoch<false>(sa.my_epoch);
+    const int64_t r = blockIdx.x;
+    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
     __syncthreads();
     const uint64_t ep = s_ep;
     const int slot = (int) (ep & (TpSync::kSlots - 1));
     const int ne = width_e >> 2, nl = width_l >> 2, nv = ne + nl;
-    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
-    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
-    const float4* sp4 = reinterpret_cast<const float4*>(sdsa_partial);
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride) + r * nv;
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride) + r * nv;
+    const float4* sp4 = reinterpret_cast<const float4*>(sdsa_partial) + r * ne;
+    x_in += r * width_e, res_out += r * width_e;
+    if (nl > 0) lat_out += r * width_l;
 
     Slots s;
-    if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, 0, k);
-    auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, 0, k, width_l, v - ne); };
+    if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, r, k);
+    auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, r, k, width_l, v - ne); };
     float4 reg[kRegs];
     int ri = 0;
     for (int v = tid; v < nv; v += kOneThreads) {
@@ -473,8 +500,8 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     __syncthreads();
     bk::pdl_launch_dependents();
     if (tid == 0)
-        exchange<false, true>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
-                              sa.timeout_flag);
+        exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
+                               sa.timeout_flag);
     __syncthreads();
 
     const float4* x4 = reinterpret_cast<const float4*>(x_in);
@@ -629,7 +656,7 @@ void need_sync(const TpSync& sync, const char* what) {
 
 void tp_mtp_sdsa_piece(const float* x_in, const float* sdsa_partial, float* res_out, int n, const TpSync& sync,
                        cudaStream_t cs) {
-    bk::launch_pdl(tp_mtp_ar_kernel, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out,
+    bk::launch_pdl(tp_mtp_ar_kernel<false, true>, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out,
                    (const float*) nullptr, (const float*) nullptr, (const int32_t*) nullptr, (const uint8_t*) nullptr, 0,
                    n, 0, (const float*) nullptr, 0.f, (float*) nullptr, sync_args(sync));
     check("tp_mtp_sdsa_moe_ar");
@@ -638,11 +665,11 @@ void tp_mtp_sdsa_piece(const float* x_in, const float* sdsa_partial, float* res_
 }  // namespace
 
 void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t row_bytes, const int32_t* ids,
-                     int64_t n_rows, uint8_t* dst, void* stream) {
+                     int64_t n_rows, uint8_t* dst, void* stream, bool striped_128) {
     if (n_rows <= 0 || row_bytes <= 0) return;
     const bool vec = aligned16(h0) && aligned16(h1) && aligned16(dst) && (row_bytes & 15) == 0;
     gather_rows_tp2_kernel<<<(unsigned) n_rows, kRowThreads, 0, (cudaStream_t) stream>>>(h0, h1, r0, row_bytes, ids,
-                                                                                         dst, vec);
+                                                                                         dst, vec, striped_128);
     check("gather_rows_tp2");
 }
 
@@ -714,10 +741,19 @@ void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int3
                                    nullptr, sync, stream);
 }
 
-void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream) {
+void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n) {
     need_sync(sync, "tp_broadcast_i32");
-    bk::launch_pdl(tp_broadcast_i32_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, val, sync_args(sync));
+    if (n < 1 || n > 128 || n > sync.max_f32_elems) throw std::runtime_error("mistral5 tp_broadcast_i32: 1 to 128 values");
+    bk::launch_pdl(tp_broadcast_i32_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, val, n, sync_args(sync));
     check("tp_broadcast_i32");
+}
+
+void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
+                   int32_t* a_out, void* stream) {
+    if (rows < 1 || (width & 3) != 0 || !aligned16(h) || !aligned16(out))
+        throw std::runtime_error("mistral5 tp_accept_row: rows >= 1, width % 4 and 16-byte rows required");
+    bk::launch_pdl(tp_accept_row_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, pick, tok, rows, h, width, out, a_out);
+    check("tp_accept_row");
 }
 
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
@@ -897,21 +933,30 @@ void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elem
 void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
                         const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
                         const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
-                        void* stream) {
-    if ((width_e & 3) != 0 || (width_l & 3) != 0 || width_e < 0 || width_l < 0 || k < 0 || k > kSlotsMax)
-        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: widths % 4 and at most 16 slots required");
+                        void* stream, int rows) {
+    if ((width_e & 3) != 0 || (width_l & 3) != 0 || width_e < 0 || width_l < 0 || k < 0 || k > kSlotsMax || rows < 1)
+        throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: widths % 4, at most 16 slots and a row required");
     need_sync(sync, "tp_mtp_sdsa_moe_ar");
     cudaStream_t cs = (cudaStream_t) stream;
     if (!aligned16(x_in) || !aligned16(sdsa_partial) || !aligned16(res_out) ||
         (width_l > 0 && (!aligned16(ex_rows) || !aligned16(lat_out) || !aligned16(lat_norm))))
         throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
     const bool fast = width_l > 0 && width_e + width_l <= 4096 && width_e + width_l <= sync.max_f32_elems;
-    if (fast) {
-        bk::launch_pdl(tp_mtp_ar_kernel, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out, ex_rows, rw,
+    if (fast && rows == 1) {
+        bk::launch_pdl(tp_mtp_ar_kernel<false, true>, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out,
+                       ex_rows, rw, ids, own_mask, k, width_e, width_l, lat_norm, eps, lat_out, sync_args(sync));
+        check("tp_mtp_sdsa_moe_ar");
+        return;
+    }
+    // a block per row in one exchange: each row's bits are the 1-row kernel's
+    if (rows > 1 && fast && (int64_t) rows * (width_e + width_l) <= sync.max_f32_elems) {
+        const auto kern = sync.link == TpLink::P2P ? tp_mtp_ar_kernel<true, true> : tp_mtp_ar_kernel<true, false>;
+        bk::launch_pdl(kern, dim3((unsigned) rows), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out, ex_rows, rw,
                        ids, own_mask, k, width_e, width_l, lat_norm, eps, lat_out, sync_args(sync));
         check("tp_mtp_sdsa_moe_ar");
         return;
     }
+    if (rows > 1) throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: rows past the inbox");
     // too large for one exchange: the sdsa sum in inbox-sized pieces (each still x_in + (r0 + r1)), then the latent
     const int cap = std::min(sync.max_f32_elems, 4096) & ~3;
     for (int off = 0; off < width_e; off += cap)

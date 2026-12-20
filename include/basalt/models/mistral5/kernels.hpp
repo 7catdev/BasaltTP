@@ -284,9 +284,10 @@ void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 // ---- 2-GPU tensor parallelism (src/models/mistral5/kernels/tp_ops.cu) -------------------------------------------------
 
 /// Gather `n_rows` MXFP8 rows (`row_bytes` each) from vocab-sharded head halves `h0` ([0, r0)) and `h1` ([r0, V)) into
-/// `dst[0..n_rows)`. Both pointers must be device-accessible from the stream's device (e.g. UVA P2P).
+/// `dst[0..n_rows)`. Both pointers must be device-accessible from the stream's device (e.g. UVA P2P). `striped_128`:
+/// the halves hold striped 128-row blocks (basalt::kernels::tp_head_stripe_rank / tp_head_stripe_local), r0 unused.
 void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t row_bytes, const int32_t* ids,
-                     int64_t n_rows, uint8_t* dst, void* stream);
+                     int64_t n_rows, uint8_t* dst, void* stream, bool striped_128 = false);
 
 /// Masked weighted latent sum: out[r][c] = sum_{j=0..k-1 : ids[r*k+j] >= 0 && (!own_mask || own_mask[ids[r*k+j]] != 0)}
 /// w[r*k+j] * e[(r*k+j)*width + c] in slot order. Skipped slots in `e` are never read.
@@ -312,9 +313,14 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
                                     const void* pf_ptr = nullptr, size_t pf_bytes = 0,
                                     const uint8_t* skip_if_zero = nullptr);
 
-/// Broadcasts a single device `int32_t` from Rank 0 (`*val`) to Rank 1 (`*val`) over `sync`'s 4-slot ring.
-/// Used to send Rank 0's `mx_screen_top1` draft pick to Rank 1 so Rank 1 needs no replicated draft head.
-void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream);
+/// Broadcasts `n` (1..128) device `int32_t` from Rank 0 (`val[0..n)`) to Rank 1 (`val[0..n)`) over `sync`'s 4-slot ring
+/// in one exchange (a verify window's picks to Rank 1's MTP rows).
+void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n = 1);
+
+/// A verify window's accepted row by exact match: *a_out = the first row r < rows - 1 with pick[r] != tok[r + 1], else
+/// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.
+void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
+                   int32_t* a_out, void* stream);
 
 /// Fused TP=2 FP32 all-reduce (+ optional elementwise add of `update2`) + 3-stream residual update + RMSNorm reads
 /// (+ optional fused Q8_1 quantization). Replaces `tp_allreduce_f32`/`tp_add_allreduce_f32` + `stream_step` in one
@@ -347,13 +353,14 @@ void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const flo
 void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elems,
                           const basalt::kernels::TpSync& sync, void* stream);
 
-/// Fused 1-row MTP step all-reduce: exchanges `sdsa_partial` [width_e] and masked MoE latent partial [width_l] in one
-/// 1-CTA P2P epoch (`width_e + width_l <= 4096`), writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and
-/// `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)`. Graph-capture & PDL safe.
+/// Fused MTP step all-reduce: exchanges `sdsa_partial` [rows][width_e] and masked MoE latent partial [rows][width_l] in
+/// one epoch (`width_e + width_l <= 4096`; rows > 1: a CTA per row, rows * (width_e + width_l) within the inbox),
+/// writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each
+/// row's bits those of a 1-row call. Graph-capture & PDL safe.
 void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
                         const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
                         const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
-                        void* stream);
+                        void* stream, int rows = 1);
 
 /// Strided FP32->BF16 conversion for K-split prefill GEMMs: y[r * cols + c] = bf16(x[r * ldx + c]).
 void f32_to_bf16_strided(const float* x, int64_t ldx, uint16_t* y, int rows, int64_t cols, void* stream);

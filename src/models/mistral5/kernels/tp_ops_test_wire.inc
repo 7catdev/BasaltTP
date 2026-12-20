@@ -562,3 +562,260 @@ void bench_attn_moe(Ranks& rk) {
     }
     expect(rk.healthy(), "bench attn + latent all-reduce %s: the pair stayed healthy", rk.name());
 }
+
+// ---- the vocab-sharded LM head (tp_head_push / tp_head_finish, tp_push_logits_f32) in contiguous and striped 128-row
+// layouts. A [T][V] head of distinct logits with planted cross-rank ties (the lower id wins: rank 1's below rank 0's and
+// the reverse); each rank's local rows from its layout. keep 0: the global rows bit for bit and their argmax; keep 1:
+// the argmax; keep 64: rank 0's ids exact, rank 1's -inf but each of its 8 slices' top 64. Both links, T 1, 5, 9,
+// direct and 6 graph replays with fresh logits. Then the lazy re-gather (session_tp2.cpp ensure_full_logits_tp2): rank
+// 1's push of full rows, rank 0's wait and its stripes' 2D copies.
+
+struct HeadCase {
+    int T = 0, V = 0, r0 = 0;
+    bool striped = false;
+    std::vector<float> G;            // [T][V]
+    std::vector<float> loc[2];       // [T][r] each rank's rows
+    std::vector<int32_t> arg;        // [T]
+    int64_t id_of(int rank, int64_t l) const {
+        return striped ? bk::tp_head_stripe_id(rank, l) : (int64_t) rank * r0 + l;
+    }
+    void fill(Rng& g) {
+        G.resize((size_t) T * V);
+        for (float& x : G) x = g.uni(-8.f, 8.f);
+        arg.assign(T, 0);
+        for (int t = 0; t < T; ++t) {
+            float* row = G.data() + (size_t) t * V;
+            // ties across the ranks (striped: a rank 1's, b_lo / b_hi rank 0's ids around it; contiguous: x < r0 <= y)
+            const int blk = g.below(V / 256 - 1), a = blk * 256 + 128 + g.below(128);
+            const int b_lo = blk * 256 + g.below(128), b_hi = (blk + 1) * 256 + g.below(128);
+            const int x = g.below(r0), y = r0 + g.below(r0);
+            if (t % 3 == 0) row[a] = row[b_hi] = 9.5f;
+            else if (t % 3 == 1) row[b_lo] = row[a] = 9.5f;
+            else row[x] = row[y] = 9.5f;
+            for (int v = 0; v < V; ++v)
+                if (row[v] > row[arg[t]]) arg[t] = v;
+        }
+        for (int r = 0; r < 2; ++r) {
+            loc[r].resize((size_t) T * r0);
+            for (int t = 0; t < T; ++t)
+                for (int l = 0; l < r0; ++l) loc[r][(size_t) t * r0 + l] = G[(size_t) t * V + id_of(r, l)];
+        }
+    }
+};
+
+void test_head(Ranks& rk, bool striped) {
+    const int V = 32768, r0 = V / 2, kSub = bk::TpSync::kHeadSub;
+    const bool p2p = rk.link == bk::TpLink::P2P;
+    const char* lay = striped ? "striped" : "contiguous";
+    float* host_rows = nullptr;   // the host link's mapped [kHeadMaxT][r1]
+    float* hr_dev[2] = {};
+    if (!p2p) {
+        CK(cudaHostAlloc((void**) &host_rows, (size_t) bk::TpSync::kHeadMaxT * r0 * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+        for (int r = 0; r < 2; ++r) {
+            CK(cudaSetDevice(r));
+            CK(cudaHostGetDevicePointer((void**) &hr_dev[r], host_rows, 0));
+        }
+    }
+    for (const int T : {1, 5, 9})
+        for (const int keep : {0, 1, 64}) {
+            Rng g{(uint64_t) (7000 + T * 131 + keep + (striped ? 17 : 0) + (p2p ? 0 : 3))};
+            HeadCase c;
+            c.T = T, c.V = V, c.r0 = r0, c.striped = striped;
+            DBuf<float> logits(0, (size_t) T * V), r0_rows(0, (size_t) T * r0), y1(1, (size_t) T * r0);
+            DBuf<int32_t> pick(0, 16), keep_d[2] = {{0, 1}, {1, 1}};
+            for (auto& k : keep_d) k.up({keep});
+            auto fresh = [&] {
+                c.fill(g);
+                std::vector<float> l0((size_t) T * V, -1.f);   // a stale row: what the head must overwrite
+                if (!striped)
+                    for (int t = 0; t < T; ++t) std::copy_n(c.loc[0].data() + (size_t) t * r0, r0, l0.data() + (size_t) t * V);
+                logits.up(l0);
+                r0_rows.up(c.loc[0]);
+                y1.up(c.loc[1]);
+            };
+            auto op = [&](int r, cudaStream_t s) {
+                if (r == 0)
+                    bk::tp_head_finish(logits.p, pick.p, p2p ? nullptr : hr_dev[0], keep_d[0].p, T, r0, V, rk.sync[0], s,
+                                       striped, striped ? r0_rows.p : nullptr);
+                else
+                    bk::tp_head_push(y1.p, p2p ? (striped ? logits.p : logits.p + r0) : hr_dev[1], keep_d[1].p, T, r0, r0,
+                                     p2p ? V : r0, rk.sync[1], s, striped);
+            };
+            auto verify = [&](const char* mode) {
+                const std::vector<int32_t> pk = pick.down(T);
+                const std::vector<float> got = logits.down();
+                size_t bad = 0, bad_pick = 0;
+                if (keep <= 1)
+                    for (int t = 0; t < T; ++t) bad_pick += pk[t] != c.arg[t];
+                if (keep == 0) bad = std::memcmp(got.data(), c.G.data(), got.size() * 4) == 0 ? 0 : 1;
+                if (keep == 64)
+                    for (int t = 0; t < T; ++t) {
+                        std::vector<float> want(c.G.begin() + (size_t) t * V, c.G.begin() + (size_t) (t + 1) * V);
+                        for (int s = 0; s < kSub; ++s) {   // rank 1's slice s: local float4 range of tp_head_push
+                            const int lo = (int) ((int64_t) s * (r0 / 4) / kSub) * 4, hi = (int) ((int64_t) (s + 1) * (r0 / 4) / kSub) * 4;
+                            std::vector<std::pair<float, int64_t>> v;
+                            for (int l = lo; l < hi; ++l) v.push_back({c.loc[1][(size_t) t * r0 + l], c.id_of(1, l)});
+                            std::sort(v.begin(), v.end(), [](auto a, auto b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                            for (size_t i = keep; i < v.size(); ++i) want[(size_t) v[i].second] = -INFINITY;
+                        }
+                        bad += std::memcmp(got.data() + (size_t) t * V, want.data(), (size_t) V * 4) != 0;
+                    }
+                expect(bad == 0 && bad_pick == 0, "tp_head %s %s T %d keep %d %s: %zu rows differ, %zu picks differ", rk.name(),
+                       lay, T, keep, mode, bad, bad_pick);
+            };
+            fresh();
+            rk.run(op);
+            verify("direct");
+            Graphs gr(rk, op);
+            for (int it = 0; it < 6; ++it) {
+                fresh();
+                gr.replay();
+                char mode[32];
+                std::snprintf(mode, sizeof mode, "graph replay %d", it);
+                verify(mode);
+            }
+            if (keep == 1) {   // the lazy re-gather of the greedy window's rows, as ensure_full_logits_tp2 does it
+                const size_t sb = 128 * 4;
+                rk.run([&](int r, cudaStream_t s) {
+                    if (r == 1) {
+                        bk::tp_push_logits_f32(y1.p, p2p ? (striped ? logits.p : logits.p + r0) : hr_dev[1], T, r0,
+                                               p2p ? V : r0, rk.sync[1], s, striped && p2p);
+                        return;
+                    }
+                    bk::tp_wait_logits(rk.sync[0], s);
+                    if (!p2p && striped)
+                        CK(cudaMemcpy2DAsync(logits.p + 128, 2 * sb, hr_dev[0], sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice, s));
+                    else if (!p2p)
+                        CK(cudaMemcpy2DAsync(logits.p + r0, (size_t) V * 4, hr_dev[0], (size_t) r0 * 4, (size_t) r0 * 4, T,
+                                             cudaMemcpyDeviceToDevice, s));
+                    if (striped)
+                        CK(cudaMemcpy2DAsync(logits.p, 2 * sb, r0_rows.p, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice, s));
+                });
+                const std::vector<float> got = logits.down();
+                expect(std::memcmp(got.data(), c.G.data(), got.size() * 4) == 0 && rk.healthy(),
+                       "tp_push_logits_f32 + tp_wait_logits %s %s T %d: the re-gathered rows bit for bit", rk.name(), lay, T);
+            }
+        }
+    expect(rk.healthy(), "tp_head %s %s: link healthy", rk.name(), lay);
+    if (host_rows) cudaFreeHost(host_rows);
+}
+
+// ---- draft-in-verify's kernels: tp_mtp_sdsa_moe_ar over rows (each row the 1-row call's bits), tp_broadcast_i32 of n
+// values, tp_accept_row, and the striped gather of draft head rows.
+
+void test_mtp_rows(Ranks& rk) {
+    const int we = 3072, wl = 768, k = 10;
+    for (const int rows : {5, 16}) {
+        Rng g{(uint64_t) (950 + rows)};
+        LatCase c(g, rows, k, wl);
+        LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
+        LatDev* d[2] = {&d0, &d1};
+        DBuf<float> x[2], sp[2], res[2], res1[2], lat1[2];
+        std::vector<float> hx((size_t) rows * we), hs[2];
+        for (int r = 0; r < 2; ++r) {
+            for (auto* b : {&x[r], &sp[r], &res[r], &res1[r]}) b->alloc(rk.dev[r], (size_t) rows * we);
+            lat1[r].alloc(rk.dev[r], (size_t) rows * wl);
+        }
+        auto fresh = [&] {
+            c = LatCase(g, rows, k, wl);
+            for (float& v : hx) v = g.uni(-2.f, 2.f);
+            for (int r = 0; r < 2; ++r) {
+                hs[r].resize(hx.size());
+                for (float& v : hs[r]) v = g.uni(-2.f, 2.f);
+                x[r].up(hx), sp[r].up(hs[r]), d[r]->up(c, r);
+            }
+        };
+        auto op = [&](int r, cudaStream_t s) {
+            m5::tp_mtp_sdsa_moe_ar(x[r].p, sp[r].p, res[r].p, d[r]->e.p, d[r]->w.p, d[r]->ids.p, d[r]->mask.p, k, we, wl,
+                                   d[r]->norm.p, kEps, d[r]->out.p, rk.sync[r], s, rows);
+        };
+        auto one = [&](int r, cudaStream_t s) {   // the same rows one call each
+            for (int i = 0; i < rows; ++i)
+                m5::tp_mtp_sdsa_moe_ar(x[r].p + (size_t) i * we, sp[r].p + (size_t) i * we, res1[r].p + (size_t) i * we,
+                                       d[r]->e.p + (size_t) i * k * wl, d[r]->w.p + i * k, d[r]->ids.p + i * k,
+                                       d[r]->mask.p, k, we, wl, d[r]->norm.p, kEps, lat1[r].p + (size_t) i * wl, rk.sync[r], s);
+        };
+        auto verify = [&](const char* mode) {
+            rk.run(one);
+            const bool same = same_bits(res[0].down(), res[1].down()) && same_bits(d0.out.down(), d1.out.down());
+            const bool as_one = same_bits(res[0].down(), res1[0].down()) && same_bits(d0.out.down(), lat1[0].down());
+            expect(same && as_one && !has_nan(res[0].down()), "tp_mtp_sdsa_moe_ar %s rows %d %s: ranks bit-identical %d, "
+                   "each row the 1-row call's bits %d", rk.name(), rows, mode, (int) same, (int) as_one);
+            char what[96];
+            std::snprintf(what, sizeof what, "tp_mtp_sdsa_moe_ar %s rows %d lat %s", rk.name(), rows, mode);
+            check_lat(what, c, d);
+        };
+        fresh();
+        rk.run(op);
+        verify("direct");
+        Graphs gr(rk, op);
+        for (int it = 0; it < 6; ++it) {
+            fresh();
+            gr.replay();
+            char mode[32];
+            std::snprintf(mode, sizeof mode, "graph replay %d", it);
+            verify(mode);
+        }
+    }
+    expect(rk.healthy(), "tp_mtp_sdsa_moe_ar %s rows: link healthy", rk.name());
+}
+
+void test_div_misc(Ranks& rk, bool p2p, bool once) {
+    DBuf<int32_t> d[2] = {{0, 16}, {1, 16}};
+    for (const int n : {1, 5, 16}) {
+        std::vector<int32_t> v(16, -999), want(16, -999);
+        for (int i = 0; i < n; ++i) v[i] = want[i] = 262143 - 7 * i * i;
+        d[0].up(v), d[1].up(std::vector<int32_t>(16, -999));
+        rk.run([&](int r, cudaStream_t st) { m5::tp_broadcast_i32(d[r].p, rk.sync[r], st, n); });
+        expect(d[1].down() == want && d[0].down() == want && rk.healthy(), "tp_broadcast_i32 %s n=%d", rk.name(), n);
+    }
+    if (!once) return;   // the one-card and gather checks once
+    {
+        const int W = 3072;
+        DBuf<int32_t> pick(0, 16), tok(0, 32), a(0, 1);
+        DBuf<float> h(0, (size_t) 16 * W), out(0, W);
+        std::vector<float> hh((size_t) 16 * W);
+        for (size_t i = 0; i < hh.size(); ++i) hh[i] = (float) i * 0.5f;
+        h.up(hh);
+        for (const int rows : {1, 4, 16})
+            for (int m = 0; m <= rows; ++m) {   // picks match the next tokens up to row m (m == rows: all of them)
+                std::vector<int32_t> pk(16), tk(32);
+                for (int i = 0; i < 32; ++i) tk[i] = 1000 + i;
+                for (int i = 0; i < 16; ++i) pk[i] = i < m ? tk[i + 1] : 5;
+                pick.up(pk), tok.up(tk);
+                CK(cudaSetDevice(0));
+                m5::tp_accept_row(pick.p, tok.p, rows, h.p, W, out.p, a.p, nullptr);
+                CK(cudaDeviceSynchronize());
+                const int want = std::min(m, rows - 1);
+                const std::vector<float> o = out.down();
+                expect(a.down()[0] == want && std::equal(o.begin(), o.end(), hh.begin() + (size_t) want * W),
+                       "tp_accept_row rows %d matched %d: row %d", rows, m, a.down()[0]);
+            }
+    }
+    if (!p2p) return;
+    const int64_t r0 = 4096, rb = 3168, V = 2 * r0;   // striped halves: global row id at rank tp_head_stripe_rank(id)
+    DBuf<uint8_t> hv[2] = {{0, (size_t) r0 * rb}, {1, (size_t) r0 * rb}};
+    for (int r = 0; r < 2; ++r) {
+        std::vector<uint8_t> half((size_t) r0 * rb);
+        for (int64_t l = 0; l < r0; ++l)
+            for (int64_t b = 0; b < rb; ++b) half[(size_t) (l * rb + b)] = pat(bk::tp_head_stripe_id(r, l), b);
+        hv[r].up(half);
+    }
+    Rng g{77};
+    std::vector<int32_t> ids(64);
+    const int edge[6] = {0, 127, 128, 255, 256, (int) V - 1};   // the stripes' bounds
+    for (int i = 0; i < 64; ++i) ids[i] = i < 6 ? edge[i] : g.below((int) V);
+    for (int dev = 0; dev < 2; ++dev) {
+        DBuf<int32_t> d_ids(dev, ids.size());
+        DBuf<uint8_t> dst(dev, ids.size() * rb);
+        d_ids.up(ids);
+        CK(cudaSetDevice(dev));
+        m5::gather_rows_tp2(hv[0].p, hv[1].p, r0, rb, d_ids.p, (int64_t) ids.size(), dst.p, nullptr, true);
+        CK(cudaDeviceSynchronize());
+        const std::vector<uint8_t> got = dst.down();
+        size_t bad = 0;
+        for (size_t i = 0; i < ids.size(); ++i)
+            for (int64_t b = 0; b < rb; ++b) bad += got[i * rb + b] != pat(ids[i], b);
+        expect(bad == 0, "gather_rows_tp2 striped on GPU %d: %zu bytes differ", dev, bad);
+    }
+}

@@ -4,7 +4,8 @@
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
-// stream step's wires, the piggybacked attention + latent all-reduce and the fused MoE dispatch (tp_ops_test_wire.inc);
+// stream step's wires, the piggybacked attention + latent all-reduce, the fused MoE dispatch, the vocab-sharded head in
+// contiguous and striped layouts and draft-in-verify's kernels (tp_ops_test_wire.inc);
 // `--bench-ar` (or BASALT_BENCH_AR=1) adds their latency.
 // Also on one card: relu2_q8_1 without y, stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/expert_plan.hpp"
@@ -929,6 +930,10 @@ int main(int argc, char** argv) {
         {
             Ranks dec(link, 65536);      // the decode pair's inbox (model_tp2.cpp)
             test_attn_moe_step(dec, "");
+            test_head(dec, false);
+            test_head(dec, true);
+            test_mtp_rows(dec);
+            test_div_misc(dec, p2p, link == links.front());
             if (bench_ar) bench_attn_moe(dec);
         }
         {

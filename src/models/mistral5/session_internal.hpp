@@ -261,6 +261,7 @@ private:
         Drafts ds;
         std::map<uint64_t, core::CapturedGraph> graphs;
         std::map<uint64_t, core::CapturedGraph> settle_graphs;
+        std::map<uint64_t, core::CapturedGraph> div_graphs;
     };
     bool init_tp2(std::string& err);
     void destroy_tp2();
@@ -270,7 +271,7 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false);
+                     bool exact_logits = false, bool div = false);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -284,6 +285,10 @@ private:
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
     void draft_chain_tp2(int rank, int n, int64_t keys);
+    // session_tp2_draft.cpp: draft-in-verify (D5), the verify window's MTP rows in one batched step after its head
+    void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
+    bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
+    bool div_run_tp2(int rows, int64_t keys, std::string& err);   // a sampled window's, after its draw
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
@@ -298,6 +303,7 @@ private:
     float* r1_logits_host_ = nullptr;        // TpLink::Host only: portable mapped [kRows][r1]
     float* r1_logits_dev0_ = nullptr;
     float* r1_logits_dev1_ = nullptr;
+    float* r0_logits_ = nullptr;             // striped head (bk::tp_head_striped): rank 0's [kRows][r0] logits
     bool head_full_ = true;                  // Audit H4: false after keep_d=1 until lazily re-gathered
     bool head_exact_ = true;                 // false when mx_vhead ran (lazy exact mmvq on copy_logits/logprobs/resample)
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
@@ -338,6 +344,21 @@ private:
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
+    // Draft-in-verify (TP=2, BASALT_M5_TP_NO_DIV=1 turns it off): a verify window whose MTP cache holds every position
+    // before it runs its rows' MTP step (tap[i], pick[i]) at its positions, so its settle needs no MTP history and the
+    // drafter's first step for the accepted row (the first whose pick is not the next row's token) is already made.
+    int64_t mtp_exact_ = -1;                 // one-shot, set by draft_begin_tp2: the next window at it with mtp_anchor_
+    int32_t mtp_anchor_ = -1;                // first has the MTP row of the position before it in the cache
+    bool div_win_ = false;                   // the last window ran its MTP rows; their picks:
+    std::vector<int32_t> div_pick_;
+    bool div_ready_ = false;                 // settled at div_pos_ with div_anchor_ the accepted row's pick: ds.hin holds
+    int64_t div_pos_ = -1;                   // that row's MTP state and div_tok_ / div_prob_ its draft
+    int32_t div_anchor_ = -1, div_a_ = -1, div_tok_ = -1;
+    float div_prob_ = 0.f;
+    int32_t* div_d_[2] = {};                 // device [4] per rank: the accepted row, its draft, its probability (bits)
+    int32_t* div_h_ = nullptr;               // pinned [4]: rank 0's
+    std::map<uint64_t, core::CapturedGraph> div_graphs_;
+    std::set<uint64_t> div_nocapture_;
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

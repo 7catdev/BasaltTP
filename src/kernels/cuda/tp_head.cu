@@ -13,11 +13,18 @@ namespace {
 
 using namespace tp_detail;
 
+// A rank's local logit column `c` as a vocabulary id: contiguous halves (rank 1's from r0), or striped 128-row blocks
+// (each 256 ids split 128 / 128 between rank 0 and rank 1). `c` and the id share their low 7 bits, so a float4 of
+// columns (c % 4 == 0) stays one float4 of ids.
+__device__ __forceinline__ int tp_head_gid(int c, int rank, int r0, bool striped) {
+    return striped ? (((c >> 7) << 8) | (rank << 7) | (c & 127)) : rank * r0 + c;
+}
+
 // Rank 1 pushes [T x r1] logits to Rank 0's peer_dst[t * ld_dst + 0..r1-1] and signals peer_head_sig.
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
 tp_push_logits_f32_kernel(const float* __restrict__ local_y, float* __restrict__ peer_dst,
-                          int T, int r1_vec, int ld_vec,
+                          int T, int r1_vec, int ld_vec, bool striped,
                           uint64_t* head_epoch, uint64_t* peer_head_sig, uint32_t* head_arrive) {
     const int tid = threadIdx.x;
     const int gtid = blockIdx.x * kThreads + tid;
@@ -29,7 +36,8 @@ tp_push_logits_f32_kernel(const float* __restrict__ local_y, float* __restrict__
     for (int idx = gtid; idx < total; idx += gstride) {
         const int t = idx / r1_vec;
         const int c = idx - t * r1_vec;
-        st_wt_v4_f32(dst + (size_t) t * (size_t) ld_vec + c, src[idx]);
+        const int col = striped ? (tp_head_gid(c << 2, 1, 0, true) >> 2) : c;
+        st_wt_v4_f32(dst + (size_t) t * (size_t) ld_vec + col, src[idx]);
     }
 
     __syncthreads();
@@ -60,7 +68,7 @@ tp_wait_logits_kernel(uint64_t* head_epoch, const uint64_t* head_sig,
 __global__ void __launch_bounds__(256)
 tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_dst,
                     uint64_t* __restrict__ peer_topk_base, const int32_t* __restrict__ keep_d,
-                    int r0, int r1_vec, int ld_vec,
+                    int r0, int r1_vec, int ld_vec, bool striped,
                     uint64_t* head_epoch, uint64_t* peer_head_sig, uint32_t* head_arrive) {
     using Sort1 = cub::BlockMergeSort<uint64_t, 256, 1>;
     using Sort2 = cub::BlockMergeSort<uint64_t, 256, 2>;
@@ -95,13 +103,17 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
     uint64_t* peer_topk_slot = peer_topk_base + (size_t) slot * kSlotElems;
 
     if (keep <= 0 || keep > TpSync::kHeadMaxK) {
+        // striped into the global rows (P2P): each 128-float stripe lands at its ids; a host staging (ld == r1) keeps
+        // the rank's own order for tp_head_finish to place
         float4* dst = reinterpret_cast<float4*>(peer_dst) + (size_t) t * (size_t) ld_vec;
-        for (int i = v_lo + tid; i < v_hi; i += 256) st_wt_v4_f32(dst + i, src[i]);
+        const bool to_ids = striped && ld_vec != r1_vec;
+        for (int i = v_lo + tid; i < v_hi; i += 256)
+            st_wt_v4_f32(dst + (to_ids ? (tp_head_gid(i << 2, 1, 0, true) >> 2) : i), src[i]);
     } else if (keep == 1) {
         uint64_t best = 0ull;
         for (int i = v_lo + tid; i < v_hi; i += 256) {
             const float4 v = src[i];
-            const int base = r0 + (i << 2);
+            const int base = tp_head_gid(i << 2, 1, r0, striped);
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > best) best = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > best) best = k1;
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > best) best = k2;
@@ -119,7 +131,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
         uint64_t tmax = 0ull;
         for (int i = v_lo + tid; i < v_hi; i += 256) {
             const float4 v = src[i];
-            const int base = r0 + (i << 2);
+            const int base = tp_head_gid(i << 2, 1, r0, striped);
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > tmax) tmax = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > tmax) tmax = k1;
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > tmax) tmax = k2;
@@ -135,7 +147,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
         if (tmax >= eff_cut) {
             for (int i = v_lo + tid; i < v_hi; i += 256) {
                 const float4 v = src[i];
-                const int base = r0 + (i << 2);
+                const int base = tp_head_gid(i << 2, 1, r0, striped);
                 const uint64_t ks[4] = {
                     tp_head_order_key(v.x, base),
                     tp_head_order_key(v.y, base + 1),
@@ -168,7 +180,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
                 uint64_t best = 0ull;
                 for (int i = v_lo + tid; i < v_hi; i += 256) {
                     const float4 v = src[i];
-                    const int base = r0 + (i << 2);
+                    const int base = tp_head_gid(i << 2, 1, r0, striped);
                     const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 < prev && k0 > best) best = k0;
                     const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 < prev && k1 > best) best = k1;
                     const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 < prev && k2 > best) best = k2;
@@ -209,7 +221,7 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
                       const float* __restrict__ r1_rows,
                       const uint64_t* __restrict__ my_topk_base, uint64_t* __restrict__ head_r0_arg,
                       uint32_t* __restrict__ head_row_arr, const int32_t* __restrict__ keep_d,
-                      int r0, int n_vocab,
+                      int r0, int n_vocab, bool striped, const float* __restrict__ r0_rows,
                       uint64_t* head_epoch, const uint64_t* head_sig, uint32_t* head_arrive,
                       const uint32_t* abort_flag, uint32_t* timeout_flag) {
     __shared__ uint64_t s_ep;
@@ -234,17 +246,21 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
     const uint64_t* my_topk_slot = my_topk_base + (size_t) slot * kSlotElems;
 
     float* row = head_logits + (size_t) t * (size_t) n_vocab;
+    float4* row4 = reinterpret_cast<float4*>(row);
     const int r0_vec = r0 >> 2;
     const int r1_vec = (n_vocab - r0) >> 2;
+    // rank 0's own logits: in place (contiguous halves), or its contiguous [T][r0] rows (striped: the global row's even
+    // 128-float stripes are written from them here)
+    const float4* src0 = striped ? reinterpret_cast<const float4*>(r0_rows + (size_t) t * (size_t) r0)
+                                 : reinterpret_cast<const float4*>(row);
 
     if (keep == 1) {
         const int v_lo = (int) (((int64_t) sub * r0_vec) / TpSync::kHeadSub);
         const int v_hi = (int) (((int64_t) (sub + 1) * r0_vec) / TpSync::kHeadSub);
-        const float4* src = reinterpret_cast<const float4*>(row);
         uint64_t best = 0ull;
         for (int i = v_lo + tid; i < v_hi; i += 256) {
-            const float4 v = src[i];
-            const int base = i << 2;
+            const float4 v = src0[i];
+            const int base = tp_head_gid(i << 2, 0, r0, striped);
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > best) best = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > best) best = k1;
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > best) best = k2;
@@ -283,9 +299,11 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
     } else if (keep > 1 && keep <= TpSync::kHeadMaxK) {
         const int v_lo = (int) (((int64_t) sub * r1_vec) / TpSync::kHeadSub);
         const int v_hi = (int) (((int64_t) (sub + 1) * r1_vec) / TpSync::kHeadSub);
-        float4* dst = reinterpret_cast<float4*>(row + r0);
         const float4 ninf = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-        for (int i = v_lo + tid; i < v_hi; i += 256) dst[i] = ninf;
+        for (int i = v_lo + tid; i < v_hi; i += 256) {
+            row4[tp_head_gid(i << 2, 1, r0, striped) >> 2] = ninf;
+            if (striped) row4[tp_head_gid(i << 2, 0, r0, true) >> 2] = src0[i];   // r0 == r1 when striped
+        }
         __syncthreads();
         if (tid == 0) {
             __threadfence();
@@ -309,11 +327,11 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
     } else {
         const int v0_lo = (int) (((int64_t) sub * r0_vec) / TpSync::kHeadSub);
         const int v0_hi = (int) (((int64_t) (sub + 1) * r0_vec) / TpSync::kHeadSub);
-        const float4* src0 = reinterpret_cast<const float4*>(row);
         uint64_t best = 0ull;
         for (int i = v0_lo + tid; i < v0_hi; i += 256) {
             const float4 v = src0[i];
-            const int base = i << 2;
+            const int base = tp_head_gid(i << 2, 0, r0, striped);
+            if (striped) row4[base >> 2] = v;
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > best) best = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > best) best = k1;
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > best) best = k2;
@@ -323,13 +341,13 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
         __syncthreads();
         const int v1_lo = (int) (((int64_t) sub * r1_vec) / TpSync::kHeadSub);
         const int v1_hi = (int) (((int64_t) (sub + 1) * r1_vec) / TpSync::kHeadSub);
-        float4* dst1 = reinterpret_cast<float4*>(row + r0);
+        // rank 1's: pushed in place over P2P, or (host link) in its own order in r1_rows, placed here
         const float4* src1 = r1_rows != nullptr ? reinterpret_cast<const float4*>(r1_rows + (size_t) t * (size_t) (n_vocab - r0))
-                                                : dst1;
+                                                : nullptr;
         for (int i = v1_lo + tid; i < v1_hi; i += 256) {
-            const float4 v = ld_cg_v4_f32(src1 + i);
-            if (r1_rows != nullptr) dst1[i] = v;
-            const int base = r0 + (i << 2);
+            const int base = tp_head_gid(i << 2, 1, r0, striped);
+            const float4 v = ld_cg_v4_f32(src1 != nullptr ? src1 + i : row4 + (base >> 2));
+            if (src1 != nullptr) row4[base >> 2] = v;
             const uint64_t k0 = tp_head_order_key(v.x, base);     if (k0 > best) best = k0;
             const uint64_t k1 = tp_head_order_key(v.y, base + 1); if (k1 > best) best = k1;
             const uint64_t k2 = tp_head_order_key(v.z, base + 2); if (k2 > best) best = k2;
@@ -372,12 +390,12 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
 }  // namespace
 
 void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int r1, int ld_dst,
-                        const TpSync& sync, void* stream) {
+                        const TpSync& sync, void* stream, bool striped_128) {
     if (T <= 0 || r1 <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const int blocks = 16;
     tp_push_logits_f32_kernel<256><<<blocks, 256, 0, cs>>>(
-        local_y, peer_logits_dst, T, r1 >> 2, ld_dst >> 2,
+        local_y, peer_logits_dst, T, r1 >> 2, ld_dst >> 2, striped_128,
         sync.head_epoch, sync.peer_head_sig, sync.head_arrive);
 }
 
@@ -388,22 +406,23 @@ void tp_wait_logits(const TpSync& sync, void* stream) {
 }
 
 void tp_head_push(const float* local_y, float* peer_logits_dst, const int32_t* keep_d,
-                  int T, int r0, int r1, int ld_dst, const TpSync& sync, void* stream) {
+                  int T, int r0, int r1, int ld_dst, const TpSync& sync, void* stream, bool striped_128) {
     if (T <= 0 || r1 <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     tp_head_push_kernel<<<dim3(TpSync::kHeadSub, (unsigned) T), 256, 0, cs>>>(
         local_y, peer_logits_dst, sync.peer_head_topk, keep_d,
-        r0, r1 >> 2, ld_dst >> 2,
+        r0, r1 >> 2, ld_dst >> 2, striped_128,
         sync.head_epoch, sync.peer_head_sig, sync.head_arrive);
 }
 
 void tp_head_finish(float* head_logits, int32_t* m_out, const float* r1_rows, const int32_t* keep_d,
-                    int T, int r0, int n_vocab, const TpSync& sync, void* stream) {
+                    int T, int r0, int n_vocab, const TpSync& sync, void* stream, bool striped_128,
+                    const float* r0_rows) {
     if (T <= 0 || n_vocab <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     tp_head_finish_kernel<<<dim3(TpSync::kHeadSub, (unsigned) T), 256, 0, cs>>>(
         head_logits, m_out, r1_rows, sync.my_head_topk, sync.head_r0_arg, sync.head_row_arr, keep_d,
-        r0, n_vocab,
+        r0, n_vocab, striped_128 && r0_rows != nullptr, r0_rows,
         sync.head_epoch, sync.head_sig, sync.head_arrive, sync.d_abort, sync.d_timeout);
 }
 
