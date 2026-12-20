@@ -1,0 +1,305 @@
+// src/models/mistral5/kernels/prefill_tp2_ops_test_sp.inc - sequence-parallel residual tests (included only by
+// prefill_tp2_ops_test.cpp):
+//   Test 7: stream_step_sp_pf (exact FP32 own partial + Q8_0 peer partial, two reads with FP32 / BF16 / MXFP8 outputs,
+//           and the read-only form) vs an FP64 CPU reference; out_bf16 and out_mxfp8 byte-equal to rounding the kernel's
+//           FP32 read (quantize_tokens).
+//   Test 8: 2-GPU P2P tp_sp_{begin,peer_partial,push,end}: row reduce-scatter, own-row step emitting slice-compact MXFP8
+//           planes + FP32 rows, row gather, an interleaved old tp_sliced_fp8 all-reduce, then a gather-only exchange, at
+//           rows {300, 512, 4096, 14856} -> both ranks' gathered buffers bit-identical, planes byte-equal to
+//           quantize_tokens, and the residual's error vs FP64 below the two-rounding FP8 all-reduce's.
+
+namespace sp_test {
+
+double sigmoid_d(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+uint16_t bf16_rn(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+size_t align256(size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; }
+
+struct Gates {
+    std::vector<float> write, retain, logit0, logit1, norm0, norm1;
+};
+
+// One row's stream update and reads in FP64: streams_new = old * ret + wr * u, read j = rms(sum f_j[s] x[s]) * norm_j.
+void ref_row(const Gates& gt, float max_forget, float eps, int W, const float* old, const double* u, double* s_new,
+             double* rd0, double* rd1) {
+    std::vector<double> mix0(W), mix1(W);
+    for (int c = 0; c < W; ++c) {
+        double m0 = 0.0, m1 = 0.0;
+        for (int s = 0; s < m5::kStreams; ++s) {
+            double v = old[(size_t) s * W + c];
+            if (u) v = v * (1.0 - max_forget * sigmoid_d(-(double) gt.retain[s])) + 2.0 * sigmoid_d(gt.write[s]) * u[c];
+            if (s_new) s_new[(size_t) s * W + c] = v;
+            m0 += sigmoid_d(gt.logit0[s]) * v;
+            m1 += sigmoid_d(gt.logit1[s]) * v;
+        }
+        mix0[c] = m0, mix1[c] = m1;
+    }
+    double ss0 = 0.0, ss1 = 0.0;
+    for (int c = 0; c < W; ++c) ss0 += mix0[c] * mix0[c], ss1 += mix1[c] * mix1[c];
+    const double i0 = 1.0 / std::sqrt(ss0 / W + eps), i1 = 1.0 / std::sqrt(ss1 / W + eps);
+    for (int c = 0; c < W; ++c) {
+        if (rd0) rd0[c] = mix0[c] * i0 * gt.norm0[c];
+        if (rd1) rd1[c] = mix1[c] * i1 * gt.norm1[c];
+    }
+}
+
+Gates make_gates(Rng& rng, int W) {
+    Gates g;
+    for (int s = 0; s < m5::kStreams; ++s) {
+        g.write.push_back(rng.uni(-0.5f, 0.5f));
+        g.retain.push_back(rng.uni(-1.0f, 1.0f));
+        g.logit0.push_back(rng.uni(-0.5f, 0.5f));
+        g.logit1.push_back(rng.uni(-0.5f, 0.5f));
+    }
+    for (int c = 0; c < W; ++c) g.norm0.push_back(rng.uni(0.5f, 1.5f)), g.norm1.push_back(rng.uni(0.5f, 1.5f));
+    return g;
+}
+
+}  // namespace sp_test
+
+void test_stream_step_sp_pf() {
+    using namespace sp_test;
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    constexpr int W = 3072;
+    constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
+    Rng rng{0x5eed5eed12345678ull};
+    const Gates gt = make_gates(rng, W);
+    DBuf<float> d_write(0, m5::kStreams), d_retain(0, m5::kStreams), d_l0(0, m5::kStreams), d_l1(0, m5::kStreams),
+        d_n0(0, W), d_n1(0, W);
+    d_write.up(gt.write), d_retain.up(gt.retain), d_l0.up(gt.logit0), d_l1.up(gt.logit1), d_n0.up(gt.norm0),
+        d_n1.up(gt.norm1);
+    for (int rows : {1, 37, 300}) {
+        const size_t n = (size_t) rows * W;
+        std::vector<float> h_st(n * m5::kStreams), h_u(n), h_u2(n);
+        std::vector<uint8_t> h_codes(n);
+        std::vector<uint16_t> h_scales(n / 32);
+        for (float& v : h_st) v = rng.uni(-1.0f, 1.0f);
+        for (float& v : h_u) v = rng.uni(-1.5f, 1.5f);
+        for (float& v : h_u2) v = rng.uni(-0.5f, 0.5f);
+        for (uint8_t& c : h_codes) c = (uint8_t) (int8_t) (int) std::lround(rng.uni(-127.4f, 127.4f));
+        for (uint16_t& sc : h_scales) sc = bf16_rn(rng.uni(0.5f, 2.0f) / 127.0f);
+        DBuf<float> d_st(0, n * m5::kStreams), d_u(0, n), d_u2(0, n), d_o0(0, n), d_o1(0, n);
+        DBuf<uint8_t> d_codes(0, n), d_mx(0, basalt::prefill::mxfp8::act_bytes(rows, W)),
+            d_mx_ref(0, basalt::prefill::mxfp8::act_bytes(rows, W));
+        DBuf<uint16_t> d_scales(0, n / 32), d_b0(0, n);
+        d_u.up(h_u), d_u2.up(h_u2), d_codes.up(h_codes), d_scales.up(h_scales);
+        for (int mode = 0; mode < 2; ++mode) {   // 0: update + 2 reads, 1: read only
+            d_st.up(h_st);
+            m5::PfStreamRead rd[2];
+            rd[0] = {{d_l0.p, d_n0.p, d_o0.p, nullptr, d_b0.p}, d_mx.p};
+            rd[1] = {{d_l1.p, d_n1.p, d_o1.p, nullptr, nullptr}, nullptr};
+            if (mode == 0)
+                m5::stream_step_sp_pf(d_st.p, d_u.p, d_u2.p, d_codes.p, (const uint8_t*) d_scales.p, d_write.p,
+                                      d_retain.p, kMaxForget, rd, 2, kEps, rows, W, st);
+            else
+                m5::stream_step_sp_pf(d_st.p, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, kMaxForget, rd, 2,
+                                      kEps, rows, W, st);
+            basalt::prefill::mxfp8::quantize_tokens(d_o0.p, rows, W, W, d_mx_ref.p, st);
+            CK(cudaStreamSynchronize(st));
+            const auto g_st = d_st.down(), g_o0 = d_o0.down(), g_o1 = d_o1.down();
+            const auto g_b0 = d_b0.down();
+            const auto g_mx = d_mx.down(), g_mx_ref = d_mx_ref.down();
+            double max_st = 0.0, max_rd = 0.0;
+            std::vector<double> ref_rd, got_rd;
+            std::vector<double> u(W), s_new((size_t) m5::kStreams * W), r0(W), r1(W);
+            size_t bf_diff = 0;
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < W; ++c) {
+                    const size_t i = (size_t) r * W + c;
+                    u[c] = (double) h_u[i] + (double) h_u2[i] +
+                           (double) (int8_t) h_codes[i] * bf16_to_d(h_scales[i / 32]);
+                }
+                ref_row(gt, kMaxForget, kEps, W, h_st.data() + (size_t) r * m5::kStreams * W, mode == 0 ? u.data() : nullptr,
+                        s_new.data(), r0.data(), r1.data());
+                for (size_t j = 0; j < s_new.size(); ++j)
+                    max_st = std::max(max_st, std::fabs(s_new[j] - g_st[(size_t) r * m5::kStreams * W + j]));
+                for (int c = 0; c < W; ++c) {
+                    const size_t i = (size_t) r * W + c;
+                    max_rd = std::max({max_rd, std::fabs(r0[c] - g_o0[i]), std::fabs(r1[c] - g_o1[i])});
+                    ref_rd.push_back(r0[c]), ref_rd.push_back(r1[c]);
+                    got_rd.push_back(g_o0[i]), got_rd.push_back(g_o1[i]);
+                    bf_diff += g_b0[i] != bf16_rn(g_o0[i]);
+                }
+            }
+            const double cs = cosine_sim(ref_rd.data(), got_rd.data(), ref_rd.size());
+            const size_t mx_diff = byte_diffs(g_mx.data(), g_mx_ref.data(), g_mx.size());
+            expect(max_st < 2e-5 && max_rd < 5e-4 && cs >= 0.9999999 && bf_diff == 0 && mx_diff == 0,
+                   "stream_step_sp_pf %s R=%d W=%d (stream err=%.2e read err=%.2e cos=%.9f bf16 diffs=%zu mxfp8 diffs=%zu)",
+                   mode == 0 ? "update" : "read-only", rows, W, max_st, max_rd, cs, bf_diff, mx_diff);
+        }
+    }
+    CK(cudaStreamDestroy(st));
+}
+
+void test_sp_exchange() {
+    using namespace sp_test;
+    namespace mx = basalt::prefill::mxfp8;
+    int ndev = 0, can01 = 0, can10 = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
+        std::printf("SKIP test_sp_exchange: fewer than 2 CUDA devices\n");
+        return;
+    }
+    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    if (!can01 || !can10) {
+        std::printf("SKIP test_sp_exchange: P2P not available between GPU 0 and GPU 1\n");
+        return;
+    }
+    constexpr int W = 3072, kMaxRows = 14856;
+    constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
+    bk::TpSync sync[2];
+    std::string err;
+    if (!bk::tp_sync_alloc(sync, 0, 1, 0, (int64_t) kMaxRows * W, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
+        std::fprintf(stderr, "tp_sync_alloc: %s\n", err.c_str());
+        std::exit(1);
+    }
+    cudaStream_t st[2] = {};
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking));
+    }
+    Rng rng{0xa11ce5eedbeef001ull};
+    const Gates gt = make_gates(rng, W);
+    for (int rows : {300, 512, 4096, kMaxRows}) {
+        bk::TpSpPlan plan{};
+        const bool ok_plan = bk::tp_sp_plan(sync[0], rows, W, 4096, plan);
+        expect(ok_plan && plan.n0 + (rows - plan.n0) == rows && plan.slices >= 2, "tp_sp_plan R=%d (n0=%d slices=%d)",
+               rows, plan.n0, plan.slices);
+        if (!ok_plan) continue;
+        const size_t n = (size_t) rows * W;
+        size_t plane_bytes = 0;
+        std::vector<size_t> poff(plan.slices);
+        for (int s = 0; s < plan.slices; ++s) poff[s] = plane_bytes, plane_bytes += align256(mx::act_bytes(plan.nr[s], W));
+        std::vector<float> h_st(n * m5::kStreams), h_in[2], h_in2[2];
+        for (float& v : h_st) v = rng.uni(-1.0f, 1.0f);
+        for (int r = 0; r < 2; ++r) {
+            h_in[r].resize(n), h_in2[r].resize(n);
+            for (float& v : h_in[r]) v = rng.uni(-1.5f, 1.5f);
+            for (float& v : h_in2[r]) v = rng.uni(-0.75f, 0.75f);
+        }
+        struct Rank {
+            std::unique_ptr<DBuf<float>> streams, full, in, in2, out, out2, gates[6];
+            std::unique_ptr<DBuf<uint8_t>> plane, plane2, chk;
+        } rk[2];
+        for (int r = 0; r < 2; ++r) {
+            Rank& k = rk[r];
+            const int own = plan.own_rows(r);
+            k.streams = std::make_unique<DBuf<float>>(r, (size_t) own * m5::kStreams * W);
+            k.full = std::make_unique<DBuf<float>>(r, n * m5::kStreams);
+            k.in = std::make_unique<DBuf<float>>(r, n), k.in2 = std::make_unique<DBuf<float>>(r, n);
+            k.out = std::make_unique<DBuf<float>>(r, n), k.out2 = std::make_unique<DBuf<float>>(r, n);
+            k.plane = std::make_unique<DBuf<uint8_t>>(r, plane_bytes);
+            k.plane2 = std::make_unique<DBuf<uint8_t>>(r, plane_bytes);
+            k.chk = std::make_unique<DBuf<uint8_t>>(r, plane_bytes);
+            const std::vector<float>* gv[6] = {&gt.write, &gt.retain, &gt.logit0, &gt.logit1, &gt.norm0, &gt.norm1};
+            for (int j = 0; j < 6; ++j) {
+                k.gates[j] = std::make_unique<DBuf<float>>(r, gv[j]->size());
+                k.gates[j]->up(*gv[j]);
+            }
+            k.in->up(h_in[r]), k.in2->up(h_in2[r]);
+            std::vector<float> own_st(h_st.begin() + (size_t) plan.row0(r) * m5::kStreams * W,
+                                      h_st.begin() + (size_t) (plan.row0(r) + own) * m5::kStreams * W);
+            k.streams->up(own_st);
+            k.full->up(h_st);
+        }
+        auto run_rank = [&](int r) {
+            CK(cudaSetDevice(r));
+            Rank& k = rk[r];
+            Rank& q = rk[1 - r];
+            const bk::TpSync& sy = sync[r];
+            auto exchange = [&](const float* in, const float* in2, DBuf<uint8_t>& pl, DBuf<uint8_t>& pl_q,
+                                DBuf<float>& out, DBuf<float>& out_q) {
+                const bk::TpSp op = bk::tp_sp_begin(plan, in, in2, sy, st[r]);
+                for (int s = plan.own_lo(r); s < plan.own_hi(r); ++s) {
+                    const int r0 = plan.r0[s], sn = plan.nr[s];
+                    const uint8_t *qc = nullptr, *qs = nullptr;
+                    bk::tp_sp_peer_partial(op, s, sy, st[r], qc, qs);
+                    m5::PfStreamRead rd[1];
+                    rd[0] = {{k.gates[2]->p, k.gates[4]->p, out.p + (size_t) r0 * W, nullptr, nullptr},
+                             pl.p + poff[s]};
+                    m5::stream_step_sp_pf(k.streams->p + (size_t) (r0 - plan.row0(r)) * m5::kStreams * W,
+                                          in ? in + (size_t) r0 * W : nullptr, in2 ? in2 + (size_t) r0 * W : nullptr,
+                                          qc, qs, in ? k.gates[0]->p : nullptr, in ? k.gates[1]->p : nullptr,
+                                          kMaxForget, rd, 1, kEps, sn, W, st[r]);
+                    const bk::TpSpCopy cp[2] = {{pl_q.p + poff[s], pl.p + poff[s], mx::act_bytes(sn, W)},
+                                                {out_q.p + (size_t) r0 * W, out.p + (size_t) r0 * W, (size_t) sn * W * 4}};
+                    bk::tp_sp_push(op, s, cp, 2, sy, st[r]);
+                }
+                bk::tp_sp_end(op, sy, st[r]);
+            };
+            exchange(k.in->p, k.in2->p, *k.plane, *q.plane, *k.out, *q.out);
+            // The old two-rounding sliced FP8 all-reduce on replicated streams, interleaved on the same sync.
+            bk::TpSlicedFp8 sl = bk::tp_sliced_begin_fp8(k.in->p, rows, W, sy, st[r], nullptr, k.in2->p);
+            for (int s = 0; s < sl.slices; ++s) {
+                int r0 = 0, sn = 0;
+                bk::tp_sliced_fp8_rows(sl, s, r0, sn);
+                const uint8_t *lc = nullptr, *ls = nullptr, *hc = nullptr, *hs = nullptr;
+                bk::tp_sliced_slice_fp8(sl, s, sy, st[r], lc, ls, hc, hs);
+                m5::stream_step_fp8_halves_pf(k.full->p + (size_t) r0 * m5::kStreams * W, lc, ls, hc, hs,
+                                              k.gates[0]->p, k.gates[1]->p, kMaxForget, nullptr, 0, kEps, sn, W, st[r]);
+            }
+            bk::tp_sliced_end_fp8(sl, sy, st[r]);
+            exchange(nullptr, nullptr, *k.plane2, *q.plane2, *k.out2, *q.out2);
+            for (int s = 0; s < plan.slices; ++s)
+                mx::quantize_tokens(k.out->p + (size_t) plan.r0[s] * W, plan.nr[s], W, W, k.chk->p + poff[s], st[r]);
+            CK(cudaStreamSynchronize(st[r]));
+        };
+        std::thread t0(run_rank, 0), t1(run_rank, 1);
+        t0.join();
+        t1.join();
+        const auto p0 = rk[0].plane->down(), p1 = rk[1].plane->down(), c0 = rk[0].chk->down();
+        const auto q0 = rk[0].plane2->down(), q1 = rk[1].plane2->down();
+        const auto o0 = rk[0].out->down(), o1 = rk[1].out->down(), u0 = rk[0].out2->down(), u1 = rk[1].out2->down();
+        const size_t d_plane = byte_diffs(p0.data(), p1.data(), p0.size()), d_chk = byte_diffs(p0.data(), c0.data(), p0.size());
+        const size_t d_plane2 = byte_diffs(q0.data(), q1.data(), q0.size());
+        const size_t d_out = byte_diffs(o0.data(), o1.data(), o0.size() * 4), d_out2 = byte_diffs(u0.data(), u1.data(), u0.size() * 4);
+        // Residual accuracy vs FP64 (u = both ranks' full partials), SP (one rounding) vs the FP8 all-reduce (two).
+        std::vector<float> sp_st(n * m5::kStreams);
+        for (int r = 0; r < 2; ++r) {
+            const auto v = rk[r].streams->down();
+            std::copy(v.begin(), v.end(), sp_st.begin() + (size_t) plan.row0(r) * m5::kStreams * W);
+        }
+        const auto old_st = rk[0].full->down();
+        double e_sp = 0.0, e_old = 0.0, max_rd = 0.0;
+        std::vector<double> u(W), s_new((size_t) m5::kStreams * W), rd0(W), ref_v, sp_v, old_v;
+        std::vector<int> samples;
+        for (int row = 0; row < rows; row += std::max(1, rows / 64)) samples.push_back(row);
+        samples.push_back(rows - 1);
+        for (int row : samples) {
+            for (int c = 0; c < W; ++c) {
+                const size_t i = (size_t) row * W + c;
+                u[c] = (double) h_in[0][i] + h_in2[0][i] + h_in[1][i] + h_in2[1][i];
+            }
+            ref_row(gt, kMaxForget, kEps, W, h_st.data() + (size_t) row * m5::kStreams * W, u.data(), s_new.data(),
+                    rd0.data(), nullptr);
+            for (size_t j = 0; j < s_new.size(); ++j) {
+                const size_t at = (size_t) row * m5::kStreams * W + j;
+                e_sp = std::max(e_sp, std::fabs(s_new[j] - sp_st[at]));
+                e_old = std::max(e_old, std::fabs(s_new[j] - old_st[at]));
+                ref_v.push_back(s_new[j]), sp_v.push_back(sp_st[at]), old_v.push_back(old_st[at]);
+            }
+            for (int c = 0; c < W; ++c) max_rd = std::max(max_rd, std::fabs(rd0[c] - o0[(size_t) row * W + c]));
+        }
+        const double cos_sp = cosine_sim(ref_v.data(), sp_v.data(), ref_v.size());
+        const double cos_old = cosine_sim(ref_v.data(), old_v.data(), ref_v.size());
+        expect(d_plane == 0 && d_chk == 0 && d_out == 0 && d_plane2 == 0 && d_out2 == 0,
+               "tp_sp exchange R=%d n0=%d slices=%d gather bit-identical (plane/quantize/out/read-only: %zu/%zu/%zu/%zu/%zu)",
+               rows, plan.n0, plan.slices, d_plane, d_chk, d_out, d_plane2, d_out2);
+        expect(e_sp < e_old && cos_sp >= cos_old && cos_sp >= 0.99999 && max_rd < 0.05,
+               "tp_sp residual R=%d one rounding beats two: max err %.3e vs %.3e, cos %.9f vs %.9f (read err %.2e)",
+               rows, e_sp, e_old, cos_sp, cos_old, max_rd);
+    }
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamDestroy(st[r]));
+    }
+    bk::tp_sync_free(sync);
+}

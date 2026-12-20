@@ -97,6 +97,8 @@ struct TpRankPf {
     void* xq_lat = nullptr;
     void* gdp_xq_h = nullptr;       // #3388 side-stream MoE hidden planes aliased inside dead_pool
     float* gdp_ex_rows = nullptr;   // #3388 side-stream MoE outputs aliased inside dead_pool
+    void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
+    float* sp_iq = nullptr;         // sequence-parallel: the indexer's gathered query rows [R][idx_heads * idx_dim]
     const void** up_ptrs = nullptr;
     const void** dn_ptrs = nullptr;
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
@@ -114,16 +116,24 @@ struct TpRankPf {
 
 inline size_t align256(size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; }
 
+// Sequence-parallel layout: a rank's residual streams hold only its own rows (at most sp_stream_rows(R), and any chunk
+// of < 256 rows that runs replicated), and two MXFP8 planes of slice-compact activations alternate between exchanges.
+inline int sp_stream_rows(int R) { return std::max(std::min(R, 256), (((R + 1) / 2 + 127) / 128) * 128); }
+inline size_t sp_plane_bytes(int64_t R, int64_t E) {
+    return mx::act_bytes(R, E) + (size_t) bk::TpSync::kMaxSlices * 512;
+}
+
 // Aliased TP=2 prefill scratch layout: buffers dead during gdp_scan_prompt_tp2 (xr, xa, upd, routed, latn, xq, xb)
 // sit contiguously in dead_pool so #3388 side-stream expert_products aliases (gdp_xq_h, gdp_ex_rows) over them with
 // zero conflict against w.proj, w.conv, w.ab, w.go, w.gn, w.lat, w.ids, w.rw, or p.xq_lat.
 template <class A>
 void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool need_xln, A&& a,
-                    bool bf16_streams = false) {
+                    bool bf16_streams = false, int stream_rows = 0) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
-    w.streams = (float*) a((size_t) R * (size_t) kStreams * (size_t) E * (bf16_streams ? 2u : 4u));
+    const size_t srows = (size_t) (stream_rows > 0 ? stream_rows : R);
+    w.streams = (float*) a(srows * (size_t) kStreams * (size_t) E * (bf16_streams ? 2u : 4u));
     const int64_t pw = std::max<int64_t>({(int64_t) g.gdp.conv_cols() + g.gdp.out_cols(),
                                           (int64_t) g.n_head * g.head_dim + 2 * g.head_dim, 2 * E});
     const size_t proj_b = std::max<size_t>({(size_t) R * (size_t) pw * 4, ExpertBufs::hidden_bytes(g, R),
@@ -150,11 +160,12 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
 }
 
 template <class A>
-void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool bf16_streams = false) {
+void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool bf16_streams = false,
+                     bool sp = false) {
     const Geometry& g = m.local_geo();
     const int64_t R = rows, E = g.n_embd, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * E);
-    lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, bf16_streams);
+    lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, bf16_streams, sp ? sp_stream_rows(rows) : 0);
     const size_t xq_b = mx::act_bytes(R, wide);
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
@@ -202,29 +213,38 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t sl_cap = std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
+    if (sp) {
+        p.sp_plane[0] = a(sp_plane_bytes(R, E));
+        p.sp_plane[1] = a(sp_plane_bytes(R, E));
+        p.sp_iq = (float*) a((size_t) R * g.idx_heads * g.idx_dim * 4);
+    } else {
+        p.sp_plane[0] = p.sp_plane[1] = nullptr;
+        p.sp_iq = nullptr;
+    }
 }
 
-inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool bf16_streams = false) {
+inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool bf16_streams = false,
+                                bool sp = false) {
     TpRankPf tmp;
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, tmp, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, bf16_streams);
+    }, bf16_streams, sp);
     const uint64_t arena = core::cuda_malloc_bytes(off);
     const uint64_t sl_elems = (uint64_t) rows * (uint64_t) m.local_geo().n_embd;
     return arena + (sl_elems / 2) * 8 + 8 * kMiB;
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool bf16_streams = false) {
+                                 bool bf16_streams = false, bool sp = false) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, bf16_streams);
+    }, bf16_streams, sp);
     uint8_t* arena = nullptr;
     if (const cudaError_t e = cudaMalloc((void**) &arena, off); e != cudaSuccess) return e;
     p.bufs.push_back(arena);
@@ -233,7 +253,7 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         uint8_t* ptr = arena + cur;
         cur += align256(b);
         return ptr;
-    }, bf16_streams);
+    }, bf16_streams, sp);
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
@@ -248,6 +268,7 @@ inline void free_rank_pf(TpRankPf& p) {
     p.bufs.clear();
     if (p.staging) cudaFree(p.staging);
     p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
+    p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_iq = nullptr;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
 }
 
@@ -428,6 +449,8 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
                                   &prd, 1, g.rms_eps, 1, E, st);
         stream_step_bf16_halves_pf(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
                                    g.rms_eps, 1, E, st);
+        stream_step_sp_pf(w.streams, w.xa, w.xa, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
+                          g.rms_eps, 1, E, st);
     }
     f32_to_bf16_strided(w.xa, E, tmp.xb, 1, E, st);
     bf16_lo(w.xa, tmp.xb, E, st);

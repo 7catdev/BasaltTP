@@ -6,7 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
-#include "models/mistral5/prompt_tp2_helpers.hpp"
+#include "models/mistral5/prompt_tp2_sp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +31,8 @@ struct TpPrompt {
     bool bf16_streams = false;  // BASALT_M5_TP_PF_BF16_STREAMS=1|0 (default 1 when !f32_ag)
     bool one_pass_route = false; // BASALT_M5_TP_PF_1PASS_ROUTE=1|0 (default 1 when !f32_ag)
     bool gdp_overlap = true;    // #3388 side-stream expert_products beside gdp_scan_prompt_tp2
+    bool sp_on = true;          // BASALT_M5_TP_PF_NO_SP=1 keeps the replicated residual
+    bool sp_layout = false;     // this arena holds own-row streams + SP planes (single-pass FP8-wire P2P prompts)
     bool hold[2] = {false, false};
 };
 
@@ -46,6 +48,7 @@ bool PromptPath::init_tp2(std::string& err) {
     if (const char* env = std::getenv("BASALT_M5_TP_PF_FP8"); env && env[0] != '\0') tp_->fp8_ag = (env[0] == '1');
     tp_->bf16_streams = !tp_->f32_ag && pf_bf16_streams_env();
     tp_->one_pass_route = !tp_->f32_ag && pf_one_pass_route();
+    tp_->sp_on = pf_sp_env();
     if (const char* env = std::getenv("BASALT_M5_TP_PF_NO_BATCH"); env && env[0] == '1')
         tp_->rk[0].batch_ok = tp_->rk[1].batch_ok = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_CHUNK"); env && env[0]) {
@@ -279,9 +282,12 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         return fallback();
     }
 
+    // Sequence-parallel residual (own-row streams) only for single-pass layouts: multi-pass chunks stay replicated.
+    const bool sp = tp_->sp_layout = tp_->sp_on && tp_->fp8_ag && !tp_->f32_ag && !bf16_st &&
+                                     m_.tp_link() == bk::TpLink::P2P && extra_rows.empty();
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
-    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, bf16_st); },
-                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, bf16_st); });
+    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, bf16_st, sp); },
+                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, bf16_st, sp); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
@@ -389,9 +395,9 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     const char* res_mode = tp_->f32_ag ? "FP32" : (tp_->fp8_ag ? "FP8" : "BF16");
     const char* lat_mode = tp_->f32_ag ? "FP32" : "BF16";
     basalt::log::info("basalt mistral5",
-                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=%s, route=%s)",
+                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=%s, route=%s, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode,
-                      bf16_st ? "BF16" : "FP32", tp_->one_pass_route ? "1pass" : "2pass");
+                      bf16_st ? "BF16" : "FP32", tp_->one_pass_route ? "1pass" : "2pass", sp ? "on" : "off");
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
@@ -445,6 +451,14 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
     const float eps = g.rms_eps;
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
+    // Sequence-parallel residual for a single-chunk pass of >= 256 rows (both ranks derive the same plan from rows).
+    bk::TpSpPlan sp_plan{};
+    const bool sp = tp_->sp_layout && S == 1 && rows >= 256 &&
+                    bk::tp_sp_plan(m_.tp_pf(0), rows, E, std::min(R, 4096), sp_plan);
+    if (tp_->sp_layout && !sp && n_of(0) > sp_stream_rows(R)) {
+        err = "TP=2 prompt: chunk of " + std::to_string(n_of(0)) + " rows does not fit the own-row streams";
+        return false;
+    }
 
     // Audit H1: wait for any prior pass's async MTP bridge copies before overwriting tp_->mtp_io_h.
     m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].mtp_staged); },
@@ -470,7 +484,11 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
-            pf_embed_streams(m_.embedding(), p.w.io, nr, E, p.pass_streams[(size_t) s], tp_->bf16_streams, st);
+            if (sp)
+                pf_embed_streams(m_.embedding(), p.w.io + sp_plan.row0(r), sp_plan.own_rows(r), E,
+                                 p.pass_streams[(size_t) s], false, st);
+            else
+                pf_embed_streams(m_.embedding(), p.w.io, nr, E, p.pass_streams[(size_t) s], tp_->bf16_streams, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }
@@ -802,7 +820,12 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 pre_ab = did_sl && can_preab_next;
             };
 
-            for (int bi = 0; bi < (int) blocks.size(); ++bi) {
+            if (sp) {
+                SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, sp_plan, sess.keys_of(at(0) + rows - 1), rgs,
+                        rgconv, caches, tp_->gdp_overlap, one_pass_rt};
+                if (!sp_run_blocks(c, blocks, pf_start_bi, sync_stop, er)) return false;
+            }
+            for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {
                     er = "cancelled";
                     return false;
