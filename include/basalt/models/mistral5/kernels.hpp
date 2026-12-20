@@ -330,6 +330,28 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
                        int width, const basalt::kernels::TpSync& sync, void* stream,
                        const void* pf_ptr = nullptr, size_t pf_bytes = 0);
 
+/// D3, the decode fusions (session_tp2.cpp): the up projection's fused ReLU^2 q8_1 epilogue
+/// (basalt::kernels::native_mxfp8_mmvq_relu2_q8_1) unless BASALT_M5_TP_NO_D3=1 (read once).
+bool tp_d3_enabled();
+/// D3's producer-fused all-reduce, opt-in: BASALT_M5_TP_D3=1 (read once; and not BASALT_M5_TP_NO_D3=1). Off by default:
+/// on 2 x RTX 5070 Ti over P2P the producer's per-block system fence and small BF16 runs cost more than the fused
+/// exchange saves (tp_ops_test BASALT_BENCH_AR=1: 7-14% slower a GEMV + all-reduce pair at 1..9 rows).
+bool tp_ar_d3_push_on();
+/// Whether tp_ar_stream_step's exchange of these rows and reads over `sync` may be split into a producer GEMV that
+/// pushes its BF16 wire itself (basalt::kernels::native_mxfp8_mmvq_tp_push, bf16_gemv_fp32_mmvf_add_tp_push) and
+/// tp_ar_stream_step_consume: tp_ar_d3_push_on, a P2P pair on the BF16 wire (tp_dec_ar_wire_mode: no fp32 or fp8 pin
+/// or BASALT_M5_TP_DEC_AR), 1..16 rows, tp_ar_stream_step's fused shape (width % 128 == 0 up to 4096, rows x width
+/// within the inbox) and FP32 reads only. Both ranks get the same answer.
+bool tp_ar_d3_ok(int rows, int width, const StreamRead* reads, int n_reads, const basalt::kernels::TpSync& sync);
+/// tp_ar_stream_step's consumer half after such a producer: `update_bf16` holds this rank's [rows][width] BF16 partial
+/// (the producer's local copy), the peer's is in this rank's inbox; no push, no signal, just the wait, the rank-0-first
+/// sum, the stream step and the reads: the bits of tp_ar_stream_step on the BF16 wire fed the producer's FP32 output
+/// (both ranks the same). Requires tp_ar_d3_ok's shape (not its switch: the tests run it either way).
+void tp_ar_stream_step_consume(float* streams, const uint16_t* update_bf16, const float* write, const float* retain,
+                               float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width,
+                               const basalt::kernels::TpSync& sync, void* stream, const void* pf_ptr = nullptr,
+                               size_t pf_bytes = 0);
+
 /// tp_ar_stream_step (no update2) with the MoE latent's all-reduce in the same exchange when `layer_has_cpu` is null or
 /// its device byte is 0: the slot carries [update (the BASALT_M5_TP_DEC_AR wire) | the masked weighted latent sum of
 /// tp_latent_combine_allreduce_norm, FP32], and `lat_out` [rows][lat_width] = rms_norm(lat_r0 + lat_r1) * lat_norm, the

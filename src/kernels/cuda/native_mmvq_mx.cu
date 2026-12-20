@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
+#include "native_mmvq_mx_epilogue.cuh"
 
 #include <cuda_runtime.h>
 
@@ -398,6 +399,54 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
                                                            (int) threadIdx.x, s_part);
 }
 
+/// 16 NG rows a block as NG 16-row groups side by side (thread group h = threadIdx.x / (32 WPB) takes rows
+/// [16 NG blockIdx.x + 16 h, + 16) with mx_mmvq_stage's WPB-warp tree, so every value has native_mxfp8_mmvq's bits),
+/// the block's [ncols][16 NG] outputs gathered in shared memory, then an epilogue:
+/// EPI 0 (NG 2: whole q8_1 blocks): clamped ReLU^2 into the q8_1 codes at out (column c's block blockIdx.x at
+/// c * n_out / 32), a warp a column;
+/// EPI 1: the TP push of the BF16 wire (native_mmvq_mx_epilogue.cuh) into out (uint16_t) and the peer's slot.
+template <int CT, int WPB, int NG, int STAGE, int EPI>
+__global__ void __launch_bounds__(32 * WPB * NG) mx_mmvq_epi_kernel(const uint8_t* __restrict__ W,
+                                                                    const uint32_t* __restrict__ X, void* out, int n_in,
+                                                                    int n_out, int ncols, float cap,
+                                                                    mx_epi::TpPushArgs push) {
+    static_assert(NG == 1 || NG == 2);
+    static_assert(EPI == 1 || NG == 2, "ReLU^2 q8_1: 32 rows a block");
+    constexpr int kG = 32 * WPB, kR = 16 * NG;
+    __shared__ float s_part[NG][8 * 16 * (WPB + 1)];
+    __shared__ __align__(16) float s_y[kMxEpiMaxCols * kR];
+    __shared__ uint64_t s_ep;
+    pdl_launch_dependents();
+    if constexpr (STAGE == 0) pdl_wait();
+    const int tid = (int) threadIdx.x, h = NG == 1 ? 0 : tid / kG;
+    const int row0 = (int) blockIdx.x * kR;
+    mx_mmvq_stage<46, CT, WPB, false, 16, false, STAGE>(W + (int64_t) (row0 + 16 * h) * row_bytes<46>(n_in), X,
+                                                        s_y + 16 * h, n_in, ncols, (int64_t) (n_in / 32) * 9, kR, 0, 0,
+                                                        tid - h * kG, s_part[h]);
+    if constexpr (EPI == 1) {
+        if (tid == 0) s_ep = mx_epi::tp_push_epoch(push);
+    }
+    __syncthreads();
+    if constexpr (EPI == 0) {
+        const int c = tid >> 5, lane = tid & 31;
+        if (c < ncols)
+            mx_epi::relu2_q8_1_warp(s_y[c * 32 + lane], cap,
+                                    static_cast<uint8_t*>(out) + ((int64_t) c * (n_out / 32) + blockIdx.x) * 36, lane);
+    } else {
+        constexpr int kQ = kR / 4;   // a column's BF16 quads
+        const uint64_t ep = s_ep;
+        char* slot = mx_epi::tp_push_slot(push, ep);
+        for (int i = tid; i < ncols * kQ; i += NG * kG) {
+            const int c = i / kQ, q = i % kQ;
+            const float4 v = *reinterpret_cast<const float4*>(s_y + c * kR + 4 * q);
+            mx_epi::tp_push_store(static_cast<uint16_t*>(out), slot, (size_t) c * n_out + row0 + 4 * q,
+                                  mx_epi::wire_bf16_pack4(v.x, v.y, v.z, v.w));
+        }
+        __syncthreads();
+        if (tid == 0) mx_epi::tp_push_arrive(push, ep, gridDim.x);
+    }
+}
+
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
 template <int TY, int CT, int WPB, int RPB = 16, int STAGE = 0>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_pair_kernel(
@@ -599,6 +648,43 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 grouped MMVQ launch: ") + cudaGetErrorString(e));
 }
 
+template <int EPI>
+void launch_epi(const void* weights, const void* x_q8_1, void* out, int n_in, int n_out, int ncols, float cap,
+                const mx_epi::TpPushArgs& push, void* stream) {
+    const char* what = EPI == 0 ? "native_mxfp8_mmvq_relu2_q8_1" : "native_mxfp8_mmvq_tp_push";
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % (EPI == 0 ? 32 : 16) != 0 || ncols < 1 ||
+        ncols > kMxEpiMaxCols)
+        throw std::invalid_argument(std::string(what) + ": n_in a multiple of 128, n_out of 32 (16), ncols 1..16");
+    if (!weights || !x_q8_1 || !out || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(out) & 7) != 0 ||
+        out == x_q8_1)
+        throw std::invalid_argument(std::string(what) + ": null, misaligned or aliased pointer");
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const uint32_t*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int nb = n_in / 32;
+#define EPI_GO(CT, WPB, NG) launch_pdl(mx_mmvq_epi_kernel<CT, WPB, NG, 1, EPI>, dim3((unsigned) (n_out / (16 * NG))), \
+                                       dim3(32 * WPB * NG), 0, s, w, x, out, n_in, n_out, ncols, cap, push)
+    if constexpr (EPI == 0) {
+        // two 16-row groups of 16 warps (8 below 96 blocks of K)
+        if (nb >= 96) { if (ncols <= 8) EPI_GO(1, 16, 2); else EPI_GO(2, 16, 2); }
+        else { if (ncols <= 8) EPI_GO(1, 8, 2); else EPI_GO(2, 8, 2); }
+    } else {
+        // native_mxfp8_mmvq's warps for its 16-row blocks (launch<46>, without the 8-row narrow form)
+        const int sms = device_sms(s), blocks = n_out / 16;
+        const bool wide_32w = nb >= 96 && sms > 0 && blocks <= sms;
+        const bool mid_16w = sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
+        if (ncols <= 8) {
+            if (wide_32w) EPI_GO(1, 32, 1); else if (mid_16w) EPI_GO(1, 16, 1); else EPI_GO(1, 8, 1);
+        } else {
+            if (wide_32w) EPI_GO(2, 32, 1); else if (mid_16w) EPI_GO(2, 16, 1); else EPI_GO(2, 8, 1);
+        }
+    }
+#undef EPI_GO
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + " launch: " + cudaGetErrorString(e));
+}
+
 }  // namespace
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -626,6 +712,20 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
         throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+}
+
+void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                  float cap, void* stream) {
+    launch_epi<0>(weights, x_q8_1, q_out, n_in, n_out, ncols, cap, mx_epi::TpPushArgs{}, stream);
+}
+
+bool native_mxfp8_mmvq_tp_push(const void* weights, const void* x_q8_1, uint16_t* y_bf16, int n_in, int n_out,
+                               int ncols, const TpSync& sync, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 16 != 0 || ncols < 1 || ncols > kMxEpiMaxCols ||
+        !mx_epi::tp_push_fits(sync, ncols, n_out))
+        return false;
+    launch_epi<1>(weights, x_q8_1, y_bf16, n_in, n_out, ncols, 0.0f, mx_epi::tp_push_args(sync), stream);
+    return true;
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
