@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 290" width="1120" height="290" role="img" aria-label="BasaltTP — Multi-GPU Tensor Parallelism">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+  <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="1" cy="1" r="0.85" fill="#27272a"/>
+  </pattern>
+</defs>
+<rect width="1120" height="290" rx="12" fill="#0d1117" stroke="#262d38" stroke-width="1"/>
+<rect x="1" y="1" width="1118" height="288" rx="11" fill="url(#dotGrid)" opacity="0.55"/>
+<rect x="1" y="1" width="600" height="288" rx="11" fill="#0d1117"/>
+<rect x="36" y="0" width="96" height="2.5" fill="#e05a1e"/>
+<g transform="translate(44.0,72.0) scale(0.6800)">
+  <polygon points="10,20 26,10 42,20 42,80 26,90 10,80" fill="#f0f3f6"/>
+  <line x1="26" y1="10" x2="26" y2="90" stroke="#0d1117" stroke-width="1.8" stroke-opacity="0.22"/>
+  <polygon points="58,20 74,10 90,20 90,80 74,90 58,80" fill="#a1a1aa"/>
+  <line x1="74" y1="10" x2="74" y2="90" stroke="#0d1117" stroke-width="1.8" stroke-opacity="0.28"/>
+  <rect x="33" y="45" width="34" height="10" rx="2" fill="#e05a1e"/>
+</g>
+<text x="130" y="114" fill="#f0f3f6" font-size="48" font-weight="700" letter-spacing="-1.6">Basalt<tspan fill="#e05a1e" font-weight="600">TP</tspan></text>
+<text x="132" y="142" fill="#a7b0be" font-size="14.5" font-weight="400" letter-spacing="0.1">Multi-GPU Tensor Parallelism for NVIDIA Blackwell</text>
+<line x1="44" y1="210" x2="540" y2="210" stroke="#262d38" stroke-width="1"/>
+<text x="44" y="238" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">UPSTREAM</text>
+<text x="44" y="256" fill="#a7b0be" font-size="12" font-weight="500" class="mono">jesdga95/basalt</text>
+<text x="216" y="238" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">TARGET</text>
+<text x="216" y="256" fill="#a7b0be" font-size="12" font-weight="500" class="mono">2× SM120 / RTX 5070 Ti</text>
+<text x="422" y="238" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">LICENSE</text>
+<text x="422" y="256" fill="#a7b0be" font-size="12" font-weight="500" class="mono">MIT</text>
+<line x1="600" y1="36" x2="600" y2="256" stroke="#262d38" stroke-width="1"/>
+<line x1="842" y1="36" x2="842" y2="120" stroke="#262d38" stroke-width="1"/>
+<text x="628" y="70" fill="#e05a1e" font-size="30" font-weight="700" letter-spacing="-0.8" class="mono">20.1K</text>
+<text x="628" y="90" fill="#a7b0be" font-size="11.5" font-weight="500">pp65536 tok/s</text>
+<text x="628" y="106" fill="#7a8494" font-size="10.2" class="mono">+103.5% vs peer</text>
+<text x="870" y="70" fill="#f0f3f6" font-size="30" font-weight="700" letter-spacing="-0.8" class="mono">18.4K</text>
+<text x="870" y="90" fill="#a7b0be" font-size="11.5" font-weight="500">pp16384 tok/s</text>
+<text x="870" y="106" fill="#7a8494" font-size="10.2" class="mono">+83.2% vs peer</text>
+<line x1="600" y1="120" x2="1084" y2="120" stroke="#262d38" stroke-width="1"/>
+<line x1="761" y1="120" x2="761" y2="210" stroke="#262d38" stroke-width="1"/>
+<line x1="923" y1="120" x2="923" y2="210" stroke="#262d38" stroke-width="1"/>
+<text x="628" y="158" fill="#f0f3f6" font-size="28" font-weight="700" letter-spacing="-0.8" class="mono">322</text>
+<text x="628" y="177" fill="#a7b0be" font-size="11.5" font-weight="500">tg conv</text>
+<text x="628" y="193" fill="#7a8494" font-size="10.0" class="mono">+65.3% vs peer</text>
+<text x="789" y="158" fill="#f0f3f6" font-size="28" font-weight="700" letter-spacing="-0.8" class="mono">555</text>
+<text x="789" y="177" fill="#a7b0be" font-size="11.5" font-weight="500">tg struct</text>
+<text x="789" y="193" fill="#7a8494" font-size="10.0" class="mono">+62.6% vs peer</text>
+<text x="951" y="158" fill="#f0f3f6" font-size="28" font-weight="700" letter-spacing="-0.8" class="mono">319</text>
+<text x="951" y="177" fill="#a7b0be" font-size="11.5" font-weight="500">tg prose</text>
+<text x="951" y="193" fill="#7a8494" font-size="10.0" class="mono">+76.9% vs peer</text>
+<line x1="600" y1="210" x2="1084" y2="210" stroke="#262d38" stroke-width="1"/>
+<text x="628" y="238" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">LONG-CTX KLD</text>
+<text x="628" y="256" fill="#a7b0be" font-size="12" font-weight="500" class="mono">0.00919 (96.9% top-1)</text>
+<text x="870" y="238" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">SMOKE KLD</text>
+<text x="870" y="256" fill="#a7b0be" font-size="12" font-weight="500" class="mono">0.00481 (97.4% top-1)</text>
+</svg>

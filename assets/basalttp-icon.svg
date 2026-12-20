@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="BasaltTP Icon">
+<rect width="512" height="512" rx="96" fill="#07080a"/>
+<rect x="1" y="1" width="510" height="510" rx="95" fill="none" stroke="#262d38" stroke-width="2"/>
+<g transform="translate(86.0,86.0) scale(3.4000)">
+  <polygon points="10,20 26,10 42,20 42,80 26,90 10,80" fill="#f0f3f6"/>
+  <line x1="26" y1="10" x2="26" y2="90" stroke="#0d1117" stroke-width="1.8" stroke-opacity="0.22"/>
+  <polygon points="58,20 74,10 90,20 90,80 74,90 58,80" fill="#a1a1aa"/>
+  <line x1="74" y1="10" x2="74" y2="90" stroke="#0d1117" stroke-width="1.8" stroke-opacity="0.28"/>
+  <rect x="33" y="45" width="34" height="10" rx="2" fill="#e05a1e"/>
+</g>
+</svg>

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 392" width="1120" height="392" role="img" aria-label="BasaltTP Tensor-Parallel Flow Architecture">
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+</defs>
+<rect width="1120" height="392" rx="12" fill="#0d1117" stroke="#262d38" stroke-width="1"/>
+<text x="36" y="42" fill="#f0f3f6" font-size="20" font-weight="600" letter-spacing="-0.4">Architecture — Tensor-Parallel Flow</text>
+<text x="36" y="63" fill="#7a8494" font-size="12" class="mono">50/50 dense shard · 56/44 disjoint MoE experts · overlapped P2P collectives · AVX-512 cold tier</text>
+<rect x="36" y="86" width="386" height="198" rx="8" fill="#131820" stroke="#262d38" stroke-width="1"/>
+<text x="54" y="110" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">RANK 0 · PRIMARY</text>
+<text x="54" y="130" fill="#f0f3f6" font-size="14" font-weight="600">RTX 5070 Ti (16 GiB)</text>
+<line x1="36" y1="142" x2="422" y2="142" stroke="#262d38" stroke-width="1"/>
+<text x="54" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% shard + SP 3-stream res.</text>
+<text x="54" y="185" fill="#7a8494" font-size="11.2" class="mono">MoE Experts: ~44% disjoint (col-major)</text>
+<text x="54" y="206" fill="#7a8494" font-size="11.2" class="mono">Prefill: TMA mx8_dense + TC SDSA + GDP</text>
+<text x="54" y="227" fill="#7a8494" font-size="11.2" class="mono">Sparse W_down: ReLU² ballot (2.25–2.73×)</text>
+<text x="54" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Draft: striped block-128 + DIV</text>
+<rect x="698" y="86" width="386" height="198" rx="8" fill="#131820" stroke="#262d38" stroke-width="1"/>
+<text x="716" y="110" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">RANK 1 · PEER</text>
+<text x="716" y="130" fill="#f0f3f6" font-size="14" font-weight="600">RTX 5070 Ti (16 GiB)</text>
+<line x1="698" y1="142" x2="1084" y2="142" stroke="#262d38" stroke-width="1"/>
+<text x="716" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% shard + SP 3-stream res.</text>
+<text x="716" y="185" fill="#7a8494" font-size="11.2" class="mono">MoE Experts: ~56% disjoint (snake skew)</text>
+<text x="716" y="206" fill="#7a8494" font-size="11.2" class="mono">Prefill: TMA mx8_dense + TC SDSA + GDP</text>
+<text x="716" y="227" fill="#7a8494" font-size="11.2" class="mono">Sparse W_down: ReLU² ballot (2.25–2.73×)</text>
+<text x="716" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Side: striped block-128 + cutoff</text>
+<rect x="448" y="96" width="224" height="178" rx="8" fill="#131820" stroke="#6e2e12" stroke-width="1"/>
+<rect x="466" y="96" width="52" height="2" fill="#e05a1e"/>
+<text x="466" y="120" fill="#e05a1e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">PCIE 5.0 ×8 P2P</text>
+<text x="466" y="140" fill="#f0f3f6" font-size="14" font-weight="600">28.14 GB/s/dir</text>
+<line x1="448" y1="152" x2="672" y2="152" stroke="#262d38" stroke-width="1"/>
+<text x="466" y="174" fill="#a7b0be" font-size="11.2" class="mono">BF16 decode wire</text>
+<text x="466" y="195" fill="#7a8494" font-size="11.2" class="mono">Q8_0+BF16 sliced AR</text>
+<text x="466" y="216" fill="#7a8494" font-size="11.2" class="mono">1-warp tp_allmax_f32</text>
+<text x="466" y="237" fill="#7a8494" font-size="11.2" class="mono">Early PDL trigger</text>
+<text x="466" y="258" fill="#7a8494" font-size="11.2" class="mono">CUDA-graph safe</text>
+<line x1="422" y1="158" x2="448" y2="158" stroke="#e05a1e" stroke-width="1.8"/>
+<line x1="672" y1="158" x2="698" y2="158" stroke="#e05a1e" stroke-width="1.8"/>
+<circle cx="422" cy="158" r="2.5" fill="#e05a1e"/>
+<circle cx="698" cy="158" r="2.5" fill="#e05a1e"/>
+<line x1="422" y1="212" x2="448" y2="212" stroke="#e05a1e" stroke-width="1.8"/>
+<line x1="672" y1="212" x2="698" y2="212" stroke="#e05a1e" stroke-width="1.8"/>
+<circle cx="422" cy="212" r="2.5" fill="#e05a1e"/>
+<circle cx="698" cy="212" r="2.5" fill="#e05a1e"/>
+<rect x="36" y="308" width="1048" height="62" rx="8" fill="#161b22" stroke="#262d38" stroke-width="1"/>
+<text x="58" y="335" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">HOST COLD TIER</text>
+<text x="58" y="355" fill="#f0f3f6" font-size="13" font-weight="600">Ryzen 9 9900X (12C/24T AVX-512) · 123 GiB DDR5</text>
+<text x="1062" y="344" text-anchor="end" fill="#7a8494" font-size="11.2" class="mono">~47.7 GiB cold experts · single .sys-fence moe_ring · AVX-512 sparse W_down</text>
+<line x1="229" y1="284" x2="229" y2="308" stroke="#57606e" stroke-width="1.2" stroke-dasharray="3,3"/>
+<line x1="891" y1="284" x2="891" y2="308" stroke="#57606e" stroke-width="1.2" stroke-dasharray="3,3"/>
+</svg>

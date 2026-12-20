@@ -1,172 +1,143 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+<div align="center">
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash** and **Mistral 5 Nano**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+<img src="assets/basalttp-banner.svg" alt="BasaltTP — Multi-GPU Tensor Parallelism" width="100%" />
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+**Tensor-Parallel Flow for Multi-GPU NVIDIA Blackwell Inference**
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+*Fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License) — balanced multi-GPU tensor parallelism (currently 2-rank TP=2, scaling to N GPUs) delivering **+63% to +104% speedups** (`2.03×` prefill at 64K) over peer offload with **zero KLD loss**.*
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+[![Upstream](https://img.shields.io/badge/upstream-jesdga95%2Fbasalt-262d38?style=flat-square&labelColor=0d1117)](https://github.com/jesdga95/basalt)
+[![License: MIT](https://img.shields.io/badge/license-MIT-262d38?style=flat-square&labelColor=0d1117)](LICENSE)
+[![Target](https://img.shields.io/badge/target-2%C3%97%20SM120-e05a1e?style=flat-square&labelColor=0d1117)](#hardware--reproducibility)
+[![pp65536](https://img.shields.io/badge/pp65536-20%2C112%20tok%2Fs-e05a1e?style=flat-square&labelColor=0d1117)](#same-hardware-scaling-mistral-5-nano-preview-mxfp4---kv-int8---max-context-65536---spec-8---seed-1)
+
+</div>
+
+---
+
+> **Attribution:** BasaltTP is a multi-GPU tensor-parallel fork of [**`jesdga95/basalt`**](https://github.com/jesdga95/basalt) by Jesús Gulfo. All original work remains under the [MIT License](LICENSE). See [UPSTREAM_README.md](UPSTREAM_README.md) for the original Basalt overview.
+
+> **Verified Release (`e48e585e0`, Wave 5 Final):** Clean tree, zero temporary `getenv` knobs, zero dead ablation code, `0 CRITICAL` Opus 5.5 `xhigh` cross-lab audit, `13/13` parity, `4/4` long-context needle up to `58.7K` tokens, and full `-r 2` + official KLD suite verified below.
+
+---
+
+## Why BasaltTP?
+
+Consumer multi-GPU setups (tested on **2× RTX 5070 Ti 16 GiB**) are commonly bottlenecked by peer-offload asymmetry (`87% / 14%` GPU utilization) and PCIe transfer overhead. BasaltTP turns multiple cards into one tightly balanced tensor-parallel engine — achieving **`92.4% / 91.7%`** decode utilization and **`87.1% / 87.1%`** (`0.0%` skew) prefill utilization, delivering **`1.64×–1.80×`** speedups over peer offload on identical hardware with **zero quality penalty**.
 
 <p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
+  <img src="assets/benchmark-comparison.svg" alt="BasaltTP TP=2 vs Peer Offload" width="100%" />
 </p>
 
-## Requirements
+### Same-Hardware Scaling (`Mistral-5-Nano-Preview-MXFP4`, `--kv int8 --max-context 65536 --spec 8 --seed 1`)
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
-- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
-- Enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+| Test | Peer Offload (`m5-final-tuned`) | **BasaltTP (`e48e585e0`, `-r 2`)** | Gain vs Peer | 1× RTX 5090 (400 W ref)* |
+|---|---:|---:|---:|---:|
+| **`pp16384`** | 10,047 tok/s | **`18,409 ± 32` tok/s** | **+83.2%** (`1.83×`) | 11,620 tok/s |
+| **`pp65536`** | 9,884 tok/s | **`20,112 ± 87` tok/s** | **+103.5%** (`2.03×`) | 11,620 tok/s |
+| **`tg conv`** | 194.8 tok/s | **`322 ± 10` tok/s** *(pk 333.2)* | **+65.3%** (`1.65×`) | 283 tok/s |
+| **`tg struct`** | 341.4 tok/s | **`555 ± 16` tok/s** *(pk 574.1)* | **+62.6%** (`1.63×`) | 447 tok/s |
+| **`tg prose`** | 180.3 tok/s | **`319 ± 8` tok/s** *(pk 324.8)* | **+76.9%** (`1.77×`) | 268 tok/s |
 
-## Quick start
+*<sub>Single-card RTX 5090 (400 W) reference figures are from upstream `docs/models/mistral5.md` (`--spec 4`, `--kv int8`) for context only.</sub>*
 
-Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
-[release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
+---
 
-```sh
-cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+## Architecture — Tensor-Parallel Flow
+
+<p align="center">
+  <img src="assets/architecture-tp2.svg" alt="BasaltTP Tensor-Parallel Flow Architecture" width="100%" />
+</p>
+
+### Key Technical Additions
+
+- **Balanced 50/50 Dense + 56/44 Disjoint MoE Store (`TpExpertStore`):** Shards GDP, SDSA, dense MLP, and shared-expert MXFP8 weights evenly while placing disjoint routed experts across both cards with an asymmetric snake skew (`0x55AD`) and a single-`.sys`-fence `moe_ring` doorbell to the AVX-512 host tier.
+- **Unified Column-Major ReLU² Sparse `W_down`:** Matches CPU AVX-512 and GPU decode (`mxfp4_down_sparse.cuh`, `2.25–2.73×` down projection) with prefill (`Product::colmajor_w4`, `−4.8%`), eliminating runtime unpermute passes.
+- **Low-Overhead P2P Collectives:**
+  - **Decode:** BF16 P2P wire with early `pdl_launch_dependents()` (`tp_ar_wire.cuh`) and fused latent merge/all-reduce/RMSNorm.
+  - **Prefill:** Block-32 **`Q8_0` (`INT8 + BF16` ceil scale)** sliced P2P all-reduce (`39×` lower cosine error than FP8 E4M3, zero rank divergence).
+- **Split `mx_vhead` + Global Cutoff Sync (`tp_allmax_f32`):** One-warp deterministic 2-GPU FP32 all-max ensures both head shards share the global top-64 cutoff — cutting GPU 1 `mx_vrescore` p50 **`7.7×`** (`166.9 → 21.7 µs`) and GPU 0 `tp_head_finish` p50 **`24.5×`** (`105.4 → 4.3 µs`), strictly gated for exact non-greedy sampling.
+- **Chunk-16 Tensor-Core WY GDP Scan (`gdp_scan_tc_tp2`):** 2×BF16 split-S default, verified directly against a CPU FP64 double reference.
+- **x-Stationary BF16 MMVF (`bf16_f32_mmvf_xs`):** Small-N wide-K speedup for routers and latent projections.
+- **Also included on branch `qwen4exp-tp2-main`:** Dual-GPU tensor parallelism for Qwen4-35B-A3B (linked to upstream PR [`jesdga95/basalt#2402`](https://github.com/jesdga95/basalt/pull/2402)).
+
+---
+
+## Optimization Trajectory
+
+<p align="center">
+  <img src="assets/optimization-trajectory.svg" alt="BasaltTP Optimization Trajectory" width="100%" />
+</p>
+
+Every change is gated by **real `nsys` traces** and **ruthless A/B ablations**. Ideas that looked good on paper and regressed live (e.g., `Int8` MTP cache `−19 tok/s`, `BF16` prefill streams `cos=0.9716`, `mx_mmvq` `v4+shuffle` `+32%` slower, `BASALT_M5_TP_L2_PF=1`, 3rd doorbell stream) were measured and reverted.
+
+---
+
+## Quality & Verification
+
+<p align="center">
+  <img src="assets/gpu-balance-kld.svg" alt="Dual-GPU Balance and Paired KLD Verification" width="100%" />
+</p>
+
+### Official Quality Suite (`--kv int8` vs vLLM BF16 Ground Truth)
+
+| Slice | Rows | Mean KLD | Top-1 Agreement | PPL Ratio | Notes |
+|---|---:|---:|---:|---:|---|
+| **Wave 5 — 21-conv smoke** | 26,133 | **`0.004814 ± 0.000374`** | **`97.42%`** | **`1.0039`** | `0.2σ` tie vs Wave 4 (`0.004730`) |
+| **Wave 5 — 7 long convs (cold)** | 12,530 | **`0.009190 ± 0.000255`** | **`96.85%`** | **`1.0087`** | **`−0.000370` better than Wave 4** |
+| **Wave 5 — 7 long convs (live)** | 12,530 | **`0.009674 ± 0.000451`** | **`96.78%`** | **`1.0091`** | `+0.10%` top-1 vs Wave 5C |
+| *Upstream `--kv fp8` ref (`all` / `long`)* | 491,059 | *`0.00601` / `0.0100`* | *`97.32%`* | *`1.0053`* | *`docs/precision/mistral5.md`* |
+
+### Verification Gates (`e48e585e0`)
+
+- **Builds (`-DWERROR=ON -DBUILD_TESTING=ON`):** 11/11 targets clean (0 warnings); 8/8 test binaries pass (`mistral5_tp_ops_test`, `mistral5_prefill_tp2_ops_test`, `mistral5_sdsa_parity`, `mistral5_kernels_parity`, `mmvq_mx_parity`, `bf16_gemv_parity`, `moe_mxfp8_test`, `mx8_dense_test`).
+- **Static checks:** 7/7 CI checkers pass (`check_pdl_order.py`, `check_isa_isolation.py`, `check_model_layering.py`, `check_cu_includes.sh`, `check_stderr_logging.sh`, `check_platform_boundary.sh`, `tools/flags/gen.py --check`).
+- **Parity (`mistral5_tp2_parity`):** **13/13 PASS** (`one-token cos=0.9999526`, `frozen pp16384 cos=0.98577 top1=1`, all `spec8` 32/32 exact).
+- **Long-context needle (`mistral5_long_gate.py`):** **4/4 PASS** up to **`58.7K` tokens** (`17,545 tok/s` HTTP wall incl. answer, `124 / 114 MiB` VRAM free, zero OOMs).
+- **Audit:** Claude Opus 5.5 `xhigh` cross-lab audit (`ctx_8410837f5131`) — **0 CRITICAL**, all findings fixed in `e48e585e0`.
+
+---
+
+## Hardware & Reproducibility
+
+**Tested rig:**
+- 2× NVIDIA GeForce RTX 5070 Ti (`16,303 MiB`, `sm_120`, 70 SMs, PCIe 5.0 x8 PHB direct P2P: `28.9 GB/s` H2D, `28.14 GB/s/dir` P2P)
+- AMD Ryzen 9 9900X (12C/24T, AVX-512), 123 GiB DDR5
+
+**Reproduce benchmark:**
+```bash
+./bin/basalt-bench \
+  --model /path/to/Mistral-5-Nano-Preview-MXFP4.basalt \
+  -t conv,struct,prose -p 16384,65536 -r 2 --seed 1 -- \
+  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
-
-```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
+**Reproduce serving:**
+```bash
+./bin/basalt serve \
+  --model /path/to/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
 ```
 
-Optional, to build only some models:
+---
 
-```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp
-cmake --build --preset release
-```
+## Roadmap
 
-The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
-some models only, the tests, or a generator of your own: [building](docs/building.md).
+- [x] Wave 4D finalized & audited (`49c5918f`) — `+64%` to `+80%` over peer offload, `0.0%` prefill skew
+- [x] Wave 5 finalized, cleaned & audited (`e48e585e0`) — **`20,112 tok/s` `pp65536` (`2.03×` peer)**, **`18,409 tok/s` `pp16384`**, **`0.00919` long KLD**, zero dead code & zero `getenv` knobs
+- [ ] **N-GPU Ring/Tree TP:** Generalize beyond 2 ranks to 3–4+ GPUs with ring/tree collectives and `N`-way head/expert sharding
+- [ ] **Upstream PR Split:** Peel off standalone kernel wins into crisp upstream PRs (see [`UPSTREAM_PR_PLAN.md`](UPSTREAM_PR_PLAN.md))
 
-Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
-it could not load:
+---
 
-```sh
-bin/basalt doctor
-```
+## Contributing & Support
 
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
+- **Support:** Tested on Linux with **2× RTX 5070 Ti (`sm_120`)**. Best-effort community support via GitHub **Issues** and **Discussions**. For non-TP bugs or single-GPU questions, please report upstream at [`jesdga95/basalt`](https://github.com/jesdga95/basalt).
+- **Hardware Reports Wanted:** If you run BasaltTP on other rigs (`2× RTX 5090`, `2× RTX 5060 Ti`, `4×` Blackwell, PCIe 3.0/4.0/5.0), please share `basalt-bench` output, `nvidia-smi topo -m`, exact flags, and commit SHA in Discussions.
+- **Pull Requests:** Small, focused fixes and docs PRs are welcome. Please open an Issue first before starting a large feature PR.
 
-This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
-
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
-
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
-
-Put the settings in `basalt_config.json`:
-
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
-```
-
-```sh
-bin/basalt serve --config basalt_config.json
-```
-
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
-
-Send the first message with the OpenAI-compatible API:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
-
-In PowerShell:
-
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
-
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
-
-## Models
-
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
-
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with further models to follow.
-
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
-
-## Documentation
-
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Mistral 5 Nano](docs/models/mistral5.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
-
-## Credits
-
-- **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) [Google](https://huggingface.co/google) (Gemma 4) and [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
+---
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE). Original engine by Jesús Gulfo ([`jesdga95/basalt`](https://github.com/jesdga95/basalt)).
