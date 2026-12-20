@@ -302,7 +302,7 @@ __device__ __forceinline__ void cm_store(const CmRegs& r, uint8_t* bs) {
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4, bool CM = false>
+template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Pairs = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
@@ -325,7 +325,19 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4 && CM) {
+    if constexpr (Pairs) {
+        static_assert(!GATHER && !SWIGLU && !W4 && !CM && kBStage >= 16896);
+#pragma unroll
+        for (int i = threadIdx.x; i < 1024; i += kThreads) {
+            const uint8_t* tile = w_src + (size_t) (rb * 8 + (i >> 7)) * 16 * row_bytes;
+            cp_async16(bs + 16 * i, tile + (size_t) kt * 2048 + 16 * (i & 127));
+        }
+        if (threadIdx.x < 32) {
+            const int i = threadIdx.x;
+            const uint8_t* tile = w_src + (size_t) (rb * 8 + (i >> 2)) * 16 * row_bytes;
+            cp_async16(bs + 16384 + 16 * i, tile + (size_t) 16 * w_cols + (size_t) 64 * kt + 16 * (i & 3));
+        }
+    } else if constexpr (W4 && CM) {
         // the weights come through registers (cm_load / cm_store)
     } else {
         // A 68- or 132-byte slice starts 0, 4, 8 or 12 bytes into a 16-byte segment.
@@ -342,7 +354,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4, bool CM = false>
+template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Pairs = false>
 __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
     static_assert(!CM || (W4 && !SWIGLU && kNS4 == 2), "column-major weights: MXFP4, the plain product, two stages");
     constexpr int BT = W4 ? kBT4 : kBT;
@@ -434,7 +446,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4, CM>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+            load_stage<GATHER, SWIGLU, W4, CM, Pairs>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
                                        w_src, row_bytes, rb, a.half);
         cp_commit();
     }
@@ -452,7 +464,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             if (kt + 1 < nkt) cm_load(cm, w_src, w_rows_all, kt + 1, rb);
         }
         if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4, CM>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, CM, Pairs>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
         cp_wait<NS - 1>();
@@ -475,7 +487,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                     unsigned v;
-                    if constexpr (W4 && CM) {
+                    if constexpr (Pairs) {
+                        const int tile = 2 * warp_n + (r >> 1);
+                        const uint8_t* p = bs + 16384 + 64 * tile + 2 * group + (r & 1);
+                        bp[r] = bs + tile * 2048 + 32 * tig + 4 * group;
+                        v = (unsigned) p[0] | (unsigned) p[16] << 8 | (unsigned) p[32] << 16 | (unsigned) p[48] << 24;
+                    } else if constexpr (W4 && CM) {
                         const uint8_t* p = bs + sr * kB4CmRowStride;
                         bp[r] = p + 4;
                         v = *reinterpret_cast<const uint32_t*>(p);
@@ -504,7 +521,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         unsigned b0, b1;
-                        if constexpr (W4 && CM) {
+                        if constexpr (Pairs) {
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
+                            const int perm = r & 1 ? 0x7632 : 0x5410;
+                            b0 = __byte_perm(w[0], w[32], perm);
+                            b1 = __byte_perm(w[64], w[96], perm);
+                        } else if constexpr (W4 && CM) {
                             const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 16 + 4 * tig);
                             b0 = (x & 0x0F0F0F0Fu) << 2;
                             b1 = (x >> 2) & 0x3C3C3C3Cu;
@@ -826,6 +848,7 @@ void run(const Product& p, void* stream) {
         opt(gemm_kernel<false, true, false>);
         opt(gemm_kernel<true, false, false>);
         opt(gemm_kernel<false, false, false>);
+        opt(gemm_kernel<false, false, false, false, true>);
         if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
@@ -881,7 +904,13 @@ void run(const Product& p, void* stream) {
         basalt::log::error("basalt", "prefill mxfp8: column-major weights take MXFP4 blocks");
         std::exit(1);
     }
-    if (p.w_mxfp4) {
+    if (p.pairs) {
+        if (p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act) {
+            basalt::log::error("basalt", "prefill mxfp8: paired weights require plain MXFP8 product");
+            std::exit(1);
+        }
+        gemm_kernel<false, false, false, false, true><<<grid, kThreads, kSmemBytes, s>>>(a);
+    } else if (p.w_mxfp4) {
         if (p.swiglu || p.w_off % 16 != 0 ||
             (!p.blobs && (p.stride % 16 != 0 || reinterpret_cast<uintptr_t>(p.base) % 16 != 0))) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product and 16-byte aligned "

@@ -913,6 +913,7 @@ int main(int argc, char** argv) {
     CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
     test_mx_relu2_fused(s0);
     test_moe_plan_q8(s0);
+    test_mx_pair_and_full32(s0);
     if (bench_ar) bench_d3(s0);
     test_stream_bf16();
     test_router_bf16();

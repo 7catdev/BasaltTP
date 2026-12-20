@@ -14,6 +14,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -560,11 +561,50 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     return true;
 }
 
+bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
+    size_t max_b = 0;
+    auto check_m = [&](const Mx8& m) {
+        if (m.w && m.rows == 3072 && (m.K == 2048 || m.K == 4096 || m.K == 6144 || m.K == 12288))
+            max_b = std::max(max_b, mx8_bytes(m.rows, m.K));
+    };
+    for (const BlockWeights& b : blocks_[rank]) {
+        if (b.b.kind == Kind::Mlp) check_m(b.down);
+        if (b.moe.layer >= 0) check_m(b.moe.sh_down);
+    }
+    if (mtp_) check_m(mtp_w_[rank].moe.sh_down);
+    if (max_b == 0) return true;
+    void* scr = nullptr;
+    const size_t sb = max_b + 64;
+    if (cudaMalloc(&scr, sb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;   // gracefully skip paired layout if VRAM is tight
+    }
+    bool ok = true;
+    auto pack_m = [&](Mx8& m) {
+        if (!ok || !m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return;
+        bool packed = false;
+        if (!kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, scr, sb, packed)) {
+            err = "paired MXFP8 down pack failed";
+            ok = false;
+            return;
+        }
+        m.paired = packed;
+    };
+    for (BlockWeights& b : blocks_[rank]) {
+        if (b.b.kind == Kind::Mlp) pack_m(b.down);
+        if (b.moe.layer >= 0) pack_m(b.moe.sh_down);
+    }
+    if (mtp_) pack_m(mtp_w_[rank].moe.sh_down);
+    cudaFree(scr);
+    return ok;
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(req, sessions);
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
+    if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     (void) req;
     if (dmap_[0]) {   // the head's rows are on the card now
         kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,

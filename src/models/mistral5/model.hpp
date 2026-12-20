@@ -35,6 +35,7 @@ constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin =
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    bool paired = false;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -181,6 +182,7 @@ private:
     model::Result plan_tp2(const model::LoadRequest& req, core::LoadPlan& reads, int file);
     model::Result attach_tp2(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions);
     bool shared_init_tp2(std::string& err);
+    bool pack_paired_downs(int rank, std::string& err);
     void draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick);
     bool small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, const float*& p0,
                        const float*& p1, std::string& err);

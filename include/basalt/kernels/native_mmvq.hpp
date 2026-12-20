@@ -170,6 +170,14 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Rearrange a 3072 x {2048, 4096, 6144, 12288} MXFP8 matrix in place into 16-row paired tiles using temporary device
+/// scratch (size + 4 bytes). Leaves weights untouched with packed=false if any non-finite E4M3 code is found.
+bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed);
+/// Paired-layout MXFP8 MMVQ (3072 output rows, K in {2048, 4096, 6144, 12288}, ncols 1..32; skips zero pairs at 1..4).
+void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int ncols, void* stream);
+/// Single-pass 32-column packed-activation MXFP8 GEMV using 128B-aligned disjoint scratch (>= K * 36 bytes).
+bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int rows, bool paired,
+                         void* scratch, size_t bytes, void* stream);
 /// Same as native_mxfp8_mmvq, writing column c at y + c * ld_y (ld_y >= n_out). Useful for vocab-sharded heads where
 /// Rank 0 writes [0..r0) directly into a [ncols][n_vocab] output buffer.
 void native_mxfp8_mmvq_strided(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y,

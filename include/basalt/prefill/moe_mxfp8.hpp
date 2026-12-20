@@ -77,6 +77,7 @@ struct Product {
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
+    bool pairs = false;                 ///< Paired native MXFP8 codes (native_mxfp8_pairs), plain product only.
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
     /// With w_mxfp4: the matrix in the column-major layout of kernels::cpu::mxfp4_permute_down_colmajor (groups of 32
     /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the

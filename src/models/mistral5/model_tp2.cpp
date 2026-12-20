@@ -940,6 +940,9 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
             [&] { bk::mx_vproxy_pack(head_[1].w, (int) pack_.geo.n_embd, head_[1].rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
         if (!p0 || !p1) return {model::Status::Error, "mistral5: TP=2 sharded mx_vhead proxy pack failed"};
     }
+    bool dp0 = false, dp1 = false; std::string de0, de1;
+    tp_worker_->run_pair([&] { dp0 = pack_paired_downs(0, de0); }, [&] { dp1 = pack_paired_downs(1, de1); });
+    if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
     auto s = make_session(*this, err);

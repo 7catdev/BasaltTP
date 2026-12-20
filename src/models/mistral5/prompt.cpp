@@ -650,6 +650,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     p.w_rows = m.rows;
     p.w_cols = m.K;
     p.n = 1;
+    p.pairs = m.paired;
     p.act = act;
     p.act_rows = rows;
     p.bounds = bounds1_;

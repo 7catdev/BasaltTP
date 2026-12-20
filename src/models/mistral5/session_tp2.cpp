@@ -82,14 +82,24 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp) {
     return b.at;
 }
 
+void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st) {
+    if (rows == 32 && bk::native_mxfp8_full32(m.w, xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
+                                              (size_t) w.score_cap * sizeof(float), st))
+        return;
+    if (m.paired && rows <= 32)
+        bk::native_mxfp8_paired_mmvq(m.w, xq, y, (int) m.K, rows, st);
+    else
+        bk::native_mxfp8_mmvq(m.w, xq, y, (int) m.K, (int) m.rows, rows, st);
+}
+
 // The up projection and its clamped ReLU^2 as q8_1 (the next product's input): one fused launch into w.ffh (up to 16
-// rows, whole q8_1 blocks), else native_mxfp8_mmvq into w.ffh and relu2_q8_1 into w.xq. Returns the codes.
+// rows, whole q8_1 blocks), else mx8_tp2 into w.ffh and relu2_q8_1 into w.xq. Returns the codes.
 const void* up_relu2_q8(const Mx8& m, const Work& w, int rows, float cap, cudaStream_t st) {
     if (rows >= 1 && rows <= bk::kMxEpiMaxCols && m.rows % 32 == 0 && m.K % 128 == 0) {
         bk::native_mxfp8_mmvq_relu2_q8_1(m.w, w.xq, w.ffh, (int) m.K, (int) m.rows, rows, cap, st);
         return w.ffh;
     }
-    bk::native_mxfp8_mmvq(m.w, w.xq, w.ffh, (int) m.K, (int) m.rows, rows, st);
+    mx8_tp2(m, w, w.xq, rows, w.ffh, st);
     relu2_q8_1(w.ffh, nullptr, w.xq, (int64_t) rows * m.rows, cap, st);
     return w.xq;
 }
@@ -508,7 +518,7 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     if (!xq) bk::native_quantize_q8_1(w.xa, w.xq, (int) b.gdp.in.K, rows, st);
-    bk::native_mxfp8_mmvq(b.gdp.in.w, w.xq, w.proj, (int) b.gdp.in.K, (int) b.gdp.in.rows, rows, st);
+    mx8_tp2(b.gdp.in, w, w.xq, rows, w.proj, st);
     float* rrec_ab = rank == 0 ? rec_ab_ : r1_.rec_ab;
     float* ab = window ? rrec_ab + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();
@@ -530,7 +540,7 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
         gdp_scan_prompt(w.conv, ab, lab, st_ptr, st_ptr, rows, s, w.go, st);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, w.xq, st);
-    bk::native_mxfp8_mmvq(b.gdp.out.w, w.xq, w.upd, (int) b.gdp.out.K, (int) b.gdp.out.rows, rows, st);
+    mx8_tp2(b.gdp.out, w, w.xq, rows, w.upd, st);
 }
 
 void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
@@ -540,12 +550,12 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
     if (!xq) bk::native_quantize_q8_1(x, w.xq, (int) s.qkv.K, rows, st);
-    bk::native_mxfp8_mmvq(s.qkv.w, w.xq, w.proj, (int) s.qkv.K, (int) s.qkv.rows, rows, st);
+    mx8_tp2(s.qkv, w, w.xq, rows, w.proj, st);
     bk::bf16_gemv_fp32_mmvf_multi(x, E, s.idx_kw.w, w.kw, kwr, E, kwr, rows, st);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, st);
         bk::native_quantize_q8_1(w.xln, w.xq, (int) s.idx_q.K, rows, st);
-        bk::native_mxfp8_mmvq(s.idx_q.w, w.xq, w.iq, (int) s.idx_q.K, (int) s.idx_q.rows, rows, st);
+        mx8_tp2(s.idx_q, w, w.xq, rows, w.iq, st);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st);
@@ -569,14 +579,14 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
                          w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
     }
-    bk::native_mxfp8_mmvq(s.out.w, w.xq, out, (int) s.out.K, (int) s.out.rows, rows, st);
+    mx8_tp2(s.out, w, w.xq, rows, out, st);
 }
 
 void Session::shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     if (!xq) bk::native_quantize_q8_1(x, w.xq, (int) mw.sh_up.K, rows, st);
     const void* hq = up_relu2_q8(mw.sh_up, w, rows, g_.clamp, st);
-    bk::native_mxfp8_mmvq(mw.sh_down.w, hq, out, (int) mw.sh_down.K, (int) mw.sh_down.rows, rows, st);
+    mx8_tp2(mw.sh_down, w, hq, rows, out, st);
 }
 
 void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st) {
@@ -640,7 +650,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             const void* hq = up_relu2_q8(b.up, w, rows, g_.clamp, st);
-            bk::native_mxfp8_mmvq(b.down.w, hq, w.upd, (int) b.down.K, (int) b.down.rows, rows, st);
+            mx8_tp2(b.down, w, hq, rows, w.upd, st);
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
             tp_ar_stream_step(w.streams, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows,
@@ -730,13 +740,12 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const bool hs = r0_logits_ != nullptr;
         if (rank == 0) {
             if (use_vhead) vhead(hs ? r0_logits_ : logits_, r0, hs ? 0 : V);
-            else if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w.xq, r0_logits_, E, r0, head, st);
+            else if (hs) mx8_tp2(m_.head(0), w, w.xq, head, r0_logits_, st);
             else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
             bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st, hs, r0_logits_);
         } else {
             if (use_vhead) vhead(r1_.logits, r1, 0);
-            else
-                bk::native_mxfp8_mmvq(m_.head(1).w, w.xq, r1_.logits, E, r1, head, st);
+            else mx8_tp2(m_.head(1), w, w.xq, head, r1_.logits, st);
             float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
             const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
             bk::tp_head_push(r1_.logits, peer_dst, keep_d_[1], head, r0, r1, ld_dst, sync, st, hs);
