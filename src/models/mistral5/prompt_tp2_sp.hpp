@@ -76,6 +76,10 @@ struct SpNext {
     const float* logit = nullptr;
     const float* norm = nullptr;
     bool final = false;
+    const Mx8* up = nullptr;     // with logit: the MLP (dense block or shared expert) that reads the plane
+    const Mx8* down = nullptr;
+    bool skip = false;           // a write-only exchange: nothing is read or gathered
+    float* streams = nullptr;    // multi-pass: the reads come from another chunk's streams (same plan)
 };
 
 struct SpCtx {
@@ -93,7 +97,14 @@ struct SpCtx {
     bool gdp_overlap;
     bool one_pass_rt;
     int cur = 0;   // the plane holding the current consumer's input
+    bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
+    bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
+    bool own_upd_done = false;   // the next MLP's (or shared expert's) own slices are already in w.upd
 };
+
+inline bool sp_own_row(const SpCtx& c, int r0) {
+    return r0 >= c.plan.row0(c.rank) && r0 < c.plan.row0(c.rank) + c.plan.own_rows(c.rank);
+}
 
 inline uint8_t* sp_plane(const TpRankPf& p, int i, const bk::TpSpPlan& pl, int s) {
     return static_cast<uint8_t*>(p.sp_plane[i]) + sp_plane_off(pl, s);
@@ -102,6 +113,7 @@ inline uint8_t* sp_plane(const TpRankPf& p, int i, const bk::TpSpPlan& pl, int s
 inline int sp_reads(SpCtx& c, const SpNext& nx, int s, PfStreamRead (&rd)[2]) {
     Work& w = c.p.w;
     const int64_t E = c.m.local_geo().n_embd, r0 = c.plan.r0[s];
+    if (nx.skip) return 0;
     if (nx.final) {
         rd[0] = {{c.m.readout(c.rank), c.m.output_norm(c.rank), w.hn + r0 * E, nullptr, nullptr}, nullptr};
         return 1;
@@ -136,6 +148,7 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     const int sn = c.plan.nr[s];
     int n = 0;
     auto add = [&](void* dst, const void* src, size_t bytes) { cp[n++] = {dst, src, bytes}; };
+    if (nx.skip) return 0;
     if (nx.final) {
         add(q.w.hn + r0 * E, w.hn + r0 * E, (size_t) sn * E * 4);
         return n;
@@ -183,8 +196,33 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     return n;
 }
 
+// After every own slice's push is queued (sl_push streams them to the peer): the next consumer's products that only
+// need own rows, so cs computes instead of idling in tp_sp_end. They write w.upd / w.proj, which no push of this
+// exchange touches (the peer gathers into planes, ab, kw, iq, latent, ids, rw, hn); w.upd's own rows were consumed by
+// the steps and its peer rows packed at begin, and route_pf's w.rlog (in w.proj) is dead after the posts.
+inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
+    if (nx.skip || nx.final) return;
+    TpRankPf& p = c.p;
+    Work& w = p.w;
+    const int64_t E = c.m.local_geo().n_embd;
+    const Mx8* in_w = nullptr;
+    if (nx.nb && nx.nb->b.kind == Kind::Gdp && (nx.nb->moe.layer < 0 || c.gdp_overlap)) in_w = &nx.nb->gdp.in;
+    // Not before an SDSA expert block: its experts use w.proj (p.eb.xq_h) before the qkv.
+    if (nx.nb && nx.nb->b.kind == Kind::Sdsa && nx.nb->moe.layer < 0) in_w = &nx.nb->sdsa.qkv;
+    if (!in_w && !nx.up) return;
+    for (int s = c.plan.own_lo(c.rank); s < c.plan.own_hi(c.rank); ++s) {
+        const int64_t r0 = c.plan.r0[s];
+        const void* act = sp_plane(p, c.cur ^ 1, c.plan, s);
+        if (nx.up) mlp_pf_act(c.m, p, *nx.up, *nx.down, act, c.plan.nr[s], w.upd + r0 * E, c.st);
+        else mx8_pf_act(p, *in_w, act, c.plan.nr[s], w.proj + r0 * in_w->rows, c.st);
+    }
+    if (nx.up) c.own_upd_done = true;
+    else c.own_proj_done = true;
+}
+
 // One residual write (in, in2 = this rank's partial of every row; port = the block's write/retain), or with in null a
-// gather of the first block's inputs.
+// gather of the first block's inputs. nx.streams (multi-pass): the write steps this chunk's streams and the reads come
+// from the next chunk's; nx.skip: the write only.
 template <class Produce, class Between>
 void sp_exchange(SpCtx& c, const float* in, const float* in2, const Ports* port, const SpNext& nx, Produce&& produce,
                  Between&& between) {
@@ -193,22 +231,28 @@ void sp_exchange(SpCtx& c, const float* in, const float* in2, const Ports* port,
     const bk::TpSp op = bk::tp_sp_begin(c.plan, in, in2, c.sync, c.st, std::function<void(int, int)>(produce));
     between();
     const int row0 = c.plan.row0(c.rank);
+    const bool split = nx.streams != nullptr;
     for (int s = c.plan.own_lo(c.rank); s < c.plan.own_hi(c.rank); ++s) {
         const int64_t r0 = c.plan.r0[s];
         const uint8_t *qc = nullptr, *qs = nullptr;
         bk::tp_sp_peer_partial(op, s, c.sync, c.st, qc, qs);
         PfStreamRead rd[2];
         const int n_rd = sp_reads(c, nx, s, rd);
-        float* sp_st = c.p.w.streams + (size_t) (r0 - row0) * kStreams * E;
-        stream_step_sp_pf(sp_st, in ? in + r0 * E : nullptr, in2 ? in2 + r0 * E : nullptr, qc, qs,
-                          in ? port->write : nullptr, in ? port->retain : nullptr, g.max_forget, rd, n_rd, g.rms_eps,
-                          c.plan.nr[s], (int) E, c.st);
+        const size_t st_off = (size_t) (r0 - row0) * kStreams * E;
+        if (in || !split)
+            stream_step_sp_pf(c.p.w.streams + st_off, in ? in + r0 * E : nullptr, in2 ? in2 + r0 * E : nullptr, qc,
+                              qs, in ? port->write : nullptr, in ? port->retain : nullptr, g.max_forget, rd,
+                              split ? 0 : n_rd, g.rms_eps, c.plan.nr[s], (int) E, c.st);
+        if (split && n_rd > 0)
+            stream_step_sp_pf(nx.streams + st_off, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, g.max_forget,
+                              rd, n_rd, g.rms_eps, c.plan.nr[s], (int) E, c.st);
         bk::TpSpCopy cp[8];
         const int n_cp = sp_post(c, nx, s, cp);
         bk::tp_sp_push(op, s, cp, n_cp, c.sync, c.st);
     }
+    sp_pre_next(c, nx);
     bk::tp_sp_end(op, c.sync, c.st);
-    if (!nx.final) c.cur ^= 1;
+    if (!nx.final && !nx.skip) c.cur ^= 1;
 }
 
 inline SpNext sp_next_of(const std::vector<BlockWeights>& blocks, int bi) {
@@ -218,13 +262,16 @@ inline SpNext sp_next_of(const std::vector<BlockWeights>& blocks, int bi) {
     } else if (blocks[(size_t) bi].b.kind == Kind::Mlp) {
         n.logit = blocks[(size_t) bi].ffn.read;
         n.norm = blocks[(size_t) bi].ffn_norm;
+        n.up = &blocks[(size_t) bi].up;
+        n.down = &blocks[(size_t) bi].down;
     } else {
         n.nb = &blocks[(size_t) bi];
     }
     return n;
 }
 
-inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int bi) {
+/// One block of the current chunk; `next` is what its last residual write emits (sp_run_blocks).
+inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int bi, const SpNext& next) {
     const Mistral5Model& m = c.m;
     TpRankPf& p = c.p;
     Work& w = p.w;
@@ -234,15 +281,23 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     const int E = g.n_embd, LT = g.n_latent, k = g.n_used, NE = g.n_expert, nr = c.plan.rows;
     const float eps = g.rms_eps;
     const BlockWeights& b = blocks[(size_t) bi];
-    const SpNext next = sp_next_of(blocks, bi + 1);
     auto plane_in = [&](int r0) -> const void* { return sp_plane(p, c.cur, c.plan, sp_slice_of(c.plan, r0)); };
+    // Every slice's in-proj, but own slices sp_pre_next already computed.
     auto each_slice = [&](const std::function<void(int, int, const void*)>& fn) {
-        for (int s = 0; s < c.plan.slices; ++s) fn(c.plan.r0[s], c.plan.nr[s], sp_plane(p, c.cur, c.plan, s));
+        const bool own_done = c.own_proj_done;
+        c.own_proj_done = false;
+        for (int s = 0; s < c.plan.slices; ++s)
+            if (!own_done || c.plan.owner(s) != c.rank) fn(c.plan.r0[s], c.plan.nr[s], sp_plane(p, c.cur, c.plan, s));
     };
+    const bool upd_done = c.own_upd_done;
+    c.own_upd_done = false;
 
     if (b.b.kind == Kind::Mlp) {
         sp_exchange(c, w.upd, nullptr, &b.ffn, next,
-                    [&](int r0, int sn) { mlp_pf_act(m, p, b.up, b.down, plane_in(r0), sn, w.upd + (size_t) r0 * E, st); },
+                    [&](int r0, int sn) {
+                        if (upd_done && sp_own_row(c, r0)) return;
+                        mlp_pf_act(m, p, b.up, b.down, plane_in(r0), sn, w.upd + (size_t) r0 * E, st);
+                    },
                     [] {});
         return;
     }
@@ -267,7 +322,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         expert_products(g, eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
                         p.ids_mine, nr, (int64_t) nr * k, out, es, colmajor_dn);
-        if (p.staging) {
+        if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
@@ -308,8 +363,9 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         else
             bf16_pf(p, b.moe.lat_up.w, E, half_lt, w.latn + c.rank * half_lt, nr, w.routed, E, st, LT);
     };
-    // An expert block's attention write emits the shared expert's input; the experts' write emits the next block's.
-    const SpNext attn_next = has_moe ? SpNext{nullptr, b.ffn.read, b.ffn_norm, false} : next;
+    // An expert block's attention write emits the shared expert's input (and computes its own rows once the pushes are
+    // queued); the experts' write emits the next block's.
+    const SpNext attn_next = has_moe ? SpNext{nullptr, b.ffn.read, b.ffn_norm, false, &b.moe.sh_up, &b.moe.sh_down} : next;
     const int32_t* pos = w.io + w.R;
 
     if (b.b.kind == Kind::Gdp) {
@@ -325,6 +381,12 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         gdp_conv_commit(w.proj, P, 0, cst, 1, nr, gs, st);
         const size_t gn_bytes =
             (size_t) w.R * (size_t) std::max<int64_t>(gs.out_cols(), (int64_t) g.idx_heads * g.idx_dim) * 4;
+        const int64_t out_k = b.gdp.out.K;
+        auto gdp_out = [&](int r0, int sn) {
+            gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm, eps, sn, gs,
+                                p.xq, st);
+            mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
+        };
         if (defer_gdp_moe) {
             // #3388: routed experts on p.moe_st beside gdp_scan_tc_tp2 (dead_pool aliases; planes are not in it).
             cudaEventRecord(p.fork_ev, st);
@@ -336,16 +398,17 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
             cudaStreamWaitEvent(st, p.moe_done, 0);
             start_lat_ar(p.gdp_ex_rows);
+            // gdp.out of every slice hides the latent all-reduce: it reads w.go / w.proj and writes p.xq / w.upd, none
+            // of which the all-reduce touches (w.lat, w.latn, the sync's areas); the latent sums read gdp_ex_rows
+            // (aliased in dead_pool) on st before this. The same slices as the exchange's produce, so bit-exact.
+            for (int s = 0; s < c.plan.slices; ++s) gdp_out(c.plan.r0[s], c.plan.nr[s]);
         } else {
             gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
         }
         finish_lat();
-        const int64_t out_k = b.gdp.out.K;
         sp_exchange(c, w.upd, nullptr, &b.attn, attn_next,
                     [&](int r0, int sn) {
-                        gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm,
-                                            eps, sn, gs, p.xq, st);
-                        mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
+                        if (!defer_gdp_moe) gdp_out(r0, sn);
                     },
                     run_lat_up);
     } else {
@@ -376,25 +439,91 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                     run_lat_up);
     }
     if (!has_moe) return;
+    // The attention exchange's sp_pre_next computed the shared expert's own rows.
+    const bool sh_done = c.own_upd_done;
+    c.own_upd_done = false;
     sp_exchange(c, w.upd, w.routed, &b.ffn, next,
                 [&](int r0, int sn) {
+                    if (sh_done && sp_own_row(c, r0)) return;
                     mlp_pf_act(m, p, b.moe.sh_up, b.moe.sh_down, plane_in(r0), sn, w.upd + (size_t) r0 * E, st);
                 },
                 [] {});
 }
 
-/// All blocks of one S == 1 chunk on the sequence-parallel residual (the streams hold this rank's own rows, embedded),
-/// ending with w.hn gathered on both ranks.
+/// Makes chunk `s` of the pass current: its streams, ids/positions, plan and key bound.
+inline void sp_use_chunk(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs) {
+    c.p.w.streams = static_cast<float*>(c.p.pass_streams[(size_t) s]);
+    c.p.w.io = c.p.pass_io[(size_t) s];
+    c.plan = plans[(size_t) s];
+    c.kb = kbs[(size_t) s];
+}
+
+/// All blocks of the pass's S chunks on the sequence-parallel residual (each chunk's streams hold this rank's own rows,
+/// embedded), block-major like the replicated path so GDP state and the SDSA caches advance in token order. A write
+/// emits the next (block, chunk)'s inputs from that chunk's streams when the two chunks share a plan; else it only
+/// writes and a gather-only exchange reads the next chunk. With S == 1 the last write gathers w.hn on both ranks; with
+/// S > 1 sp_readout does, per chunk.
 inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int pf_start_bi,
+                          const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs,
                           const std::function<bool()>& sync_stop, std::string& er) {
-    sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, 0), [](int, int) {}, [] {});
-    for (int bi = 0; bi < (int) blocks.size(); ++bi) {
+    const int S = (int) plans.size(), nb = (int) blocks.size();
+    auto noop = [](int, int) {};
+    sp_use_chunk(c, 0, plans, kbs);
+    sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, 0), noop, [] {});
+    for (int bi = 0; bi < nb; ++bi) {
         if (sync_stop()) {
             er = "cancelled";
             return false;
         }
         if (pf_start_bi > 0 && bi == pf_start_bi) start_rank_pf(c.m, c.p, c.st);
-        sp_run_block(c, blocks, bi);
+        for (int s = 0; s < S; ++s) {
+            sp_use_chunk(c, s, plans, kbs);
+            c.hold_stage = s + 1 < S;
+            const int next_s = s + 1 < S ? s + 1 : 0, next_bi = s + 1 < S ? bi : bi + 1;
+            SpNext nx;
+            if (S == 1) {
+                nx = sp_next_of(blocks, bi + 1);
+            } else if (next_bi < nb && plans[(size_t) next_s].rows == plans[(size_t) s].rows) {
+                nx = sp_next_of(blocks, next_bi);
+                nx.streams = static_cast<float*>(c.p.pass_streams[(size_t) next_s]);
+            } else {
+                nx.skip = true;
+            }
+            sp_run_block(c, blocks, bi, nx);
+            if (nx.skip && next_bi < nb) {
+                sp_use_chunk(c, next_s, plans, kbs);
+                sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, next_bi), noop, [] {});
+            }
+        }
+    }
+    c.hold_stage = false;
+    return true;
+}
+
+/// Multi-pass: the model's readout of chunk `s` into w.hn, gathered on both ranks.
+inline void sp_readout(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, const std::vector<int64_t>& kbs) {
+    sp_use_chunk(c, s, plans, kbs);
+    SpNext fin;
+    fin.final = true;
+    sp_exchange(c, nullptr, nullptr, nullptr, fin, [](int, int) {}, [] {});
+}
+
+/// Plans every chunk of a pass of S chunks of R rows (the last one shorter): a chunk under 256 rows ends a multi-chunk
+/// pass early (the caller runs it in a later pass); false when the pass cannot run sequence-parallel at all.
+inline bool sp_plan_pass(const bk::TpSync& sync, int R, int E, int& S, int& rows, std::vector<bk::TpSpPlan>& plans) {
+    while (S > 1 && rows - (S - 1) * R < 256) {
+        --S;
+        rows = S * R;
+    }
+    plans.assign((size_t) S, bk::TpSpPlan{});
+    for (int s = 0; s < S; ++s) {
+        const int n = std::min(R, rows - s * R);
+        if (n < 256 || !bk::tp_sp_plan(sync, n, E, std::min(R, 4096), plans[(size_t) s])) {
+            if (S == 1) return false;
+            S = 1;
+            rows = std::min(rows, R);
+            return sp_plan_pass(sync, R, E, S, rows, plans);
+        }
     }
     return true;
 }

@@ -29,10 +29,11 @@ struct TpPrompt {
     bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG for E=3072 & w.lat
     bool fp8_ag = false;        // Default true on P2P; BASALT_M5_TP_PF_BF16=1 or BASALT_M5_TP_PF_FP8=0 forces BF16
     bool bf16_streams = false;  // BASALT_M5_TP_PF_BF16_STREAMS=1|0 (default 1 when !f32_ag)
-    bool one_pass_route = false; // BASALT_M5_TP_PF_1PASS_ROUTE=1|0 (default 1 when !f32_ag)
+    bool one_pass_route = false; // BASALT_M5_TP_PF_1PASS_ROUTE=1|0 (default 1 when !f32_ag and the SP residual is off)
     bool gdp_overlap = true;    // #3388 side-stream expert_products beside gdp_scan_prompt_tp2
     bool sp_on = true;          // BASALT_M5_TP_PF_NO_SP=1 keeps the replicated residual
-    bool sp_layout = false;     // this arena holds own-row streams + SP planes (single-pass FP8-wire P2P prompts)
+    bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
+    bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
     bool hold[2] = {false, false};
 };
 
@@ -47,8 +48,10 @@ bool PromptPath::init_tp2(std::string& err) {
     if (const char* env = std::getenv("BASALT_M5_TP_PF_BF16"); env && env[0] == '1') tp_->fp8_ag = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_FP8"); env && env[0] != '\0') tp_->fp8_ag = (env[0] == '1');
     tp_->bf16_streams = !tp_->f32_ag && pf_bf16_streams_env();
-    tp_->one_pass_route = !tp_->f32_ag && pf_one_pass_route();
     tp_->sp_on = pf_sp_env();
+    // Under the SP residual the two-pass router costs ~0.5% (it routes own rows only) and keeps prefill parity.
+    const bool sp_cap = tp_->sp_on && tp_->fp8_ag && !tp_->bf16_streams && m_.tp_link() == bk::TpLink::P2P;
+    tp_->one_pass_route = !tp_->f32_ag && pf_one_pass_route(!sp_cap);
     if (const char* env = std::getenv("BASALT_M5_TP_PF_NO_BATCH"); env && env[0] == '1')
         tp_->rk[0].batch_ok = tp_->rk[1].batch_ok = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_CHUNK"); env && env[0]) {
@@ -195,7 +198,10 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     const bool bf16_st = tp_->bf16_streams;
+    // Sequence-parallel residual (own-row streams, every pass's chunks): credit it in the working set it shrinks.
+    const bool sp = tp_->sp_on && tp_->fp8_ag && !tp_->f32_ag && !bf16_st && m_.tp_link() == bk::TpLink::P2P;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * (bf16_st ? 2u : 4u);
+    auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
         return r_chunk < rows ? std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk)) : 1;
     };
@@ -204,13 +210,13 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         uint64_t eb = 0;
         for (int s = 1; s < wp && (int64_t) s * r_chunk < rows; ++s) {
             const int need_r = (int) std::min<int64_t>(r_chunk, rows - (int64_t) s * r_chunk);
-            eb += (uint64_t) need_r * rbytes + (uint64_t) 2 * r_chunk * 4;
+            eb += st_rows(need_r) * rbytes + (uint64_t) 2 * r_chunk * 4;
         }
         return eb;
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln, bf16_st, sp) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
     most_off_pair(most0, most1);
     bool did_lend = false;
@@ -233,7 +239,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         if (!lent && want_p > 1) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, bf16_st, sp) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -242,7 +248,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
             basalt::log::info("basalt mistral5", "TP=2 prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, bf16_st, sp) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -255,7 +261,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + kMargin;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, bf16_st, sp) + kMargin;
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
@@ -264,7 +270,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         const uint64_t io_bytes = (uint64_t) 2 * rows_ * 4;
         for (int s = 1; s < kMaxPass && (int64_t) s * rows_ < rows; ++s) {
             const int need_r = (int) std::min<int64_t>(rows_, rows - (int64_t) s * rows_);
-            const uint64_t b = (uint64_t) need_r * rbytes + io_bytes;
+            const uint64_t b = st_rows(need_r) * rbytes + io_bytes;
             if (b > spare) break;
             extra_rows.push_back(need_r);
             spare -= b;
@@ -282,9 +288,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         return fallback();
     }
 
-    // Sequence-parallel residual (own-row streams) only for single-pass layouts: multi-pass chunks stay replicated.
-    const bool sp = tp_->sp_layout = tp_->sp_on && tp_->fp8_ag && !tp_->f32_ag && !bf16_st &&
-                                     m_.tp_link() == bk::TpLink::P2P && extra_rows.empty();
+    tp_->sp_layout = sp;
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
     worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, bf16_st, sp); },
                     [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, bf16_st, sp); });
@@ -296,6 +300,8 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         return false;
     }
     if (sp) sp_init_peer_ab(m_, tp_->rk[0], tp_->rk[1], rows_);
+    if (!tp_->warmed) warm_tp_exchange(m_, tp_->rk[0], tp_->rk[1]);   // before any start_rank_pf H2D
+    tp_->warmed = true;
 
     for (int r = 0; r < 2; ++r) {
         tp_->rk[r].pass_streams.assign(1, tp_->rk[r].w.streams);
@@ -308,11 +314,11 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         int32_t *io0 = nullptr, *io1 = nullptr;
         worker.run_pair(
             [&] {
-                sb0 = core::device_take(tp_->rk[0].bufs, (size_t) nr * rbytes, ok0);
+                sb0 = core::device_take(tp_->rk[0].bufs, (size_t) (st_rows(nr) * rbytes), ok0);
                 io0 = ok0 ? (int32_t*) core::device_take(tp_->rk[0].bufs, (size_t) 2 * rows_ * 4, ok0) : nullptr;
             },
             [&] {
-                sb1 = core::device_take(tp_->rk[1].bufs, (size_t) nr * rbytes, ok1);
+                sb1 = core::device_take(tp_->rk[1].bufs, (size_t) (st_rows(nr) * rbytes), ok1);
                 io1 = ok1 ? (int32_t*) core::device_take(tp_->rk[1].bufs, (size_t) 2 * rows_ * 4, ok1) : nullptr;
             });
         if (!ok0 || !ok1) {
@@ -450,13 +456,14 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
     const Geometry& g = m_.local_geo();
     const int E = g.n_embd, LT = g.n_latent, k = g.n_used, NE = g.n_expert;
     const float eps = g.rms_eps;
+    // Sequence-parallel residual for every chunk of >= 256 rows (both ranks derive the same plans from rows).
+    std::vector<bk::TpSpPlan> sp_plans;
+    const bool sp = tp_->sp_layout && sp_plan_pass(m_.tp_pf(0), R, E, S, rows, sp_plans);
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
-    // Sequence-parallel residual for a single-chunk pass of >= 256 rows (both ranks derive the same plan from rows).
-    bk::TpSpPlan sp_plan{};
-    const bool sp = tp_->sp_layout && S == 1 && rows >= 256 &&
-                    bk::tp_sp_plan(m_.tp_pf(0), rows, E, std::min(R, 4096), sp_plan);
-    if (tp_->sp_layout && !sp && n_of(0) > sp_stream_rows(R)) {
+    std::vector<int64_t> sp_kbs((size_t) S);
+    for (int s = 0; s < S; ++s) sp_kbs[(size_t) s] = sess.keys_of(at(s) + n_of(s) - 1);
+    if (tp_->sp_layout && !sp && (S != 1 || n_of(0) > sp_stream_rows(R))) {
         err = "TP=2 prompt: chunk of " + std::to_string(n_of(0)) + " rows does not fit the own-row streams";
         return false;
     }
@@ -486,8 +493,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
             if (sp)
-                pf_embed_streams(m_.embedding(), p.w.io + sp_plan.row0(r), sp_plan.own_rows(r), E,
-                                 p.pass_streams[(size_t) s], false, st);
+                pf_embed_streams(m_.embedding(), p.w.io + sp_plans[(size_t) s].row0(r), sp_plans[(size_t) s].own_rows(r),
+                                 E, p.pass_streams[(size_t) s], false, st);
             else
                 pf_embed_streams(m_.embedding(), p.w.io, nr, E, p.pass_streams[(size_t) s], tp_->bf16_streams, st);
         };
@@ -821,11 +828,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 pre_ab = did_sl && can_preab_next;
             };
 
-            if (sp) {
-                SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, sp_plan, sess.keys_of(at(0) + rows - 1), rgs,
-                        rgconv, caches, tp_->gdp_overlap, one_pass_rt};
-                if (!sp_run_blocks(c, blocks, pf_start_bi, sync_stop, er)) return false;
-            }
+            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, rgs, rgconv, caches,
+                    tp_->gdp_overlap, one_pass_rt};
+            if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {
                     er = "cancelled";
@@ -842,13 +847,14 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             // Final readout and local MTP cache history (replicated eh_proj + local sdsa_keys -> zero cross-GPU sync).
             int64_t local_mtp_next = sess.mtp_next_;
             for (int s = 0; s < S; ++s) {
+                if (S != 1 && sp) sp_readout(c, s, sp_plans, sp_kbs);   // sets this chunk's streams / io
                 p.w.streams = static_cast<float*>(p.pass_streams[(size_t) s]);
                 p.w.io = p.pass_io[(size_t) s];
                 Work& w = p.w;
                 const int nr = n_of(s);
                 const int64_t p0 = at(s);
                 const PfStreamRead rd{{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr}, nullptr};
-                if (S != 1)
+                if (S != 1 && !sp)
                     pf_stream_step(p.pass_streams[(size_t) s], nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd,
                                    1, eps, nr, E, bf16_st, st);
                 if (!m_.mtp(rank)) continue;

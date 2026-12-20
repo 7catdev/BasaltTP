@@ -7,6 +7,10 @@
 //           planes + FP32 rows, row gather, an interleaved old tp_sliced_fp8 all-reduce, then a gather-only exchange, at
 //           rows {300, 512, 4096, 14856} -> both ranks' gathered buffers bit-identical, planes byte-equal to
 //           quantize_tokens, and the residual's error vs FP64 below the two-rounding FP8 all-reduce's.
+//   Test 9: multi-pass SP (2-GPU P2P): chunk A's write-only exchange (n_rd = 0) whose own slices read chunk B's
+//           streams (in = nullptr step, same plan) and gather B's plane and rows, with A's own rows of `in` overwritten
+//           after the pushes are queued (own-slice after-push products); and with B on another plan, a write-only
+//           exchange then a gather-only one. Streams, planes and rows bit-identical to a fused write + separate gather.
 
 namespace sp_test {
 
@@ -296,6 +300,176 @@ void test_sp_exchange() {
         expect(e_sp < e_old && cos_sp >= cos_old && cos_sp >= 0.99999 && max_rd < 0.05,
                "tp_sp residual R=%d one rounding beats two: max err %.3e vs %.3e, cos %.9f vs %.9f (read err %.2e)",
                rows, e_sp, e_old, cos_sp, cos_old, max_rd);
+    }
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamDestroy(st[r]));
+    }
+    bk::tp_sync_free(sync);
+}
+
+void test_sp_multipass() {
+    using namespace sp_test;
+    namespace mx = basalt::prefill::mxfp8;
+    int ndev = 0, can01 = 0, can10 = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
+        std::printf("SKIP test_sp_multipass: fewer than 2 CUDA devices\n");
+        return;
+    }
+    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    if (!can01 || !can10) {
+        std::printf("SKIP test_sp_multipass: P2P not available between GPU 0 and GPU 1\n");
+        return;
+    }
+    constexpr int W = 3072, kMaxRows = 4096;
+    constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
+    bk::TpSync sync[2];
+    std::string err;
+    if (!bk::tp_sync_alloc(sync, 0, 1, 0, (int64_t) kMaxRows * W, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
+        std::fprintf(stderr, "tp_sync_alloc: %s\n", err.c_str());
+        std::exit(1);
+    }
+    cudaStream_t st[2] = {};
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking));
+    }
+    Rng rng{0x77a55e5d0c0ffee1ull};
+    const Gates gt = make_gates(rng, W);
+    const int cases[2][2] = {{kMaxRows, kMaxRows}, {kMaxRows, 1000}};
+    for (const auto& cs : cases) {
+        const int ra = cs[0], rb = cs[1];
+        bk::TpSpPlan pa{}, pb{};
+        const bool ok = bk::tp_sp_plan(sync[0], ra, W, 4096, pa) && bk::tp_sp_plan(sync[0], rb, W, 4096, pb);
+        expect(ok, "tp_sp_plan multipass A=%d B=%d", ra, rb);
+        if (!ok) continue;
+        const bool same = ra == rb;
+        auto plane_layout = [&](const bk::TpSpPlan& pl, std::vector<size_t>& off) {
+            size_t b = 0;
+            off.assign((size_t) pl.slices, 0);
+            for (int s = 0; s < pl.slices; ++s) off[(size_t) s] = b, b += align256(mx::act_bytes(pl.nr[s], W));
+            return b;
+        };
+        std::vector<size_t> poff;
+        const size_t plane_bytes = plane_layout(pb, poff);
+        const size_t na = (size_t) ra * W, nb = (size_t) rb * W;
+        std::vector<float> h_a(na * m5::kStreams), h_b(nb * m5::kStreams), h_in[2], h_in2[2];
+        for (float& v : h_a) v = rng.uni(-1.0f, 1.0f);
+        for (float& v : h_b) v = rng.uni(-1.0f, 1.0f);
+        for (int r = 0; r < 2; ++r) {
+            h_in[r].resize(na), h_in2[r].resize(na);
+            for (float& v : h_in[r]) v = rng.uni(-1.5f, 1.5f);
+            for (float& v : h_in2[r]) v = rng.uni(-0.75f, 0.75f);
+        }
+        struct Rank {
+            std::unique_ptr<DBuf<float>> a, b, a_ref, b_ref, in, in2, in_ref, in2_ref, out, out_ref, gates[6];
+            std::unique_ptr<DBuf<uint8_t>> plane, plane_ref;
+        } rk[2];
+        auto own_rows = [](const std::vector<float>& full, const bk::TpSpPlan& pl, int r) {
+            const size_t per = (size_t) m5::kStreams * W;
+            return std::vector<float>(full.begin() + (size_t) pl.row0(r) * per,
+                                      full.begin() + (size_t) (pl.row0(r) + pl.own_rows(r)) * per);
+        };
+        for (int r = 0; r < 2; ++r) {
+            Rank& k = rk[r];
+            const size_t sa = (size_t) pa.own_rows(r) * m5::kStreams * W, sb = (size_t) pb.own_rows(r) * m5::kStreams * W;
+            k.a = std::make_unique<DBuf<float>>(r, sa), k.a_ref = std::make_unique<DBuf<float>>(r, sa);
+            k.b = std::make_unique<DBuf<float>>(r, sb), k.b_ref = std::make_unique<DBuf<float>>(r, sb);
+            k.in = std::make_unique<DBuf<float>>(r, na), k.in2 = std::make_unique<DBuf<float>>(r, na);
+            k.in_ref = std::make_unique<DBuf<float>>(r, na), k.in2_ref = std::make_unique<DBuf<float>>(r, na);
+            k.out = std::make_unique<DBuf<float>>(r, nb), k.out_ref = std::make_unique<DBuf<float>>(r, nb);
+            k.plane = std::make_unique<DBuf<uint8_t>>(r, plane_bytes);
+            k.plane_ref = std::make_unique<DBuf<uint8_t>>(r, plane_bytes);
+            const std::vector<float>* gv[6] = {&gt.write, &gt.retain, &gt.logit0, &gt.logit1, &gt.norm0, &gt.norm1};
+            for (int j = 0; j < 6; ++j) {
+                k.gates[j] = std::make_unique<DBuf<float>>(r, gv[j]->size());
+                k.gates[j]->up(*gv[j]);
+            }
+            k.a->up(own_rows(h_a, pa, r)), k.a_ref->up(own_rows(h_a, pa, r));
+            k.b->up(own_rows(h_b, pb, r)), k.b_ref->up(own_rows(h_b, pb, r));
+            k.in->up(h_in[r]), k.in2->up(h_in2[r]), k.in_ref->up(h_in[r]), k.in2_ref->up(h_in2[r]);
+        }
+        auto run_rank = [&](int r) {
+            CK(cudaSetDevice(r));
+            Rank& k = rk[r];
+            Rank& q = rk[1 - r];
+            const bk::TpSync& sy = sync[r];
+            const size_t per = (size_t) m5::kStreams * W;
+            // One exchange on plan `pl`: `in` steps `wr` (write only) and, with `rd_st`, each own slice reads `rd_st`
+            // (same plan) into the plane and rows it gathers; `after` runs once every push is queued.
+            auto exchange = [&](const bk::TpSpPlan& pl, const float* in, const float* in2, float* wr, float* rd_st,
+                                DBuf<uint8_t>* plane, DBuf<uint8_t>* plane_q, DBuf<float>* out, DBuf<float>* out_q,
+                                const std::function<void()>& after) {
+                const bk::TpSp op = bk::tp_sp_begin(pl, in, in2, sy, st[r]);
+                for (int s = pl.own_lo(r); s < pl.own_hi(r); ++s) {
+                    const int r0 = pl.r0[s], sn = pl.nr[s];
+                    const size_t so = (size_t) (r0 - pl.row0(r)) * per;
+                    const uint8_t *qc = nullptr, *qs = nullptr;
+                    bk::tp_sp_peer_partial(op, s, sy, st[r], qc, qs);
+                    if (in)
+                        m5::stream_step_sp_pf(wr + so, in + (size_t) r0 * W, in2 + (size_t) r0 * W, qc, qs,
+                                              k.gates[0]->p, k.gates[1]->p, kMaxForget, nullptr, 0, kEps, sn, W, st[r]);
+                    int n_cp = 0;
+                    bk::TpSpCopy cp[2];
+                    if (rd_st) {
+                        m5::PfStreamRead rd[1];
+                        rd[0] = {{k.gates[2]->p, k.gates[4]->p, out->p + (size_t) r0 * W, nullptr, nullptr},
+                                 plane->p + poff[(size_t) s]};
+                        m5::stream_step_sp_pf(rd_st + so, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                              kMaxForget, rd, 1, kEps, sn, W, st[r]);
+                        cp[n_cp++] = {plane_q->p + poff[(size_t) s], plane->p + poff[(size_t) s], mx::act_bytes(sn, W)};
+                        cp[n_cp++] = {out_q->p + (size_t) r0 * W, out->p + (size_t) r0 * W, (size_t) sn * W * 4};
+                    }
+                    bk::tp_sp_push(op, s, cp, n_cp, sy, st[r]);
+                }
+                if (after) after();
+                bk::tp_sp_end(op, sy, st[r]);
+            };
+            // Overwrite this rank's own rows of `in` / `in2` once the pushes are queued (the after-push products).
+            auto clobber = [&] {
+                const size_t o = (size_t) pa.row0(r) * W * 4, b = (size_t) pa.own_rows(r) * W * 4;
+                CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(k.in->p) + o, 0x7f, b, st[r]));
+                CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(k.in2->p) + o, 0xff, b, st[r]));
+            };
+            if (same) {
+                exchange(pa, k.in->p, k.in2->p, k.a->p, k.b->p, k.plane.get(), q.plane.get(), k.out.get(), q.out.get(),
+                         clobber);
+            } else {
+                exchange(pa, k.in->p, k.in2->p, k.a->p, nullptr, nullptr, nullptr, nullptr, nullptr, clobber);
+                exchange(pb, nullptr, nullptr, nullptr, k.b->p, k.plane.get(), q.plane.get(), k.out.get(), q.out.get(),
+                         nullptr);
+            }
+            // Reference: the fused single-chunk form (write on A), then a gather-only exchange reading B.
+            exchange(pa, k.in_ref->p, k.in2_ref->p, k.a_ref->p, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            exchange(pb, nullptr, nullptr, nullptr, k.b_ref->p, k.plane_ref.get(), q.plane_ref.get(), k.out_ref.get(),
+                     q.out_ref.get(), nullptr);
+            CK(cudaStreamSynchronize(st[r]));
+        };
+        std::thread t0(run_rank, 0), t1(run_rank, 1);
+        t0.join();
+        t1.join();
+        size_t d_a = 0, d_b = 0, d_pl = 0, d_out = 0, d_x = 0;
+        for (int r = 0; r < 2; ++r) {
+            const auto a = rk[r].a->down(), a_ref = rk[r].a_ref->down(), b = rk[r].b->down(), b_ref = rk[r].b_ref->down();
+            const auto pl = rk[r].plane->down(), pl_ref = rk[r].plane_ref->down();
+            const auto o = rk[r].out->down(), o_ref = rk[r].out_ref->down();
+            d_a += byte_diffs(a.data(), a_ref.data(), a.size() * 4);
+            d_b += byte_diffs(b.data(), b_ref.data(), b.size() * 4);
+            d_pl += byte_diffs(pl.data(), pl_ref.data(), pl.size());
+            d_out += byte_diffs(o.data(), o_ref.data(), o.size() * 4);
+        }
+        const auto p0 = rk[0].plane->down(), p1 = rk[1].plane->down();
+        const auto o0 = rk[0].out->down(), o1 = rk[1].out->down();
+        d_x = byte_diffs(p0.data(), p1.data(), p0.size()) + byte_diffs(o0.data(), o1.data(), o0.size() * 4);
+        // The write really happened: A moved off its initial own rows.
+        const auto a0 = rk[0].a->down();
+        const auto a0_init = own_rows(h_a, pa, 0);
+        const size_t moved = byte_diffs(a0.data(), a0_init.data(), a0.size() * 4);
+        expect(d_a == 0 && d_b == 0 && d_pl == 0 && d_out == 0 && d_x == 0 && moved > 0,
+               "tp_sp multipass A=%d B=%d (%s): write-only + read of the other chunk bit-identical "
+               "(A/B/plane/rows/ranks diffs %zu/%zu/%zu/%zu/%zu, A moved %zu B)",
+               ra, rb, same ? "one exchange" : "write then gather", d_a, d_b, d_pl, d_out, d_x, moved);
     }
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
