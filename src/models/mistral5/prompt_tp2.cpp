@@ -28,6 +28,8 @@ struct TpPrompt {
     int max_chunk_override = 0; // BASALT_M5_TP_PF_CHUNK override; 0 = auto (kTpMaxChunk = 16384)
     bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG for E=3072 & w.lat
     bool fp8_ag = false;        // Default true on P2P; BASALT_M5_TP_PF_BF16=1 or BASALT_M5_TP_PF_FP8=0 forces BF16
+    bool bf16_streams = false;  // BASALT_M5_TP_PF_BF16_STREAMS=1|0 (default 1 when !f32_ag)
+    bool one_pass_route = false; // BASALT_M5_TP_PF_1PASS_ROUTE=1|0 (default 1 when !f32_ag)
     bool gdp_overlap = true;    // #3388 side-stream expert_products beside gdp_scan_prompt_tp2
     bool hold[2] = {false, false};
 };
@@ -42,6 +44,8 @@ bool PromptPath::init_tp2(std::string& err) {
     }
     if (const char* env = std::getenv("BASALT_M5_TP_PF_BF16"); env && env[0] == '1') tp_->fp8_ag = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_FP8"); env && env[0] != '\0') tp_->fp8_ag = (env[0] == '1');
+    tp_->bf16_streams = !tp_->f32_ag && pf_bf16_streams_env();
+    tp_->one_pass_route = !tp_->f32_ag && pf_one_pass_route();
     if (const char* env = std::getenv("BASALT_M5_TP_PF_NO_BATCH"); env && env[0] == '1')
         tp_->rk[0].batch_ok = tp_->rk[1].batch_ok = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_CHUNK"); env && env[0]) {
@@ -80,7 +84,8 @@ bool PromptPath::init_tp2(std::string& err) {
         err = !ok0 ? e0 : e1;
         return false;
     }
-    m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
+    m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0, tp_->bf16_streams); },
+                            [&] { warm_rank_pf(m_, tp_->rk[1], 1, tp_->bf16_streams); });
     if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * kRows) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
@@ -186,7 +191,8 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
 
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
-    const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4;
+    const bool bf16_st = tp_->bf16_streams;
+    const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * (bf16_st ? 2u : 4u);
     auto init_want_p = [&](int r_chunk) -> int {
         return r_chunk < rows ? std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk)) : 1;
     };
@@ -201,7 +207,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln) + extra_need + kMargin;
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
     most_off_pair(most0, most1);
     bool did_lend = false;
@@ -224,7 +230,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         if (!lent && want_p > 1) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -233,7 +239,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
             basalt::log::info("basalt mistral5", "TP=2 prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -246,7 +252,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln) + kMargin;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, bf16_st) + kMargin;
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
@@ -274,8 +280,8 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     }
 
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
-    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln); },
-                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln); });
+    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, bf16_st); },
+                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, bf16_st); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
@@ -291,15 +297,15 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     tp_->pass_rows.assign(1, rows_);
     for (int nr : extra_rows) {
         bool ok0 = true, ok1 = true;
-        float *sb0 = nullptr, *sb1 = nullptr;
+        void *sb0 = nullptr, *sb1 = nullptr;
         int32_t *io0 = nullptr, *io1 = nullptr;
         worker.run_pair(
             [&] {
-                sb0 = (float*) core::device_take(tp_->rk[0].bufs, (size_t) nr * kStreams * g.n_embd * 4, ok0);
+                sb0 = core::device_take(tp_->rk[0].bufs, (size_t) nr * rbytes, ok0);
                 io0 = ok0 ? (int32_t*) core::device_take(tp_->rk[0].bufs, (size_t) 2 * rows_ * 4, ok0) : nullptr;
             },
             [&] {
-                sb1 = (float*) core::device_take(tp_->rk[1].bufs, (size_t) nr * kStreams * g.n_embd * 4, ok1);
+                sb1 = core::device_take(tp_->rk[1].bufs, (size_t) nr * rbytes, ok1);
                 io1 = ok1 ? (int32_t*) core::device_take(tp_->rk[1].bufs, (size_t) 2 * rows_ * 4, ok1) : nullptr;
             });
         if (!ok0 || !ok1) {
@@ -383,8 +389,9 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     const char* res_mode = tp_->f32_ag ? "FP32" : (tp_->fp8_ag ? "FP8" : "BF16");
     const char* lat_mode = tp_->f32_ag ? "FP32" : "BF16";
     basalt::log::info("basalt mistral5",
-                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG)",
-                      rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode);
+                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=%s, route=%s)",
+                      rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode,
+                      bf16_st ? "BF16" : "FP32", tp_->one_pass_route ? "1pass" : "2pass");
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
@@ -458,12 +465,12 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
             const cudaStream_t st = m_.stream(r);
-            p.w.streams = p.pass_streams[(size_t) s];
+            p.w.streams = static_cast<float*>(p.pass_streams[(size_t) s]);
             p.w.io = p.pass_io[(size_t) s];
             cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
-            embed_streams(m_.embedding(), p.w.io, nr, E, p.w.streams, st);
+            pf_embed_streams(m_.embedding(), p.w.io, nr, E, p.pass_streams[(size_t) s], tp_->bf16_streams, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }
@@ -480,6 +487,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
         const SdsaCache& mc = rank == 0 ? sess.mtp_cache_ : sess.r1_.mtp_cache;
         const bool f32_ag = tp_->f32_ag;
         const bool fp8_ag = tp_->fp8_ag;
+        const bool bf16_st = tp_->bf16_streams;
+        const bool one_pass_rt = tp_->one_pass_route;
 
         try {
             int first_moe_bi = -1;
@@ -489,7 +498,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             if (pf_start_bi == 0) start_rank_pf(m_, p, st);
             bool pre_read = false, pre_routed = false, pre_ab = false;
             const auto run_block = [&](int bi, int s, int nr, int64_t kb, bool hold_stage) {
-                p.w.streams = p.pass_streams[(size_t) s];
+                void* cur_streams = p.pass_streams[(size_t) s];
+                p.w.streams = static_cast<float*>(cur_streams);
                 p.w.io = p.pass_io[(size_t) s];
                 Work& w = p.w;
                 const int32_t* pos = w.io + w.R;
@@ -503,29 +513,34 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 const bool can_preroute_next = can_preload_next && blocks[(size_t) next_bi].moe.layer >= 0;
                 const bool can_preab_next = can_preload_next && blocks[(size_t) next_bi].b.kind == Kind::Gdp;
                 const bool fuse_readout = same_chunk_next && !has_next;
-                auto next_reads_spec = [&](StreamRead (&nr_out)[2]) -> int {
+                auto next_reads_spec = [&](PfStreamRead (&nr_out)[2]) -> int {
                     if (fuse_readout) {
-                        nr_out[0] = {m_.readout(rank), m_.output_norm(rank), w.hn, nullptr};
+                        nr_out[0] = {{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr}, nullptr};
                         return 1;
                     }
                     if (!can_preload_next) return 0;
                     const BlockWeights& nb = blocks[(size_t) next_bi];
-                    if (nb.b.kind == Kind::Mlp) { nr_out[0] = {nb.ffn.read, nb.ffn_norm, w.xf, nullptr}; return 1; }
+                    if (nb.b.kind == Kind::Mlp) {
+                        nr_out[0] = {{nb.ffn.read, nb.ffn_norm, w.xf, nullptr, nullptr}, nullptr};
+                        return 1;
+                    }
                     if (nb.moe.layer >= 0) {
-                        nr_out[0] = {nb.moe.read, nb.moe.norm, w.xr, nullptr, p.xb};
-                        nr_out[1] = {nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr};
+                        nr_out[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, p.xb}, nullptr};
+                        nr_out[1] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr},
+                                     nullptr};
                         return 2;
                     }
-                    nr_out[0] = {nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr};
+                    nr_out[0] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr},
+                                 nullptr};
                     return 1;
                 };
-                StreamRead next_rd[2];
+                PfStreamRead next_rd[2];
                 const int next_nn = next_reads_spec(next_rd);
-                const StreamRead* fused_rd = same_chunk_next ? next_rd : nullptr;
+                const PfStreamRead* fused_rd = same_chunk_next ? next_rd : nullptr;
                 const int fused_nn = same_chunk_next ? next_nn : 0;
                 auto on_final_slice = [&](int r0, int sn) {
                     if (!same_chunk_next && next_nn > 0) {
-                        StreamRead sr[2];
+                        PfStreamRead sr[2];
                         for (int j = 0; j < next_nn; ++j) {
                             sr[j] = next_rd[j];
                             sr[j].out = next_rd[j].out ? next_rd[j].out + (size_t) r0 * E : nullptr;
@@ -535,9 +550,10 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                                 else
                                     sr[j].out_bf16 = next_rd[j].out_bf16 + (size_t) r0 * E;
                             }
+                            sr[j].out_mxfp8 = nullptr;
                         }
-                        stream_step(p.pass_streams[(size_t) next_s] + (size_t) r0 * kStreams * E, nullptr, nullptr,
-                                    nullptr, nullptr, g.max_forget, sr, next_nn, eps, sn, E, st);
+                        pf_stream_step(stream_row_ptr(p.pass_streams[(size_t) next_s], r0, E, bf16_st), nullptr,
+                                       nullptr, nullptr, nullptr, g.max_forget, sr, next_nn, eps, sn, E, bf16_st, st);
                     }
                     if (can_preroute_next) {
                         const BlockWeights& nb = blocks[(size_t) next_bi];
@@ -546,7 +562,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         ra.gate = bk::RouterGate::Sigmoid;
                         route_pf(g, p, w.xr + (size_t) r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w,
                                  w.rlog + (size_t) r0 * NE, w.ids + (size_t) r0 * k, w.rw + (size_t) r0 * k,
-                                 w.lat + (size_t) r0 * LT, st, p.xb + (size_t) r0 * E);
+                                 w.lat + (size_t) r0 * LT, st, p.xb + (size_t) r0 * E, one_pass_rt);
                         split_peer_ids(w.ids + (size_t) r0 * k, p.pf_mask + (size_t) nb.moe.layer * NE,
                                        p.ids_skip + (size_t) r0 * k, p.ids_mine + (size_t) r0 * k, sn * k, st);
                     }
@@ -562,18 +578,19 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 const bool routed_already = pre_routed;
                 const bool ab_already = pre_ab;
                 pre_read = pre_routed = pre_ab = false;
-                auto read_only = [&](StreamRead a, StreamRead b2, int nrd) -> bool {
+                auto read_only = [&](PfStreamRead a, PfStreamRead b2, int nrd) -> bool {
                     if (read_already) return false;
-                    const StreamRead rd[2] = {a, b2};
-                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, rd, nrd, eps, nr, E, st);
+                    const PfStreamRead rd[2] = {a, b2};
+                    pf_stream_step(cur_streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, rd, nrd, eps, nr, E,
+                                   bf16_st, st);
                     return true;
                 };
 
                 if (b.b.kind == Kind::Mlp) {
-                    read_only({b.ffn.read, b.ffn_norm, w.xf, nullptr}, {}, 1);
+                    read_only({{b.ffn.read, b.ffn_norm, w.xf, nullptr, nullptr}, nullptr}, {}, 1);
                     const bool did_sl = sliced_ar_step(
-                        w.upd, nullptr, w.xln, w.routed, w.streams, b.ffn.write, b.ffn.retain, g.max_forget, fused_rd,
-                        fused_nn, eps, nr, E, f32_ag, fp8_ag, sync, st,
+                        w.upd, nullptr, w.xln, w.routed, cur_streams, b.ffn.write, b.ffn.retain, g.max_forget, fused_rd,
+                        fused_nn, eps, nr, E, f32_ag, fp8_ag, bf16_st, sync, st,
                         [&](int r0, int sn) { mlp_pf(m_, p, b.up, b.down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st); },
                         [] {}, on_final_slice, p.xb_slice);
                     pre_read = same_chunk_next ? can_preload_next : (did_sl && can_preload_next);
@@ -601,13 +618,13 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 if (has_moe) {
                     const int l = b.moe.layer;
                     if (!routed_already) {
-                        const bool did_rd = read_only({b.moe.read, b.moe.norm, w.xr, nullptr, p.xb},
-                                                      {b.attn.read, b.attn_norm, w.xa, nullptr}, 2);
+                        const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, p.xb}, nullptr},
+                                                      {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr}, nullptr}, 2);
                         bk::RouterArgs ra;
                         ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
                         ra.gate = bk::RouterGate::Sigmoid;
                         route_pf(g, p, w.xr, nr, b.moe.router.w, b.moe.bias, ra, b.moe.lat_down.w, w.rlog, w.ids, w.rw,
-                                 w.lat, st, did_rd ? p.xb : nullptr);
+                                 w.lat, st, did_rd ? p.xb : nullptr, one_pass_rt);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
                     }
                     mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
@@ -624,7 +641,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         start_lat_ar(w.ex_rows);
                     }
                 } else {
-                    xa_bf16_ready = read_only({b.attn.read, b.attn_norm, w.xa, nullptr, p.xb}, {}, 1);
+                    xa_bf16_ready = read_only({{b.attn.read, b.attn_norm, w.xa, nullptr, p.xb}, nullptr}, {}, 1);
                 }
 
                 const int half_lt = LT / 2;
@@ -659,14 +676,23 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 // Hide sh_up + sh_down inside gdp.out/sdsa.out P2P slice wait on BOTH S=1 and S>1 chunks!
                 // w.routed add is fused directly into the MoE ffn sliced AR (zero add_kernel!).
                 const bool slice_shared = has_moe;
+                const bool fuse_sh_mx = has_moe && !f32_ag &&
+                                        ((fp8_ag && bk::tp_sliced_fp8_fits(sync, nr, E)) ||
+                                         bk::tp_sliced_bf16_fits(sync, nr, E));
                 auto run_shared_slice = [&](int r0, int sn) {
-                    if (slice_shared)
-                        mlp_pf(m_, p, b.moe.sh_up, b.moe.sh_down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st);
-                    else
+                    if (slice_shared) {
+                        if (fuse_sh_mx)
+                            mlp_pf_act(m_, p, b.moe.sh_up, b.moe.sh_down, p.xq, sn, w.upd + (size_t) r0 * E, st);
+                        else
+                            mlp_pf(m_, p, b.moe.sh_up, b.moe.sh_down, w.xf + (size_t) r0 * E, sn,
+                                   w.upd + (size_t) r0 * E, st);
+                    } else {
                         on_final_slice(r0, sn);
+                    }
                 };
-                StreamRead attn_rd_buf[1] = {{b.ffn.read, b.ffn_norm, w.xf, nullptr}};
-                const StreamRead* attn_rd = has_moe ? attn_rd_buf : fused_rd;
+                PfStreamRead attn_rd_buf[1] = {{{b.ffn.read, b.ffn_norm, fuse_sh_mx ? nullptr : w.xf, nullptr, nullptr},
+                                                fuse_sh_mx ? p.xq : nullptr}};
+                const PfStreamRead* attn_rd = has_moe ? attn_rd_buf : fused_rd;
                 const int attn_nrd = has_moe ? 1 : fused_nn;
                 bool shared_done = false;
                 bool attn_did_sl = false;
@@ -713,14 +739,14 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     finish_lat();
                     const int64_t out_k = b.gdp.out.K;
                     attn_did_sl = sliced_ar_step(
-                        w.upd, nullptr, w.xln, w.routed, w.streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
-                        attn_nrd, eps, nr, E, f32_ag, fp8_ag, sync, st,
+                        w.upd, nullptr, w.xln, w.routed, cur_streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
+                        attn_nrd, eps, nr, E, f32_ag, fp8_ag, bf16_st, sync, st,
                         [&](int r0, int sn) {
                             gdp_gate_norm_mxfp8(w.go + (size_t) r0 * out_k, w.proj + (size_t) r0 * P + cc, P, b.gdp.norm,
                                                 eps, sn, gs, p.xq, st);
                             mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
                         },
-                        run_lat_up, run_shared_slice, p.xb_slice);
+                        run_lat_up, run_shared_slice, p.xb_slice, fuse_sh_mx ? p.xq : nullptr);
                     shared_done = attn_did_sl && slice_shared;
                 } else {
                     const SdsaWeights& sw = b.sdsa;
@@ -750,10 +776,10 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     }
                     finish_lat();
                     attn_did_sl = sliced_ar_step(
-                        w.upd, nullptr, w.xln, w.routed, w.streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
-                        attn_nrd, eps, nr, E, f32_ag, fp8_ag, sync, st,
+                        w.upd, nullptr, w.xln, w.routed, cur_streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
+                        attn_nrd, eps, nr, E, f32_ag, fp8_ag, bf16_st, sync, st,
                         [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); },
-                        run_lat_up, run_shared_slice, p.xb_slice);
+                        run_lat_up, run_shared_slice, p.xb_slice, fuse_sh_mx ? p.xq : nullptr);
                     shared_done = attn_did_sl && slice_shared;
                 }
 
@@ -764,8 +790,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     return;
                 }
                 const bool did_sl = sliced_ar_step(
-                    w.upd, w.routed, w.xln, w.routed, w.streams, b.ffn.write, b.ffn.retain, g.max_forget, fused_rd,
-                    fused_nn, eps, nr, E, f32_ag, fp8_ag, sync, st,
+                    w.upd, w.routed, w.xln, w.routed, cur_streams, b.ffn.write, b.ffn.retain, g.max_forget, fused_rd,
+                    fused_nn, eps, nr, E, f32_ag, fp8_ag, bf16_st, sync, st,
                     [&](int r0, int sn) {
                         if (shared_done) return;
                         mlp_pf(m_, p, b.moe.sh_up, b.moe.sh_down, w.xf + (size_t) r0 * E, sn, w.upd + (size_t) r0 * E, st);
@@ -792,14 +818,15 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             // Final readout and local MTP cache history (replicated eh_proj + local sdsa_keys -> zero cross-GPU sync).
             int64_t local_mtp_next = sess.mtp_next_;
             for (int s = 0; s < S; ++s) {
-                p.w.streams = p.pass_streams[(size_t) s];
+                p.w.streams = static_cast<float*>(p.pass_streams[(size_t) s]);
                 p.w.io = p.pass_io[(size_t) s];
                 Work& w = p.w;
                 const int nr = n_of(s);
                 const int64_t p0 = at(s);
-                const StreamRead rd{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr};
+                const PfStreamRead rd{{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr}, nullptr};
                 if (S != 1)
-                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, eps, nr, E, st);
+                    pf_stream_step(p.pass_streams[(size_t) s], nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd,
+                                   1, eps, nr, E, bf16_st, st);
                 if (!m_.mtp(rank)) continue;
                 const MtpWeights& mt = *m_.mtp(rank);
                 if (p0 > 0 && local_mtp_next == p0 - 1) {
@@ -827,7 +854,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 cudaMemcpyAsync(rh_last, w.hn + (size_t) (nr - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
                 local_mtp_next = p0 + nr - 1;
             }
-            p.w.streams = p.pass_streams[0];
+            p.w.streams = static_cast<float*>(p.pass_streams[0]);
             p.w.io = p.pass_io[0];
         } catch (const std::exception& e) {
             er = e.what();
