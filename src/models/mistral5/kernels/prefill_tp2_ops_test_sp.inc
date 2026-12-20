@@ -554,3 +554,162 @@ void test_idx_prepare_pack_unpack() {
     }
     CK(cudaStreamDestroy(st));
 }
+
+void test_sp_deferred() {
+    using namespace sp_test;
+    namespace mx = basalt::prefill::mxfp8;
+    int ndev = 0, can01 = 0, can10 = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) return;
+    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    if (!can01 || !can10) return;
+    constexpr int W = 3072, R = 12288;
+    constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
+    bk::TpSync sync[2];
+    std::string err;
+    const int64_t sl_cap = (int64_t) (R / 2 + 128) * W * 5 / 4;
+    if (!bk::tp_sync_alloc(sync, 0, 1, 0, sl_cap, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
+        std::printf("tp_sync_alloc: %s\n", err.c_str());
+        std::exit(1);
+    }
+    bk::TpSpPlan pl;
+    const bool pl_ok = bk::tp_sp_plan(sync[0], R, W, 2048, pl);
+    expect(pl_ok && pl.slices >= 4, "tp_sp_deferred: plan built (%d slices)", pl.slices);
+    cudaStream_t st[2]{};
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking));
+    }
+    Rng rng{0xdefe77edull};
+    const Gates gt = make_gates(rng, W);
+    const size_t full_elems = (size_t) R * W;
+    std::vector<float> h_st((size_t) R * m5::kStreams * W), h_in[2];
+    for (float& v : h_st) v = rng.uni(-1.f, 1.f);
+    for (int r = 0; r < 2; ++r) {
+        h_in[r].resize(full_elems);
+        for (float& v : h_in[r]) v = rng.uni(-0.8f, 0.8f);
+    }
+    size_t pl_bytes = 0;
+    std::vector<size_t> poff((size_t) pl.slices);
+    for (int s = 0; s < pl.slices; ++s) {
+        poff[(size_t) s] = pl_bytes;
+        pl_bytes += (mx::act_bytes(pl.nr[s], W) + 255u) & ~(size_t) 255u;
+    }
+    struct Rank {
+        std::unique_ptr<DBuf<float>> s_def, s_ref, in_def, in_ref, out_def[2], out_ref[2], g[6];
+        std::unique_ptr<DBuf<uint8_t>> p_def[2], p_ref[2];
+    } rk[2];
+    const size_t per = (size_t) m5::kStreams * W;
+    for (int r = 0; r < 2; ++r) {
+        Rank& k = rk[r];
+        const size_t own_s = (size_t) pl.own_rows(r) * per;
+        k.s_def = std::make_unique<DBuf<float>>(r, own_s), k.s_ref = std::make_unique<DBuf<float>>(r, own_s);
+        k.in_def = std::make_unique<DBuf<float>>(r, full_elems), k.in_ref = std::make_unique<DBuf<float>>(r, full_elems);
+        for (int b = 0; b < 2; ++b) {
+            k.out_def[b] = std::make_unique<DBuf<float>>(r, full_elems);
+            k.out_ref[b] = std::make_unique<DBuf<float>>(r, full_elems);
+            k.p_def[b] = std::make_unique<DBuf<uint8_t>>(r, pl_bytes);
+            k.p_ref[b] = std::make_unique<DBuf<uint8_t>>(r, pl_bytes);
+        }
+        const std::vector<float>* gv[6] = {&gt.write, &gt.retain, &gt.logit0, &gt.logit1, &gt.norm0, &gt.norm1};
+        for (int j = 0; j < 6; ++j) {
+            k.g[j] = std::make_unique<DBuf<float>>(r, gv[j]->size());
+            k.g[j]->up(*gv[j]);
+        }
+        std::vector<float> own(h_st.begin() + (size_t) pl.row0(r) * per,
+                               h_st.begin() + (size_t) (pl.row0(r) + pl.own_rows(r)) * per);
+        k.s_def->up(own), k.s_ref->up(own);
+        k.in_def->up(h_in[r]), k.in_ref->up(h_in[r]);
+    }
+    auto run_rank = [&](int r) {
+        CK(cudaSetDevice(r));
+        Rank& k = rk[r];
+        Rank& q = rk[1 - r];
+        const bk::TpSync& sy = sync[r];
+        const int peer = 1 - r;
+        auto run_chain = [&](bool defer, DBuf<float>* sr, DBuf<float>* inb,
+                             std::unique_ptr<DBuf<float>> (&outb)[2], std::unique_ptr<DBuf<float>> (&outq)[2],
+                             std::unique_ptr<DBuf<uint8_t>> (&plb)[2], std::unique_ptr<DBuf<uint8_t>> (&plq)[2]) {
+            int cur = 0;
+            bk::TpSp prev{};
+            bool has_prev = false;
+            auto slice_of = [&](int r0) {
+                for (int s = 0; s < pl.slices; ++s)
+                    if (pl.r0[s] == r0) return s;
+                return 0;
+            };
+            // 3 chained exchanges alternating [0]/[1]: E0->E1 tests direct deferred chain (tp_sp_wait_slice inside
+            // E1's produce + tp_sp_finish_own(false)); E1->E2 tests buffer wrap back to [0] + final non-exchange flush.
+            for (int step = 0; step < 3; ++step) {
+                auto produce = [&](int r0, int sn) {
+                    if (step == 0) return;
+                    const int s = slice_of(r0);
+                    if (has_prev && pl.owner(s) == peer) bk::tp_sp_wait_slice(prev, s, sy, st[r]);
+                    CK(cudaMemcpyAsync(inb->p + (size_t) r0 * W, outb[cur]->p + (size_t) r0 * W, (size_t) sn * W * 4,
+                                       cudaMemcpyDeviceToDevice, st[r]));
+                };
+                const bk::TpSp op = bk::tp_sp_begin(pl, inb->p, nullptr, sy, st[r], produce);
+                if (has_prev) {
+                    bk::tp_sp_finish_own(prev, sy, st[r], false);
+                    has_prev = false;
+                }
+                for (int s = pl.own_lo(r); s < pl.own_hi(r); ++s) {
+                    const int r0 = pl.r0[s], sn = pl.nr[s];
+                    const size_t so = (size_t) (r0 - pl.row0(r)) * per;
+                    const uint8_t *qc = nullptr, *qs = nullptr;
+                    bk::tp_sp_peer_partial(op, s, sy, st[r], qc, qs);
+                    m5::PfStreamRead rd[1];
+                    rd[0] = {{k.g[2]->p, k.g[4]->p, outb[cur ^ 1]->p + (size_t) r0 * W, nullptr, nullptr},
+                             plb[cur ^ 1]->p + poff[(size_t) s]};
+                    m5::stream_step_sp_pf(sr->p + so, inb->p + (size_t) r0 * W, nullptr, qc, qs, k.g[0]->p, k.g[1]->p,
+                                          kMaxForget, rd, 1, kEps, sn, W, st[r]);
+                    bk::TpSpCopy cp[2] = {
+                        {plq[cur ^ 1]->p + poff[(size_t) s], plb[cur ^ 1]->p + poff[(size_t) s], mx::act_bytes(sn, W)},
+                        {outq[cur ^ 1]->p + (size_t) r0 * W, outb[cur ^ 1]->p + (size_t) r0 * W, (size_t) sn * W * 4},
+                    };
+                    bk::tp_sp_push(op, s, cp, 2, sy, st[r]);
+                }
+                if (defer) {
+                    expect(bk::tp_sp_defer_end(op, sy), "tp_sp_defer_end step=%d", step);
+                    prev = op;
+                    has_prev = true;
+                } else {
+                    bk::tp_sp_end(op, sy, st[r]);
+                }
+                cur ^= 1;
+            }
+            if (has_prev) {
+                for (int s = pl.own_lo(peer); s < pl.own_hi(peer); ++s) bk::tp_sp_wait_slice(prev, s, sy, st[r]);
+                bk::tp_sp_finish_own(prev, sy, st[r], true);
+            }
+        };
+        run_chain(true, k.s_def.get(), k.in_def.get(), k.out_def, q.out_def, k.p_def, q.p_def);
+        run_chain(false, k.s_ref.get(), k.in_ref.get(), k.out_ref, q.out_ref, k.p_ref, q.p_ref);
+        CK(cudaStreamSynchronize(st[r]));
+    };
+    std::thread t0(run_rank, 0), t1(run_rank, 1);
+    t0.join();
+    t1.join();
+    size_t ds = 0, dp = 0, do_d = 0, dx = 0;
+    for (int r = 0; r < 2; ++r) {
+        const auto sd = rk[r].s_def->down(), sr = rk[r].s_ref->down();
+        ds += byte_diffs(sd.data(), sr.data(), sd.size() * 4);
+        for (int b = 0; b < 2; ++b) {
+            const auto od = rk[r].out_def[b]->down(), orf = rk[r].out_ref[b]->down();
+            const auto pd = rk[r].p_def[b]->down(), pr = rk[r].p_ref[b]->down();
+            do_d += byte_diffs(od.data(), orf.data(), od.size() * 4);
+            dp += byte_diffs(pd.data(), pr.data(), pd.size());
+        }
+    }
+    const auto o0 = rk[0].out_def[1]->down(), o1 = rk[1].out_def[1]->down();
+    const auto p0 = rk[0].p_def[1]->down(), p1 = rk[1].p_def[1]->down();
+    dx = byte_diffs(o0.data(), o1.data(), o0.size() * 4) + byte_diffs(p0.data(), p1.data(), p0.size());
+    expect(ds == 0 && dp == 0 && do_d == 0 && dx == 0,
+           "tp_sp_defer_end 3-step chained bit-exact vs tp_sp_end (streams/planes/out/ranks diffs %zu/%zu/%zu/%zu)",
+           ds, dp, do_d, dx);
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(r));
+        CK(cudaStreamDestroy(st[r]));
+    }
+    bk::tp_sync_free(sync);
+}

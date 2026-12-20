@@ -88,7 +88,29 @@ struct SpCtx {
     bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
     bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
     bool own_upd_done = false;   // the next MLP's (or shared expert's) own slices are already in w.upd
+    bk::TpSp deferred_op{};      // previous exchange closed at rendezvous 2; stream waits pipelined per peer slice
+    uint32_t pending_mask = 0;   // bit s set for peer slice s not yet waited via tp_sp_wait_slice
+    bool has_deferred = false;
 };
+
+inline void sp_wait_slice(SpCtx& c, int s) {
+    if (!c.has_deferred) return;
+    const uint32_t bit = 1u << s;
+    if (!(c.pending_mask & bit)) return;
+    bk::tp_sp_wait_slice(c.deferred_op, s, c.sync, c.st);
+    c.pending_mask &= ~bit;
+}
+
+inline void sp_finish_deferred(SpCtx& c, bool record_used) {
+    if (!c.has_deferred) return;
+    const int peer = 1 - c.rank;
+    for (int s = c.deferred_op.plan.own_lo(peer); s < c.deferred_op.plan.own_hi(peer); ++s) sp_wait_slice(c, s);
+    bk::tp_sp_finish_own(c.deferred_op, c.sync, c.st, record_used);
+    c.has_deferred = false;
+    c.pending_mask = 0;
+}
+
+inline void sp_flush_pending(SpCtx& c) { sp_finish_deferred(c, true); }
 
 inline bool sp_own_row(const SpCtx& c, int r0) {
     return r0 >= c.plan.row0(c.rank) && r0 < c.plan.row0(c.rank) + c.plan.own_rows(c.rank);
@@ -223,13 +245,16 @@ inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
 
 // One residual write (in, in2 = this rank's partial of every row; port = the block's write/retain), or with in null a
 // gather of the first block's inputs. nx.streams (multi-pass): the write steps this chunk's streams and the reads come
-// from the next chunk's; nx.skip: the write only.
+// from the next chunk's; nx.skip: the write only. With `defer_in`, `produce` waits per peer slice on the prior
+// deferred exchange before reading its gathered plane and before `tp_sp_begin` repacks `my_send`.
 template <class Produce, class Between>
 void sp_exchange(SpCtx& c, const float* in, const float* in2, const Ports* port, const SpNext& nx, Produce&& produce,
-                 Between&& between) {
+                 Between&& between, bool defer_in = false) {
+    if (!defer_in || !in || (c.has_deferred && c.deferred_op.plan.rows != c.plan.rows)) sp_flush_pending(c);
     const Geometry& g = c.m.local_geo();
     const int64_t E = g.n_embd;
     const bk::TpSp op = bk::tp_sp_begin(c.plan, in, in2, c.sync, c.st, std::function<void(int, int)>(produce));
+    sp_finish_deferred(c, false);
     between();
     const int row0 = c.plan.row0(c.rank);
     const bool split = nx.streams != nullptr;
@@ -251,9 +276,20 @@ void sp_exchange(SpCtx& c, const float* in, const float* in2, const Ports* port,
         const int n_cp = sp_post(c, nx, s, cp);
         bk::tp_sp_push(op, s, cp, n_cp, c.sync, c.st);
     }
-    sp_pre_next(c, nx);
-    bk::tp_sp_end(op, c.sync, c.st);
-    if (!nx.final && !nx.skip) c.cur ^= 1;
+    if (!nx.final && !nx.skip) {
+        if (bk::tp_sp_defer_end(op, c.sync)) {
+            c.deferred_op = op;
+            c.has_deferred = true;
+            c.pending_mask = 0;
+            const int peer = 1 - c.rank;
+            for (int s = c.plan.own_lo(peer); s < c.plan.own_hi(peer); ++s) c.pending_mask |= (1u << s);
+        }
+        sp_pre_next(c, nx);
+        c.cur ^= 1;
+    } else {
+        sp_pre_next(c, nx);
+        bk::tp_sp_end(op, c.sync, c.st);
+    }
 }
 
 inline SpNext sp_next_of(const std::vector<BlockWeights>& blocks, int bi) {
@@ -283,12 +319,16 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     const float eps = g.rms_eps;
     const BlockWeights& b = blocks[(size_t) bi];
     auto plane_in = [&](int r0) -> const void* { return sp_plane(p, c.cur, c.plan, sp_slice_of(c.plan, r0)); };
-    // Every slice's in-proj, but own slices sp_pre_next already computed.
+    // Every slice's in-proj, but own slices sp_pre_next already computed; peer slices wait one slice at a time so
+    // slice 0 starts as soon as peer's first push lands while slices 1..3 are still transferring.
     auto each_slice = [&](const std::function<void(int, int, const void*)>& fn) {
         const bool own_done = c.own_proj_done;
         c.own_proj_done = false;
-        for (int s = 0; s < c.plan.slices; ++s)
-            if (!own_done || c.plan.owner(s) != c.rank) fn(c.plan.r0[s], c.plan.nr[s], sp_plane(p, c.cur, c.plan, s));
+        for (int s = 0; s < c.plan.slices; ++s) {
+            if (own_done && c.plan.owner(s) == c.rank) continue;
+            sp_wait_slice(c, s);
+            fn(c.plan.r0[s], c.plan.nr[s], sp_plane(p, c.cur, c.plan, s));
+        }
     };
     const bool upd_done = c.own_upd_done;
     c.own_upd_done = false;
@@ -297,9 +337,10 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         sp_exchange(c, w.upd, nullptr, &b.ffn, next,
                     [&](int r0, int sn) {
                         if (upd_done && sp_own_row(c, r0)) return;
+                        sp_wait_slice(c, sp_slice_of(c.plan, r0));
                         mlp_pf_act(m, p, b.up, b.down, plane_in(r0), sn, w.upd + (size_t) r0 * E, st);
                     },
-                    [] {});
+                    [] {}, true);
         return;
     }
 
@@ -326,16 +367,6 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
     };
-    if (has_moe) {
-        // ids, rw and the latent's MXFP8 planes were gathered by the previous exchange.
-        split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
-        if (!defer_gdp_moe && b.sdsa.qkv.rows <= E) {
-            // SDSA qkv lives in w.routed (2560 <= E), leaving w.proj free for p.eb.xq_h; start latent AR before attention
-            // so the P2P latent exchange is 100% hidden behind sdsa_attend_rows (~6 ms).
-            experts(st);
-            start_lat_ar();
-        }
-    }
     const int half_lt = LT / 2;
     auto finish_lat = [&] {
         if (!has_moe) return;
@@ -377,6 +408,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         each_slice([&](int r0, int sn, const void* act) {
             gdp_in_pf_act(p, b.gdp.in, cc, oc, act, sn, w.proj + (size_t) r0 * cc, w.routed + (size_t) r0 * oc, st);
         });
+        sp_flush_pending(c);
+        if (has_moe) split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
         float* st_ptr = c.rgs + (size_t) b.state * sf;
         float* cst = c.rgconv + (size_t) b.state * (gs.conv - 1) * cc;
         gdp_conv_prep_gram_prompt(w.proj, cc, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log,
@@ -418,7 +451,19 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         const int H = g.idx_heads;
         const bool qkv_in_routed = ld <= E;
         float* qkv_buf = qkv_in_routed ? w.routed : w.proj;
-        each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, qkv_buf + (size_t) r0 * ld, st); });
+        if (has_moe && qkv_in_routed) {
+            // Start routed experts + latent AR before sdsa.qkv so staging slot `l & 1` frees immediately for
+            // `issue_rank_pf(l + 2)` on H2D-bound single-chunk prefill and latent AR hides behind qkv + attention.
+            sp_flush_pending(c);
+            split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
+            experts(st);
+            start_lat_ar();
+            each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, qkv_buf + (size_t) r0 * ld, st); });
+        } else {
+            each_slice([&](int r0, int sn, const void* act) { mx8_pf_act(p, sw.qkv, act, sn, qkv_buf + (size_t) r0 * ld, st); });
+            sp_flush_pending(c);
+            if (has_moe) split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
+        }
         kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st);
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
@@ -456,9 +501,10 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     sp_exchange(c, w.upd, w.routed, &b.ffn, next,
                 [&](int r0, int sn) {
                     if (sh_done && sp_own_row(c, r0)) return;
+                    sp_wait_slice(c, sp_slice_of(c.plan, r0));
                     mlp_pf_act(m, p, b.moe.sh_up, b.moe.sh_down, plane_in(r0), sn, w.upd + (size_t) r0 * E, st);
                 },
-                [] {});
+                [] {}, true);
 }
 
 /// Makes chunk `s` of the pass current: its streams, ids/positions, plan and key bound.
@@ -483,6 +529,7 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
     sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, 0), noop, [] {});
     for (int bi = 0; bi < nb; ++bi) {
         if (sync_stop()) {
+            sp_flush_pending(c);
             er = "cancelled";
             return false;
         }
@@ -507,6 +554,7 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
             }
         }
     }
+    sp_flush_pending(c);
     c.hold_stage = false;
     return true;
 }

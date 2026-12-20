@@ -232,6 +232,15 @@ void tp_sp_peer_partial(const TpSp& p, int s, const TpSync& sync, void* stream, 
                         const uint8_t*& scales);
 /// Own slice `s`: once `stream` reaches this point, sends `copies` to the peer. Call it for every own slice (n may be 0).
 void tp_sp_push(const TpSp& p, int s, const TpSpCopy* copies, int n, const TpSync& sync, void* stream);
+/// Closes the host rendezvous for `p` without stalling `stream` yet; caller waits per peer slice with
+/// `tp_sp_wait_slice` (before reading its gathered outputs or reusing `my_send`) and finishes with `tp_sp_finish_own`.
+/// Returns false when `p` is not live or the sync aborted.
+bool tp_sp_defer_end(const TpSp& p, const TpSync& sync) noexcept;
+/// Makes `stream` wait for peer slice `s`'s gathered outputs (`peer_sl_push_ev[s]`) and this rank's send of that
+/// slice (`sl_sent_ev[s]`, when `p.reduce`). Must be called before the next `tp_sp_begin`'s rendezvous 0.
+void tp_sp_wait_slice(const TpSp& p, int s, const TpSync& sync, void* stream);
+/// Makes `stream` wait for this rank's own pushes (`sl_push_ev[own]`) and optionally records `sl_used_ev`.
+void tp_sp_finish_own(const TpSp& p, const TpSync& sync, void* stream, bool record_used = true);
 /// Closes the exchange: `stream` waits for the peer's pushes and this rank's own sends.
 void tp_sp_end(const TpSp& p, const TpSync& sync, void* stream);
 

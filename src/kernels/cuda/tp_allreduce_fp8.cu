@@ -424,18 +424,31 @@ void tp_sp_push(const TpSp& p, int s, const TpSpCopy* copies, int n, const TpSyn
     cudaEventRecord(ev(sync.sl_push_ev[s]), ps);
 }
 
-void tp_sp_end(const TpSp& p, const TpSync& sync, void* stream) {
+bool tp_sp_defer_end(const TpSp& p, const TpSync& sync) noexcept {
+    if (!p.live) return false;
+    return detail::tp_dma_rendezvous(sync, 2, p.ep);
+}
+
+void tp_sp_wait_slice(const TpSp& p, int s, const TpSync& sync, void* stream) {
     if (!p.live) return;
-    if (!detail::tp_dma_rendezvous(sync, 2, p.ep)) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    const int peer = 1 - p.rank;
-    for (int s = p.plan.own_lo(peer); s < p.plan.own_hi(peer); ++s) {
-        cudaStreamWaitEvent(cs, ev(sync.peer_sl_push_ev[s]), 0);
-        if (p.reduce) cudaStreamWaitEvent(cs, ev(sync.sl_sent_ev[s]), 0);
-    }
+    cudaStreamWaitEvent(cs, ev(sync.peer_sl_push_ev[s]), 0);
+    if (p.reduce) cudaStreamWaitEvent(cs, ev(sync.sl_sent_ev[s]), 0);
+}
+
+void tp_sp_finish_own(const TpSp& p, const TpSync& sync, void* stream, bool record_used) {
+    if (!p.live) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
     for (int s = p.plan.own_lo(p.rank); s < p.plan.own_hi(p.rank); ++s)
         cudaStreamWaitEvent(cs, ev(sync.sl_push_ev[s]), 0);
-    cudaEventRecord(ev(sync.sl_used_ev), cs);
+    if (record_used) cudaEventRecord(ev(sync.sl_used_ev), cs);
+}
+
+void tp_sp_end(const TpSp& p, const TpSync& sync, void* stream) {
+    if (!tp_sp_defer_end(p, sync)) return;
+    const int peer = 1 - p.rank;
+    for (int s = p.plan.own_lo(peer); s < p.plan.own_hi(peer); ++s) tp_sp_wait_slice(p, s, sync, stream);
+    tp_sp_finish_own(p, sync, stream, true);
 }
 
 }  // namespace basalt::kernels
