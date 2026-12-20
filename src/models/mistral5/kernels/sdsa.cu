@@ -5,6 +5,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
+#include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
 #include <cuda_fp8.h>
@@ -204,23 +205,34 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKe
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, int bytes) {   // a word, or zeros when `bytes` is 0
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
 }
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, int bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+}
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
 
-// The keys of one tile to shared memory: a key's codes, then its scale; a key at or past `n` reads as zeros.
+// Branch-free, div-free tile issue: 16 B cp.async.cg for 16 B-aligned caches (pooled), uniform 4 B cp.async otherwise.
 __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx, int64_t cs,
                                                  int64_t key0, int64_t n) {
-    constexpr int kThreads = kScoreWarps * 32, kWords = kScoreKeys * kKeyWords;
+    constexpr int kThreads = kScoreWarps * 32;
+    if (((cs | (uintptr_t) idx) & 15u) == 0u) {
 #pragma unroll
-    for (int it = 0; it < (kWords + kThreads - 1) / kThreads; ++it) {
-        const int i = threadIdx.x + it * kThreads;
-        if (i < kWords) {
-            const int kk = i / kKeyWords, c = i % kKeyWords;
+        for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 16); i += kThreads) {
+            const int kk = i >> 3, c = i & 7;
             const int64_t key = key0 + kk;
-            const uint8_t* src = idx + (size_t) min(key, n - 1) * cs + 4 * c;
-            if (c < kIdxDim / 4) cp_async4(&sb[kk][4 * c], src, key < n ? 4 : 0);
-            else cp_async4(&sks[kk], src, key < n ? 4 : 0);
+            cp_async16(&sb[kk][c * 16], idx + (size_t) min(key, n - 1) * cs + c * 16, key < n ? 16 : 0);
         }
+    } else {
+#pragma unroll
+        for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4); i += kThreads) {
+            const int kk = i >> 5, c = i & 31;
+            const int64_t key = key0 + kk;
+            cp_async4(&sb[kk][c * 4], idx + (size_t) min(key, n - 1) * cs + c * 4, key < n ? 4 : 0);
+        }
+    }
+    if (threadIdx.x < kScoreKeys) {
+        const int64_t key = key0 + threadIdx.x;
+        cp_async4(&sks[threadIdx.x], idx + (size_t) min(key, n - 1) * cs + kIdxDim, key < n ? 4 : 0);
     }
 }
 
@@ -445,6 +457,18 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
     __shared__ TopRadixShared sm;
     top_select_f32_stage(sm, s, n, (uint32_t) top_k,
                          [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) i; });
+}
+
+__global__ void __launch_bounds__(kSampThreads, 2) idx_topk_sampled_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                           const int32_t* __restrict__ pos, int top_k,
+                                                                           int32_t* __restrict__ sel) {
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    top_select_f32_sampled(*reinterpret_cast<SampShared*>(dyn_smem), scores + (size_t) r * ld, n, (uint32_t) top_k,
+                           sel + (size_t) r * top_k, (uint32_t) r + 1u);
 }
 
 // The same select with two sweeps over the row (see top_select_f32_two_sweep); a row whose threshold bin is too big for shared
@@ -858,6 +882,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     if (chunks < 2 || !scratch || chunk < top_k) {
         if (max_keys <= 8192) {
             bk::launch_pdl(idx_topk_reg8k_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
+        } else if (rows >= 16 && max_keys >= kSampMinKeys && top_k <= kSampMaxTake && samp_select_fits(idx_topk_sampled_kernel)) {
+            bk::launch_pdl(idx_topk_sampled_kernel, dim3(rows), dim3(kSampThreads), kSampSmemBytes, st, scores, ld, pos, top_k, sel);
         } else if (two_sweep_select_fits()) {
             bk::launch_pdl(idx_topk_two_sweep_kernel, dim3(rows), dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k, sel);
         } else {
