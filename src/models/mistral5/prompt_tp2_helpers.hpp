@@ -286,15 +286,20 @@ inline void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y
 
 inline void mlp_pf_act(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const void* act, int rows,
                        float* y, cudaStream_t st) {
-    plan_rows_pf(p, rows, st);
-    mx::Product u = one_pf(p, up, act, rows);
-    u.relu2_act = p.eb.xq_h, u.relu2_rows = rows, u.relu2_cap = mod.local_geo().clamp;
-    mx::run(u, st);
+    if (mx::dense_relu2_fits(up.K, up.w, up.rows, p.eb.xq_h)) {
+        mx::dense_relu2_mxfp8(up.w, up.rows, up.K, act, rows, mod.local_geo().clamp, p.eb.xq_h, st);
+    } else {
+        plan_rows_pf(p, rows, st);
+        mx::Product u = one_pf(p, up, act, rows);
+        u.relu2_act = p.eb.xq_h, u.relu2_rows = rows, u.relu2_cap = mod.local_geo().clamp;
+        mx::run(u, st);
+    }
     const mx::DenseOut dd{down.w, down.rows, y, down.rows};
     if (mx::dense_fits(down.K, &dd, 1)) {
         mx::dense(&dd, 1, down.K, p.eb.xq_h, rows, false, st);
         return;
     }
+    plan_rows_pf(p, rows, st);
     mx::Product d = one_pf(p, down, p.eb.xq_h, rows);
     d.dst = y, d.ld_dst = down.rows;
     mx::run(d, st);
