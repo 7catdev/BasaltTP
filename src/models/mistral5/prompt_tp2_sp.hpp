@@ -177,6 +177,7 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
+        if (g.idx_heads > 4) throw std::runtime_error("mistral5 TP=2 SP: idx_heads > 4");
         if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 TP=2 SP: idx_q rows");
         bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
@@ -569,7 +570,8 @@ inline void sp_readout(SpCtx& c, int s, const std::vector<bk::TpSpPlan>& plans, 
 
 /// Plans every chunk of a pass of S chunks of R rows (the last one shorter): a chunk under 256 rows ends a multi-chunk
 /// pass early (the caller runs it in a later pass); false when the pass cannot run sequence-parallel at all.
-inline bool sp_plan_pass(const bk::TpSync& sync, int R, int E, int& S, int& rows, std::vector<bk::TpSpPlan>& plans) {
+inline bool sp_plan_pass(const bk::TpSync& sync, int R, int E, int max_slice_rows, int& S, int& rows,
+                         std::vector<bk::TpSpPlan>& plans) {
     while (S > 1 && rows - (S - 1) * R < 256) {
         --S;
         rows = S * R;
@@ -577,11 +579,11 @@ inline bool sp_plan_pass(const bk::TpSync& sync, int R, int E, int& S, int& rows
     plans.assign((size_t) S, bk::TpSpPlan{});
     for (int s = 0; s < S; ++s) {
         const int n = std::min(R, rows - s * R);
-        if (n < 256 || !bk::tp_sp_plan(sync, n, E, std::min(R, 4096), plans[(size_t) s])) {
+        if (n < 256 || !bk::tp_sp_plan(sync, n, E, max_slice_rows, plans[(size_t) s])) {
             if (S == 1) return false;
             S = 1;
             rows = std::min(rows, R);
-            return sp_plan_pass(sync, R, E, S, rows, plans);
+            return sp_plan_pass(sync, R, E, max_slice_rows, S, rows, plans);
         }
     }
     return true;

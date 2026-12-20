@@ -273,14 +273,9 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });
     bool has_empty = false;
     if (restore && gained[0] + gained[1] == 0) {
-        for (int r = 0; r < 2 && !has_empty; ++r) {
-            for (const auto& [l, e] : p.evicted[r]) {
-                if (p.owner[(size_t) l * p.NE + e] == kCpu && p.empty_slot(r, l) >= 0) {
-                    has_empty = true;
-                    break;
-                }
-            }
-        }
+        for (int r = 0; r < 2 && !has_empty; ++r)
+            for (int l = 0; l < p.NL && !has_empty; ++l)
+                if (p.empty_slot(r, l) >= 0) has_empty = true;
     }
     if (gained[0] + gained[1] == 0 && !has_empty) {
         if (!restore) { p.evicted[0].clear(); p.evicted[1].clear(); }

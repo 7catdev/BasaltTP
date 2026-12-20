@@ -92,6 +92,8 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    window_cold_ = false;
+    capture_ms_ = 0.0;
     Work& w = m_.batch().w;
     try {
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);

@@ -555,32 +555,29 @@ void test_idx_prepare_pack_unpack() {
     CK(cudaStreamDestroy(st));
 }
 
-void test_sp_deferred() {
+void test_sp_deferred_for(int R) {
     using namespace sp_test;
     namespace mx = basalt::prefill::mxfp8;
-    int ndev = 0, can01 = 0, can10 = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) return;
-    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
-    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
-    if (!can01 || !can10) return;
-    constexpr int W = 3072, R = 12288;
+    constexpr int W = 3072;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
     bk::TpSync sync[2];
     std::string err;
-    const int64_t sl_cap = (int64_t) (R / 2 + 128) * W * 5 / 4;
+    const int64_t sl_cap = m5::tp_sp_sync_elems(R, W);
     if (!bk::tp_sync_alloc(sync, 0, 1, 0, sl_cap, bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
         std::printf("tp_sync_alloc: %s\n", err.c_str());
         std::exit(1);
     }
+    const int sl_rows = (int) std::min<int64_t>(R, std::max<int64_t>(2048, (((int64_t) R + 1) / 2 + 127) / 128 * 128 / 4));
     bk::TpSpPlan pl;
-    const bool pl_ok = bk::tp_sp_plan(sync[0], R, W, 2048, pl);
-    expect(pl_ok && pl.slices >= 4, "tp_sp_deferred: plan built (%d slices)", pl.slices);
+    const bool pl_ok = bk::tp_sp_plan(sync[0], R, W, sl_rows, pl);
+    expect(pl_ok && pl.slices >= (R >= 8192 ? 4 : 2),
+           "tp_sp_deferred R=%d: plan built (%d slices, sl_elems=%lld)", R, pl.slices, (long long) sl_cap);
     cudaStream_t st[2]{};
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
         CK(cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking));
     }
-    Rng rng{0xdefe77edull};
+    Rng rng{0xdefe77edull ^ (uint64_t) R};
     const Gates gt = make_gates(rng, W);
     const size_t full_elems = (size_t) R * W;
     std::vector<float> h_st((size_t) R * m5::kStreams * W), h_in[2];
@@ -670,7 +667,7 @@ void test_sp_deferred() {
                     bk::tp_sp_push(op, s, cp, 2, sy, st[r]);
                 }
                 if (defer) {
-                    expect(bk::tp_sp_defer_end(op, sy), "tp_sp_defer_end step=%d", step);
+                    expect(bk::tp_sp_defer_end(op, sy), "tp_sp_defer_end R=%d step=%d", R, step);
                     prev = op;
                     has_prev = true;
                 } else {
@@ -705,11 +702,37 @@ void test_sp_deferred() {
     const auto p0 = rk[0].p_def[1]->down(), p1 = rk[1].p_def[1]->down();
     dx = byte_diffs(o0.data(), o1.data(), o0.size() * 4) + byte_diffs(p0.data(), p1.data(), p0.size());
     expect(ds == 0 && dp == 0 && do_d == 0 && dx == 0,
-           "tp_sp_defer_end 3-step chained bit-exact vs tp_sp_end (streams/planes/out/ranks diffs %zu/%zu/%zu/%zu)",
-           ds, dp, do_d, dx);
+           "tp_sp_defer_end R=%d 3-step chained bit-exact vs tp_sp_end (streams/planes/out/ranks diffs %zu/%zu/%zu/%zu)",
+           R, ds, dp, do_d, dx);
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
         CK(cudaStreamDestroy(st[r]));
     }
     bk::tp_sync_free(sync);
+}
+
+void test_sp_deferred() {
+    int ndev = 0, can01 = 0, can10 = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) return;
+    CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
+    CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
+    if (!can01 || !can10) return;
+    constexpr int W = 3072;
+    bk::TpSync sync[2];
+    std::string err;
+    if (!bk::tp_sync_alloc(sync, 0, 1, 0, m5::tp_sp_sync_elems(16384, W), bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
+        std::printf("tp_sync_alloc: %s\n", err.c_str());
+        std::exit(1);
+    }
+    for (const int sz_r : {512, 576, 640, 768, 832, 1024, 16384}) {
+        bk::TpSync sy = sync[0];
+        sy.sl_elems = m5::tp_sp_sync_elems(sz_r, W);
+        const int sl_rows = (int) std::min<int64_t>(sz_r, std::max<int64_t>(2048, (((int64_t) sz_r + 1) / 2 + 127) / 128 * 128 / 4));
+        bk::TpSpPlan pl;
+        expect(bk::tp_sp_plan(sy, sz_r, W, sl_rows, pl),
+               "tp_sp_plan fits tp_sp_sync_elems at R=%d (sl_elems=%lld)", sz_r, (long long) sy.sl_elems);
+    }
+    bk::tp_sync_free(sync);
+    test_sp_deferred_for(640);
+    test_sp_deferred_for(12288);
 }

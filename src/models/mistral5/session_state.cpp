@@ -220,7 +220,8 @@ void Session::kv_room_take() {
     if (!t->reclaim(r, true))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
     t->grow();
-    if (t->slots() != before) {
+    // Always refresh device tables after reclaim: reopen can preserve slot count while moving VAs.
+    if (t->slots() > 0 || before > 0) {
         std::string e;
         if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
             basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());

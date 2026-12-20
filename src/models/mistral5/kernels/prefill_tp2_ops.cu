@@ -828,6 +828,10 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
 #pragma unroll
         for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = idx_to_e4m3(v[i] * qinv);
         if (lane == 0) *reinterpret_cast<float*>(dst + kIdxDim) = sc;
+        if (lane < 3) reinterpret_cast<uint32_t*>(dst + 132)[lane] = 0u;
+        if (lane >= heads && lane < 4) reinterpret_cast<float*>(dst + 144)[lane] = 0.0f;
+        for (int uh = heads; uh < 4; ++uh)
+            reinterpret_cast<uint32_t*>(dst + 160 + (size_t) uh * kIdxDim)[lane] = 0u;
         return;
     }
     const int h = w - 1;

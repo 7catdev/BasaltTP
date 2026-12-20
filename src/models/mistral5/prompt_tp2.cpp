@@ -171,7 +171,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     // Sequence-parallel residual (own-row streams, every pass's chunks) on P2P: credit it in the working set it shrinks.
-    const bool sp = m_.tp_link() == bk::TpLink::P2P;
+    const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
@@ -254,7 +254,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
     }
 
-    // Allocate TP=2 prompt sliced all-reduce sync pair (SP only needs 5/8 rows_ * E for Q8_0 slices + BF16 latent).
+    // Allocate TP=2 prompt sliced all-reduce sync pair (SP sizes for exact Q8_0 receive half, >= 5/8 rows_ * E).
     if (!bk::tp_sync_alloc(&m_.tp_pf(0), m_.device(0), m_.device(1), 0, tp_pf_sync_elems(rows_, g.n_embd, sp),
                            m_.tp_link(), err, /*sliced_f32=*/true)) {
         return fallback();
@@ -430,7 +430,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
     const float eps = g.rms_eps;
     // Sequence-parallel residual for every chunk of >= 256 rows (both ranks derive the same plans from rows).
     std::vector<bk::TpSpPlan> sp_plans;
-    const bool sp = tp_->sp_layout && sp_plan_pass(m_.tp_pf(0), R, E, S, rows, sp_plans);
+    const bool sp = tp_->sp_layout && sp_plan_pass(m_.tp_pf(0), R, E, (int) tp_->rk[0].sl_cap, S, rows, sp_plans);
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
     std::vector<int64_t> sp_kbs((size_t) S);

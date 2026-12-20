@@ -37,6 +37,19 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
 /// 512B qf_e4m3[4][128] = 672 B/row, ~3.9x smaller than raw FP32 w.kw + sp_iq and bit-exact to idx_prepare).
 constexpr int64_t kSpIdxPackBytes = 672;
 
+/// Exact worst-case Q8_0 receive-half element count for sequence-parallel TP=2 prompt sync buffers.
+/// Covers `max(5/8 * R * E, min(R, ceil_128(ceil(R/2))) * (E + ceil(E/32) * 2) + 4 * 256)` rounded up to 256.
+inline int64_t tp_sp_sync_elems(int rows, int E) noexcept {
+    const int64_t full = (int64_t) rows * (int64_t) E;
+    const int64_t n0_raw = (((int64_t) rows + 1) / 2 + 127) / 128 * 128;
+    const int64_t n0 = n0_raw < rows ? n0_raw : rows;
+    const int64_t per_row = (int64_t) E + (((int64_t) E + 31) / 32) * 2;
+    const int64_t exact_need = n0 * per_row + 4 * 256;
+    const int64_t base = full * 5 / 8;
+    const int64_t need = exact_need > base ? exact_need : base;
+    return (need + 255) & ~(int64_t) 255;
+}
+
 /// Runs idx_prepare's LayerNorm + E4M3 quantization on a slice (`heads` <= 4) into packed 672-byte rows for P2P gather.
 void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                       float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream);

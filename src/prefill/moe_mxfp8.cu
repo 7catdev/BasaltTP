@@ -877,15 +877,15 @@ void run(const Product& p, void* stream) {
     }
     const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
     cudaStream_t s = (cudaStream_t) stream;
-    if (p.colmajor_w4 && (!p.w_mxfp4 || p.swiglu || p.w_off % 16 != 0 ||
-                          (!p.blobs && (p.stride % 16 != 0 || reinterpret_cast<uintptr_t>(p.base) % 16 != 0)))) {
-        basalt::log::error("basalt", "prefill mxfp8: column-major weights take MXFP4 blocks, the plain product and "
-                                     "16-byte aligned matrices");
+    if (p.colmajor_w4 && !p.w_mxfp4) {
+        basalt::log::error("basalt", "prefill mxfp8: column-major weights take MXFP4 blocks");
         std::exit(1);
     }
     if (p.w_mxfp4) {
-        if (p.swiglu) {
-            basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");
+        if (p.swiglu || p.w_off % 16 != 0 ||
+            (!p.blobs && (p.stride % 16 != 0 || reinterpret_cast<uintptr_t>(p.base) % 16 != 0))) {
+            basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product and 16-byte aligned "
+                                         "matrices");
             std::exit(1);
         }
         const dim3 wgrid((unsigned) (p.blocks * a.row_tiles));

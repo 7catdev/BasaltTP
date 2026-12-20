@@ -31,7 +31,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   256 or more rows use a chunk-16 BF16 tensor-core WY DeltaProduct scan (~3e-3 relative state error vs FP64), native SM120
   INT8/FP8 tensor-core sparse attention (`max_abs <= 1e-4` in INT8 / `2e-3` in FP8 vs FP64), and a sequence-parallel 3-stream
   residual where each rank owns half the rows and adds its exact FP32 partial to the peer's Q8_0 (block-32 BF16-scale) partial
-  (one rounding per update; the rounding side follows row ownership in the chunk). Decode all-reduces over P2P round each rank's
+  (one rounding per update; the rounding side follows row ownership in the chunk). The SP prefill MoE latent scatter-add uses
+  FP32 `atomicAdd`, so run-to-run prompt bits can vary within `< 2e-6` (zero KLD impact) while both ranks stay bit-identical
+  within each run. Decode all-reduces over P2P round each rank's
   partial symmetrically to BF16 before summing in fixed rank-0-first order so both ranks stay bit-identical.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.

@@ -232,6 +232,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
             ds_nocapture_.insert(key); mode = Mode::Direct;
         } else return {model::Status::Error, "mistral5: TP=2 drafter capture: " + (!cap0 ? e0 : e1)};
     }
+    if (steps > 0 && mode == Mode::Direct) window_cold_ = true;
 
     bool ok0 = false, ok1 = false;
     std::string e0, e1;

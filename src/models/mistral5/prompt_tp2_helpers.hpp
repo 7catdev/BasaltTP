@@ -87,6 +87,9 @@ inline size_t align256(size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(si
 // Sequence-parallel layout: a rank's residual streams hold only its own rows (at most sp_stream_rows(R), and any chunk
 // of < 256 rows that runs replicated), and two MXFP8 planes of slice-compact activations alternate between exchanges.
 inline int sp_stream_rows(int R) { return std::max(std::min(R, 256), (((R + 1) / 2 + 127) / 128) * 128); }
+inline int sp_slice_cap(int rows) {
+    return (int) std::min<int64_t>(rows, std::max<int64_t>(2048, ((int64_t) sp_stream_rows(rows) + 3) / 4));
+}
 inline size_t sp_plane_bytes(int64_t R, int64_t E) {
     return mx::act_bytes(R, E) + (size_t) bk::TpSync::kMaxSlices * 512;
 }
@@ -120,7 +123,7 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
     w.go = f(out), w.gn = f(out);
     w.xln = need_xln ? f((int64_t) R * E) : nullptr;            // on P2P, aliased to w.routed in lay_tp_pf_arena
     w.iq = w.go, w.qf = w.gn;
-    const int64_t kw_r = sp ? std::min<int64_t>(R, std::max<int64_t>(2048, (sp_stream_rows(R) + 3) / 4)) : R;
+    const int64_t kw_r = sp ? sp_slice_cap(R) : R;
     w.kw = f(kw_r * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.rw = f(P), w.lat = f((int64_t) R * g.n_latent);
@@ -138,7 +141,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, sp ? sp_stream_rows(rows) : 0, sp);
     // In SP mode, w.xr/w.xa/p.xb/p.xb_slice only hold one slice (<= 2048 rows at R<=16384) and experts use w.proj +
     // fused scatter-add into w.lat, slashing dead_pool by ~500 MiB/card (keeping 256-row fallback room for tiny tails).
-    const int64_t sl_cap = sp ? std::min<int64_t>(R, std::max<int64_t>(2048, (sp_stream_rows(rows) + 3) / 4)) : R;
+    const int64_t sl_cap = sp ? sp_slice_cap(rows) : R;
     p.sl_cap = sl_cap;
     const size_t xq_b = mx::act_bytes(R, wide);
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
@@ -210,8 +213,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
 }
 
 inline int64_t tp_pf_sync_elems(int rows, int E, bool sp) {
-    const int64_t full = (int64_t) rows * (int64_t) E;
-    return sp ? ((full * 5 / 8 + 255) & ~(int64_t) 255) : full;
+    return sp ? tp_sp_sync_elems(rows, E) : (int64_t) rows * (int64_t) E;
 }
 
 inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false) {
@@ -563,9 +565,11 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             kv_store(w.proj + qd, w.proj + qd + g.head_dim, bk_w.sdsa.qkv.rows, w.io, 1, sc, st);
             idx_prepare(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, w.io, 1,
                         g.idx_heads, 0.1f, sc, w.qf, w.qw, st);
-            idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
-                             g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
-            idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
+            if (g.idx_heads <= 4) {
+                idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
+                                 g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
+                idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
+            }
             idx_scores(w.qf, w.qw, w.io, warm_r, g.idx_heads, g.top_k, sc, warm_kb, d_scores, warm_kb, st);
             idx_topk(d_scores, warm_kb, w.io, warm_r, g.top_k, warm_kb, w.sel, nullptr, st);
             sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);
