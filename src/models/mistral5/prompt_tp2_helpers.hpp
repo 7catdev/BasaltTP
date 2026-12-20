@@ -120,7 +120,7 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
     w.rw = f(P), w.lat = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.score_cap = std::max<int64_t>((int64_t) kRows * context, (int64_t) 1 << 24);
-    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(2048, w.score_cap / g.top_k)));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 

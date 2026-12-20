@@ -927,6 +927,41 @@ void test_pf_turbo_and_moe_sort() {
         const float ms = bench([&] { bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st); }, 50);
         std::printf("BENCH moe_sort (R=%d K=%d NE=%d): %.3f ms (%.1f us)\n", R, K, NE, ms, ms * 1000.f);
     }
+    // 6E: sdsa_pass_rows split-pass bit-exactness (both H=16 coupled and H=8 decoupled wave trimming)
+    {
+        constexpr int kLimit = 2048, kR = kLimit + 1, kKeys = 4096, kTop = 2048;
+        const float scale = 1.0f / std::sqrt((float) m5::kSdsaHeadDim);
+        std::vector<float> hkv((size_t) kKeys * m5::kSdsaHeadDim);
+        for (float& v : hkv) v = rng.uni(-2.f, 2.f);
+        std::vector<int32_t> hpos_all(kKeys), hpos_q(kR, kKeys - 1), hsel((size_t) kR * kTop);
+        for (int i = 0; i < kKeys; ++i) hpos_all[i] = i;
+        for (int r = 0; r < kR; ++r)
+            for (int j = 0; j < kTop; ++j) hsel[(size_t) r * kTop + j] = 2 * j + ((r + j) & 1);
+        DBuf<float> dkv_in(0, hkv.size()); dkv_in.up(hkv);
+        DBuf<int32_t> dpos_all(0, kKeys), dpos_q(0, kR), dsel(0, hsel.size());
+        dpos_all.up(hpos_all); dpos_q.up(hpos_q); dsel.up(hsel);
+        DBuf<uint8_t> dcache(0, (size_t) kKeys * m5::kv_row_bytes(m5::KvFmt::Int8));
+        m5::SdsaCache sc{dcache.p, nullptr, m5::KvFmt::Int8, 0};
+        m5::kv_store(dkv_in.p, dkv_in.p, m5::kSdsaHeadDim, dpos_all.p, kKeys, sc, st);
+        for (int H : {8, 16}) {
+            const int pass = m5::sdsa_pass_rows(kLimit, st, H, m5::KvFmt::Int8, H == 8);
+            expect(pass > 0 && pass <= kLimit, "sdsa_pass_rows(H=%d) in (0, %d] (got %d)", H, kLimit, pass);
+            const int64_t width = (int64_t) H * m5::kSdsaHeadDim, ld_q = width + 2 * m5::kSdsaHeadDim;
+            std::vector<float> hq((size_t) kR * ld_q);
+            for (float& v : hq) v = rng.uni(-1.5f, 1.5f);
+            DBuf<float> dq(0, hq.size()), dst(0, (size_t) kR * width); dq.up(hq);
+            auto run = [&](int step) {
+                CK(cudaMemsetAsync(dst.p, 0, (size_t) kR * width * 4, st));
+                for (int r = 0; r < kR; r += step)
+                    m5::sdsa_attend_rows(dq.p + r * ld_q, ld_q, dpos_q.p + r, dsel.p + (size_t) r * kTop,
+                                         std::min(step, kR - r), H, kTop, scale, sc, dst.p + (size_t) r * width, st);
+                CK(cudaStreamSynchronize(st));
+                return dst.down();
+            };
+            const auto ref = run(kLimit), got = run(pass);
+            expect(std::memcmp(got.data(), ref.data(), ref.size() * 4) == 0, "sdsa_pass_rows split bit-exact (H=%d)", H);
+        }
+    }
     CK(cudaStreamDestroy(st));
 }
 

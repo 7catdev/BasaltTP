@@ -414,9 +414,10 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st);
         idx_prepare(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
-        for (int g0 = 0; g0 < nr; g0 += w.pass) {
-            const int gn = std::min(w.pass, nr - g0);
+        const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
+        for (int g0 = 0; g0 < nr; g0 += attn_pass) {
+            const int gn = std::min(attn_pass, nr - g0);
             for (int o = 0; o < gn; o += pass) {
                 const int nn = std::min(pass, gn - o);
                 idx_scores(w.qf + (size_t) (g0 + o) * H * g.idx_dim, w.qw + (size_t) (g0 + o) * H, pos + g0 + o, nn,
