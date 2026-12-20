@@ -309,8 +309,15 @@ void tp_moe_route_plan_ring_q8(const float* rlog, const float* bias, float weigh
                                unsigned long long* ex_ptr, int32_t* ex_start, int32_t* ex_ng, int32_t* ex_dst,
                                int32_t* ex_tok, uint8_t* layer_has_cpu, float* x_m, int32_t* ids_m, MoeBell* bell,
                                uint32_t* seq, void* stream) {
-    {   // once a device: the 16-row lists with the static arrays pass the default 48 KiB. A call with rows == 0 (any
-        // other argument) does this alone and launches nothing: the warm-up before a graph capture (model_tp2.cpp)
+    if (rows <= 0) return;
+    if (rows > kRows || k < 1 || k > kMaxK || width <= 0 || width > kMaxWidth || width % 32 || layer < 0 || layer > 0xff)
+        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: rows <= 16, k in [1, 16], width a multiple of 32 "
+                                 "up to 1024, layer < 256");
+    if (!rlog || !lat || !tab || !ids || !rw || !exq || !ex_ptr || !ex_start || !ex_ng || !ex_dst || !ex_tok)
+        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: a null buffer");
+    if (bell && (!ring_tab || !x_m || !ids_m || !seq))
+        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: the ring needs ring_tab, x_m, ids_m and seq");
+    {   // once a device: the 16-row lists with the static arrays pass the default 48 KiB
         static std::atomic<uint64_t> wide{0};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
@@ -321,14 +328,6 @@ void tp_moe_route_plan_ring_q8(const float* rlog, const float* bias, float weigh
             wide.fetch_or(1ull << dev, std::memory_order_acq_rel);
         }
     }
-    if (rows <= 0) return;
-    if (rows > kRows || k < 1 || k > kMaxK || width <= 0 || width > kMaxWidth || width % 32 || layer < 0 || layer > 0xff)
-        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: rows <= 16, k in [1, 16], width a multiple of 32 "
-                                 "up to 1024, layer < 256");
-    if (!rlog || !lat || !tab || !ids || !rw || !exq || !ex_ptr || !ex_start || !ex_ng || !ex_dst || !ex_tok)
-        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: a null buffer");
-    if (bell && (!ring_tab || !x_m || !ids_m || !seq))
-        throw std::runtime_error("mistral5 tp_moe_route_plan_ring_q8: the ring needs ring_tab, x_m, ids_m and seq");
     const size_t smem = dispatch_smem(rows);
     const int qblocks = (rows * (width >> 5) + kWarps - 1) / kWarps;   // the quantizing blocks
     bk::launch_pdl(tp_moe_dispatch_kernel, dim3(1 + qblocks), dim3(kExp), smem, (cudaStream_t) stream, rlog, bias,

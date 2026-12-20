@@ -280,8 +280,7 @@ private:
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
-    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st, bool planned = false);
-    bool moe_dispatch_tp2(int rank, Work& w, const MoeWeights& mw, int rows, bool main);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
@@ -290,7 +289,6 @@ private:
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
     bool div_run_tp2(int rows, int64_t keys, std::string& err);   // a sampled window's, after its draw
-    bool settle_job_tp2(int rank, std::string& err);   // settle_tp2's graph launch (settle_job_) on one rank
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
@@ -298,17 +296,6 @@ private:
     const Geometry& g_;
     TpRank1 r1_;
     int32_t* keep_d_[2] = {};                // device [1] per rank: tp_head keep mode (1=greedy, 0=full)
-    uint8_t* lhc_[2] = {};                   // device [n_moe + 1] per rank: a routed layer's pair off the cards (fused
-                                             // dispatch), the same bits on both ranks
-    // settle_tp2's graph launch: draft_begin_tp2 sets settle_defer_ around its settle (draft_ready) and launches an armed
-    // job in its own hop to the ranks, before the drafter's inputs (one worker round trip a draft, not two)
-    bool settle_defer_ = false;
-    struct SettleJob {
-        bool armed = false;
-        uint64_t key = 0;
-        int m = 0, slot = -1;                // the MTP history rows and their staging slot (m > 0)
-        const int32_t* io = nullptr;
-    } settle_job_;
     int32_t* keep_h_ = nullptr;              // portable pinned [kStage]
     int32_t* mtp_io_h_ = nullptr;            // portable pinned [kStage][4 * kRows] for async MTP history staging
     cudaEvent_t mtp_io_ev_[2][kStage] = {};  // guards mtp_io_h_[slot] before overwrite (Audit H1)

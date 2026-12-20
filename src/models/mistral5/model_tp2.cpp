@@ -871,10 +871,7 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
             return false;
         }
         batch_[r] = std::make_unique<BatchScratch>();
-        bk::moe_plan_warm(pack_.geo.n_expert);   // and the fused dispatch's shared memory (rows 0), before any capture
-        try { tp_moe_route_plan_ring_q8(nullptr, nullptr, 0.f, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr,
-                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                  nullptr); } catch (const std::exception& e) { er = e.what(); return false; }
+        bk::moe_plan_warm(pack_.geo.n_expert);
         return batch_init(*batch_[r], local_geo_, 0, ctx_, 1, mtp_, er, /*need_lp=*/r == 0, /*need_draft_screen=*/true,
                           /*need_draft_logits=*/false);
     };

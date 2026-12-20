@@ -14,7 +14,6 @@
 #include "basalt/kernels/tp_allreduce.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -47,8 +46,8 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     Drafts& ds = rank == 0 ? ds_ : r1_.ds;
     Work& w = ds.w;
-    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    const cudaEvent_t join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
+    const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev, join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
     const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
     const bk::TpSync& sync = m_.tp_mtp(rank);
     TpExpertStore* tp_ex = m_.tp_experts();
@@ -67,9 +66,19 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
 
         bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
+        bk::RouterArgs ra;
+        ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
+        ra.gate = bk::RouterGate::Sigmoid;
         bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
                                      w.lat, LT, LT, E, 1, st);
-        (void) moe_dispatch_tp2(rank, w, mt.moe, 1, false);   // every MTP expert on the cards: no ring, no log
+        bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
+        cudaEventRecord(fork_ev, st);
+        cudaStreamWaitEvent(side, fork_ev, 0);
+        {
+            const bk::PdlScope pdl(true, true);
+            moe_local_tp2(rank, w, mt.moe, 1, side);
+        }
+        cudaEventRecord(join_ev, side);
 
         bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
         sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
@@ -107,8 +116,8 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
 void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     Drafts& ds = rank == 0 ? ds_ : r1_.ds;
-    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    const cudaEvent_t join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
+    const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev, join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
     const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
     const bk::TpSync& sync = m_.tp_dec(rank);   // the window's pair: its inbox holds rows x (E + LT)
     TpExpertStore* tp_ex = m_.tp_experts();
@@ -127,9 +136,18 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
                                  LT, LT, E, rows, st);
-    (void) moe_dispatch_tp2(rank, w, mt.moe, rows, false);
+    bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
+    cudaEventRecord(fork_ev, st);
+    cudaStreamWaitEvent(side, fork_ev, 0);
+    {
+        const bk::PdlScope pdl(true, true);
+        moe_local_tp2(rank, w, mt.moe, rows, side);
+    }
+    cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
     sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false);
     cudaStreamWaitEvent(st, join_ev, 0);
@@ -208,40 +226,8 @@ bool Session::div_run_tp2(int rows, int64_t keys, std::string& err) {
     return true;
 }
 
-bool Session::settle_job_tp2(int rank, std::string& er) {
-    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    Work& rw = rank == 0 ? w_ : r1_.w;
-    const SettleJob& j = settle_job_;
-    if (j.m > 0) {
-        cudaMemcpyAsync(rw.io, j.io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaEventRecord(mtp_io_ev_[rank][j.slot], st);
-    }
-    const bk::PdlScope pdl(true, true);
-    return (rank == 0 ? settle_graphs_ : r1_.settle_graphs).at(j.key).launch(st, er);
-}
-
 model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
-    // the settle's graphs go out in the drafter's hop to the ranks (BASALT_M5_TP_SETTLE_SPLIT=1: in their own, as before)
-    static const bool split = [] { const char* e = std::getenv("BASALT_M5_TP_SETTLE_SPLIT"); return e && e[0] == '1'; }();
-    settle_job_.armed = false;   // a job is this call's settle's alone
-    settle_defer_ = !split;
-    model::Result ready = draft_ready(pos, n);
-    settle_defer_ = false;
-    auto flush = [&]() -> bool {   // an armed settle with no drafter launch to carry it
-        if (!settle_job_.armed) return true;
-        settle_job_.armed = false;
-        bool ok0 = false, ok1 = false;
-        std::string e0, e1;
-        m_.tp_worker().run_pair([&] { ok0 = settle_job_tp2(0, e0); }, [&] { ok1 = settle_job_tp2(1, e1); });
-        if (ok0 && ok1) return true;
-        std::string re; (void) m_.tp_recover_all(2000, re);
-        return false;
-    };
-    if (!ready.ok() || n == 0) {
-        div_ready_ = false;
-        if (!flush()) return {model::Status::Error, "mistral5: TP=2 settle launch failed"};
-        return ready;
-    }
+    if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) { div_ready_ = false; return r; }
     // draft-in-verify: the window settled at pos made the first draft from the anchor's row (same inputs, same bits), so
     // the chain runs n - 1 steps from pos; else n steps from pos - 1 (its first writes the anchor's MTP row). Either way
     // the cache then holds every position before pos for the next window, if its first token is the anchor.
@@ -250,7 +236,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     mtp_exact_ = pos, mtp_anchor_ = anchor;
     const int steps = dv ? n - 1 : n;
     std::string err;
-    if (steps == 0 && !flush()) return {model::Status::Error, "mistral5: TP=2 settle launch failed"};
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - (dv ? 0 : 1) + j);
     ds_.io_h[kMaxDrafts] = dv ? div_tok_ : anchor;
     if (dv) ds_.io_h[kMaxDrafts + 1] = div_tok_, ds_.lp_h[0] = div_prob_;
@@ -301,10 +286,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                    (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {
             (void) cudaGetLastError(); m_.tp_worker().run([&] { (void) cudaGetLastError(); });
             ds_nocapture_.insert(key); mode = Mode::Direct;
-        } else {
-            (void) flush();
-            return {model::Status::Error, "mistral5: TP=2 drafter capture: " + (!cap0 ? e0 : e1)};
-        }
+        } else return {model::Status::Error, "mistral5: TP=2 drafter capture: " + (!cap0 ? e0 : e1)};
     }
 
     bool ok0 = false, ok1 = false;
@@ -312,7 +294,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     auto run_rank = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Drafts& ds = rank == 0 ? ds_ : r1_.ds;
-        if (settle_job_.armed && !settle_job_tp2(rank, er)) { m_.tp_abort_all(); return false; }   // before h_last_'s read
         cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
         if (!dv) cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
         if (!m_.tp_gate().arrive(rank)) { er = "TP=2 drafter gate aborted"; return false; }
@@ -324,7 +305,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         return cudaGetLastError() == cudaSuccess;
     };
     if (steps > 0) m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
-    settle_job_.armed = false;
     if (steps > 0 && (!ok0 || !ok1)) {
         std::string re; (void) m_.tp_recover_all(2000, re);
         return {model::Status::Error, "mistral5: TP=2 drafter: " + (!ok0 ? e0 : e1)};
