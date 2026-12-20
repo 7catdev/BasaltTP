@@ -41,8 +41,8 @@ __device__ __forceinline__ Split<39>::W mxfp4_load_smem_padded(const uint8_t* __
     const int q0 = static_cast<int>(__funnelshift_r(w0, w1, sh));
     const int q1 = static_cast<int>(__funnelshift_r(w1, w2, sh));
     Split<39>::W r;
-    r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
-    r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);
+    r.v[0] = mx4_signed_pair(static_cast<uint32_t>(q0));
+    r.v[1] = mx4_signed_pair(static_cast<uint32_t>(q1));
     r.dw = mxfp4_scale(e);
     return r;
 }
@@ -278,11 +278,11 @@ __device__ __forceinline__ void st_gu_pair24_tr(const uint8_t* __restrict__ sw, 
         if (kbx < 24) {
             const uint32_t* pw = wp + 68 * p;
             Split<39>::W w0, w1;
-            w0.v[0] = get_int_from_table_16((int) __funnelshift_r(pw[0], pw[1], sh), kvalues_mxfp4);
-            w0.v[1] = get_int_from_table_16((int) __funnelshift_r(pw[1], pw[2], sh), kvalues_mxfp4);
+            w0.v[0] = mx4_signed_pair(__funnelshift_r(pw[0], pw[1], sh));
+            w0.v[1] = mx4_signed_pair(__funnelshift_r(pw[1], pw[2], sh));
             w0.dw = mxfp4_scale(sw[17 * kbx]);
-            w1.v[0] = get_int_from_table_16((int) __funnelshift_r(pw[102], pw[103], sh), kvalues_mxfp4);
-            w1.v[1] = get_int_from_table_16((int) __funnelshift_r(pw[103], pw[104], sh), kvalues_mxfp4);
+            w1.v[0] = mx4_signed_pair(__funnelshift_r(pw[102], pw[103], sh));
+            w1.v[1] = mx4_signed_pair(__funnelshift_r(pw[103], pw[104], sh));
             w1.dw = mxfp4_scale(sw[408 + 17 * kbx]);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
@@ -437,6 +437,98 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
             pre = (nx0 != nullptr);
         }
     }
+}
+
+// Gateless MXFP4 up + capped ReLU^2 + q8_1 (+ optional col-major sparse act_mask) fused into one kernel:
+// 768 = 24 blocks split across two 16-lane half-warps in 3 passes of 8 blocks (100% lane utilization), using register
+// prmt.b32 unpack and preserving the exact original XOR-16 reduction order bit-for-bit.
+template<bool MASK>
+__global__ void __launch_bounds__(256, 4)
+native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq,
+                                uint32_t* __restrict__ act_mask) {
+    __shared__ float tile[2 * 32];
+    __shared__ alignas(16) uint8_t stage[32 * 408];
+    __shared__ alignas(16) uint8_t sx[2 * 864];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, l = lane & 15, pair = (lane >> 4) * 2;
+    pdl_wait();
+    const int ngrp = *n_groups;
+    if (ngrp <= (int) gridDim.y) pdl_launch_dependents();
+    for (int g = blockIdx.y; g < ngrp; g += gridDim.y) {
+        const auto* data = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.up_off + (size_t) blockIdx.x * 13056;
+        const int start = grp_start[g], end = grp_start[g + 1];
+        if (start >= end) continue;
+        const int tok = warp < 2 && start + warp < end ? ent_tok[start + warp] : 0;
+        if (g != (int) blockIdx.y) __syncthreads();
+        const uint8_t* weights = stage + warp * 1632 + pair * 408;
+#pragma unroll
+        for (int i = threadIdx.x; i < 816; i += 256) mxfp4_cp_async_ca_16(stage + i * 16, data + i * 16);
+        for (int e = start; e < end; e += 2) {
+            const int n = min(2, end - e);
+            if (e != start) __syncthreads();
+            if (warp < n) {
+                const uint8_t* x = reinterpret_cast<const uint8_t*>(xq + (size_t) (e == start ? tok : ent_tok[e + warp]) * 24);
+                mxfp4_cp_async_ca_16(sx + warp * 864 + lane * 16, x + lane * 16);
+                if (lane < 22) mxfp4_cp_async_ca_16(sx + warp * 864 + (lane + 32) * 16, x + (lane + 32) * 16);
+            }
+            mxfp4_cp_async_commit();
+            mxfp4_cp_async_wait<0>();
+            __syncthreads();
+            auto apply = [&]<int N>() {
+                float acc[N][2] = {};
+#pragma unroll
+                for (int pass = 0; pass < 3; pass++) {
+                    // Accumulate blocks 0..7 + 16..23 first, then __fadd_rn blocks 8..15 to match the original XOR-16 step.
+                    const int p = pass == 0 ? 0 : 3 - pass;
+                    Mxfp4Q8Half x[N];
+#pragma unroll
+                    for (int c = 0; c < N; c++)
+                        x[c] = st_load_q8_half(reinterpret_cast<const block_q8_1*>(sx) + 24 * c + (l >> 1) + 8 * p, (l & 1) << 1);
+#pragma unroll
+                    for (int r = 0; r < 2; r++) {
+                        const auto w = mxfp4_load_smem<true, true>(weights + r * 408, (l >> 1) + 8 * p, (l & 1) << 1);
+#pragma unroll
+                        for (int c = 0; c < N; c++) {
+                            const float product = mxfp4_apply_q8_half(w, x[c]);
+                            if (pass == 2) acc[c][r] = __fadd_rn(acc[c][r], product);
+                            else acc[c][r] += product;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < N; c++) {
+#pragma unroll
+                    for (int r = 0; r < 2; r++) {
+                        float v = acc[c][r];
+#pragma unroll
+                        for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+                        if (l == r) tile[32 * c + warp * 4 + pair + r] = v;
+                    }
+                }
+            };
+            if (n == 1) apply.template operator()<1>();
+            else apply.template operator()<2>();
+            __syncthreads();
+            if (warp < n) {
+                const float u = tile[32 * warp + lane];
+                const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);
+                const long long i = (long long) (e + warp) * L.n_ff + 32 * (long long) blockIdx.x + lane;
+                if constexpr (MASK) {
+                    const int8_t q = q8_1_store_code(__fmul_rn(r, r), hq, i);
+                    const uint32_t b = __ballot_sync(0xffffffffu, q != 0);
+                    if (lane == 0) act_mask[i >> 5] = b;
+                } else {
+                    q8_1_store(__fmul_rn(r, r), hq, i);
+                }
+            }
+        }
+    }
+}
+
+inline bool mxfp4_gu_relu2_halfwarp_usable(const NativeExpertLayout& L) {
+    return L.gu_type == 39 && L.up_type == 39 && L.n_embd == 768 && L.up_row == 408 && L.n_ff % 32 == 0 &&
+           L.up_off % 16 == 0 && L.bytes % 16 == 0;
 }
 
 inline bool mxfp4_gu_staged_usable(const NativeExpertLayout& L) {

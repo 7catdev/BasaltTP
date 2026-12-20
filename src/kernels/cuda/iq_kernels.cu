@@ -438,22 +438,6 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
-// q8_1_store that also returns the value's code (the same arithmetic, so the same block bits)
-__device__ __forceinline__ int8_t q8_1_store_code(const float xi, block_q8_1* __restrict__ y, const long long i) {
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const long long ib = i / 32, iqs = i % 32;
-    y[ib].qs[iqs] = q;
-    if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
-    return q;
-}
-
 // A gateless expert's squared ReLU, then the q8_1 blocks: entry e's up rows [0, n_ff / 2) are in gate, the rest in up
 // (each [entries][n_ff / 2], the gate/up kernels run over the rows as two halves); h = relu(cap tanh(u / cap))^2 in fp32
 // (u <= 0 skips the tanh: its h is +0 either way). MASK: also act_mask[i / 32], bit i % 32 set where value i's code is
@@ -543,7 +527,16 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
     }
-    if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
+    const bool fused_relu2 = ACT == Act::Relu2 && gu_ov && mxfp4_gu_relu2_halfwarp_usable(L);
+    if (fused_relu2) {
+        const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
+        if (sparse_dn)
+            launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, act_mask);
+        else
+            launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, (uint32_t*) nullptr);
+    } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
                                L.gu_type, L.up_type);
@@ -579,19 +572,21 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
-        const dim3 gr((unsigned) ((nh + 255) / 256));
-        if (sparse_dn && chain)
-            launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
-                             n_groups, (int) L.n_ff, L.relu2_cap, hq, act_mask);
-        else if (sparse_dn)
-            relu2_q8_1_entries_kernel<false, true><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff,
-                                                                      L.relu2_cap, hq, act_mask);
-        else if (chain)
-            launch_dependent(relu2_q8_1_entries_kernel<true>, gr, s, (const float*) gate, (const float*) up, grp_start,
-                             n_groups, (int) L.n_ff, L.relu2_cap, hq, (uint32_t*) nullptr);
-        else
-            relu2_q8_1_entries_kernel<false><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap,
-                                                                hq, nullptr);
+        if (!fused_relu2) {
+            const dim3 gr((unsigned) ((nh + 255) / 256));
+            if (sparse_dn && chain)
+                launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
+                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, act_mask);
+            else if (sparse_dn)
+                relu2_q8_1_entries_kernel<false, true><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff,
+                                                                          L.relu2_cap, hq, act_mask);
+            else if (chain)
+                launch_dependent(relu2_q8_1_entries_kernel<true>, gr, s, (const float*) gate, (const float*) up, grp_start,
+                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, (uint32_t*) nullptr);
+            else
+                relu2_q8_1_entries_kernel<false><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap,
+                                                                    hq, nullptr);
+        }
     } else if constexpr (ACT == Act::Gelu) {
         if (chain)
             launch_dependent(gelu_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
