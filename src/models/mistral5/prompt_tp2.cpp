@@ -295,6 +295,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         err = std::string("cannot prepare TP=2 prompt buffers: ") + cudaGetErrorString(ce);
         return false;
     }
+    if (sp) sp_init_peer_ab(m_, tp_->rk[0], tp_->rk[1], rows_);
 
     for (int r = 0; r < 2; ++r) {
         tp_->rk[r].pass_streams.assign(1, tp_->rk[r].w.streams);

@@ -30,6 +30,33 @@ inline bool pf_sp_env() {
     return v;
 }
 
+/// Copy each rank's head-sharded gdp.ab weights onto the peer rank's SP arena so sp_post computes both own and peer
+/// heads from the hot local xb_slice without gathering BF16 attention inputs.
+inline void sp_init_peer_ab(const Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1, int rows) {
+    if (!rk0.sp_peer_ab || !rk1.sp_peer_ab) return;
+    const Geometry& g = m.local_geo();
+    const int64_t abw = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+    const int64_t lab = abw + (int64_t) g.gdp.heads * g.gdp.rec_n();
+    const int64_t ab_elems = abw * g.n_embd;
+    const size_t ab_bytes = (size_t) ab_elems * 2;
+    const size_t send_bytes = (size_t) sp_stream_rows(rows) * (size_t) lab * 4;
+    m.tp_worker().run_pair(
+        [&] {
+            for (const BlockWeights& b : m.blocks(1))
+                if (b.b.kind == Kind::Gdp)
+                    cudaMemcpyPeerAsync(rk0.sp_peer_ab + (size_t) b.state * (size_t) ab_elems, m.device(0),
+                                        b.gdp.ab.w, m.device(1), ab_bytes, m.stream(0));
+            cudaMemsetAsync(rk0.sp_ab_send, 0, send_bytes, m.stream(0));
+        },
+        [&] {
+            for (const BlockWeights& b : m.blocks(0))
+                if (b.b.kind == Kind::Gdp)
+                    cudaMemcpyPeerAsync(rk1.sp_peer_ab + (size_t) b.state * (size_t) ab_elems, m.device(1),
+                                        b.gdp.ab.w, m.device(0), ab_bytes, m.stream(1));
+            cudaMemsetAsync(rk1.sp_ab_send, 0, send_bytes, m.stream(1));
+        });
+}
+
 inline size_t sp_plane_off(const bk::TpSpPlan& pl, int s) {
     size_t o = 0;
     for (int i = 0; i < s; ++i) o += align256(mx::act_bytes(pl.nr[i], pl.row_elems));
@@ -118,8 +145,11 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     const BlockWeights& nb = *nx.nb;
     if (nb.b.kind == Kind::Gdp) {
         const int64_t abw = (int64_t) g.gdp.heads * (1 + g.gdp.n), lab = abw + (int64_t) g.gdp.heads * g.gdp.rec_n();
+        const int64_t r_off = r0 - c.plan.row0(c.rank);
+        const uint16_t* peer_ab = p.sp_peer_ab + (size_t) nb.state * (size_t) abw * (size_t) E;
         bf16_pf(p, nb.gdp.ab.w, abw, E, nullptr, sn, w.ab + r0 * lab, lab, st, 0, p.xb_slice);
-        add(q.w.ab + r0 * lab, w.ab + r0 * lab, (size_t) sn * lab * 4);
+        bf16_pf(p, peer_ab, abw, E, nullptr, sn, p.sp_ab_send + r_off * lab, lab, st, 0, p.xb_slice);
+        add(q.w.ab + r0 * lab, p.sp_ab_send + r_off * lab, (size_t) sn * lab * 4);
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;

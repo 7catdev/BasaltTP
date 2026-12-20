@@ -99,6 +99,8 @@ struct TpRankPf {
     float* gdp_ex_rows = nullptr;   // #3388 side-stream MoE outputs aliased inside dead_pool
     void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
     float* sp_iq = nullptr;         // sequence-parallel: the indexer's gathered query rows [R][idx_heads * idx_dim]
+    uint16_t* sp_peer_ab = nullptr; // sequence-parallel: peer rank's head-sharded gdp.ab weights [n_gdp][abw][E]
+    float* sp_ab_send = nullptr;    // sequence-parallel: own-row staging for peer rank's gdp.ab [sp_stream_rows][lab]
     const void** up_ptrs = nullptr;
     const void** dn_ptrs = nullptr;
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
@@ -217,9 +219,18 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
         p.sp_iq = (float*) a((size_t) R * g.idx_heads * g.idx_dim * 4);
+        int n_gdp = 0;
+        for (const BlockWeights& bk_w : m.blocks(0))
+            if (bk_w.b.kind == Kind::Gdp) ++n_gdp;
+        const int64_t abw = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+        const int64_t lab = abw + (int64_t) g.gdp.heads * g.gdp.rec_n();
+        p.sp_peer_ab = n_gdp > 0 ? (uint16_t*) a((size_t) n_gdp * (size_t) abw * (size_t) E * 2) : nullptr;
+        p.sp_ab_send = n_gdp > 0 ? (float*) a((size_t) sp_stream_rows(rows) * (size_t) lab * 4) : nullptr;
     } else {
         p.sp_plane[0] = p.sp_plane[1] = nullptr;
         p.sp_iq = nullptr;
+        p.sp_peer_ab = nullptr;
+        p.sp_ab_send = nullptr;
     }
 }
 
@@ -268,7 +279,7 @@ inline void free_rank_pf(TpRankPf& p) {
     p.bufs.clear();
     if (p.staging) cudaFree(p.staging);
     p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
-    p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_iq = nullptr;
+    p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_iq = nullptr, p.sp_peer_ab = nullptr, p.sp_ab_send = nullptr;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
 }
 
