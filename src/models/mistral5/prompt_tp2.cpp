@@ -116,8 +116,12 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     const int pref_chunk = tp_->max_chunk_override > 0 ? tp_->max_chunk_override : (rows <= kMaxChunk ? kMaxChunk : kTpMaxChunk);
     if (!began_) fit_ = pref_chunk;
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
-    // Audit C1: only reuse prompt tables when TpExpertStore's placement generation is unchanged.
-    if (began_ && rows_ >= want && tp_->ex_gen == ex->generation()) return true;
+    // Audit C1: only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
+    // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
+    const bool need_multi_pass = rows > want;
+    if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
+        (need_multi_pass || tp_->pass_rows.size() == 1))
+        return true;
     if (began_ && !end_tp2(err)) return false;
     rows_ = want;
     const bool need_xln = tp_->f32_ag || m_.tp_link() != bk::TpLink::P2P;
@@ -368,10 +372,11 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         return false;
     }
 
-    const char* ag_mode = tp_->f32_ag ? "FP32" : (tp_->fp8_ag ? "FP8" : "BF16");
+    const char* res_mode = tp_->f32_ag ? "FP32" : (tp_->fp8_ag ? "FP8" : "BF16");
+    const char* lat_mode = tp_->f32_ag ? "FP32" : "BF16";
     basalt::log::info("basalt mistral5",
                       "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG)",
-                      rows_, tp_->pass_rows.size(), most0, most1, ag_mode, ag_mode);
+                      rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode);
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
@@ -572,8 +577,10 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 bk::TpSlicedBf16 lat_sl_bf16{};
                 bk::TpSlicedFp8 lat_sl_fp8{};
                 const bool has_moe = b.moe.layer >= 0;
-                const bool lat_fp8 = has_moe && fp8_ag && !f32_ag && bk::tp_sliced_fp8_fits(sync, nr, LT);
-                const bool lat_bf16 = has_moe && !lat_fp8 && !f32_ag && bk::tp_sliced_bf16_fits(sync, nr, LT);
+                // Keep the tiny [rows, 768] latent AR in BF16 (100% hidden behind GDP/SDSA, zero speed cost, much higher
+                // accuracy before lat_norm + lat_up); use FP8 only on the 4x wider [rows, 3072] residual ARs.
+                const bool lat_fp8 = false;
+                const bool lat_bf16 = has_moe && !f32_ag && bk::tp_sliced_bf16_fits(sync, nr, LT);
                 bool xa_bf16_ready = false;
                 if (has_moe) {
                     const int l = b.moe.layer;

@@ -427,21 +427,23 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
         if (b_gdp) {
             const GdpShape& gs = g.gdp;
             const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
-            for (int nr : {1856, 2048, 16384})
+            for (int nr : {1856, 1857, 2048, 14856, 16384})
                 gemm_xb_pf(tmp, b_gdp->gdp.ab.w, abw, E, nr, out_big, lab, false, st, xb_big);
         }
         if (b_moe) {
-            for (int nr : {1856, 2048, 16384}) {
+            for (int nr : {1856, 1857, 2048, 14856, 16384}) {
                 gemm_xb_pf(tmp, b_moe->moe.router.w, g.n_expert, E, nr, out_big, g.n_expert, false, st, xb_big);
                 gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
             }
             const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
             float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
-            gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, 16384, out_lat, E, false, st, xb_lat);
+            for (int nr : {14856, 16384})
+                gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, nr, out_lat, E, false, st, xb_lat);
         }
         if (b_sdsa)
-            gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, 16384, out_big,
-                       b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
+            for (int nr : {14856, 16384})
+                gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, nr, out_big,
+                           b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
         cudaStreamSynchronize(st);
         cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
         tmp.blas_ws = nullptr;

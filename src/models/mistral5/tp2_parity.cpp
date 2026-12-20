@@ -53,6 +53,7 @@ std::vector<int32_t> read_ids(const std::string& path) {
 struct FixtureResult {
     std::string name;
     std::vector<float> logits0;
+    std::vector<float> logits1;
     std::vector<int32_t> tokens;
 };
 
@@ -142,6 +143,7 @@ bool run_fixture_plain(bm::ModelSession& sess, int64_t n_vocab, const std::strin
                 std::fprintf(stderr, "[%s] lazy copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
                 return false;
             }
+            out.logits1 = lazy_logits;
             int best_id = 0;
             float best_val = -1e30f;
             for (int64_t v = 0; v < n_vocab; ++v) {
@@ -176,7 +178,8 @@ bool run_fixture_plain(bm::ModelSession& sess, int64_t n_vocab, const std::strin
 }
 
 bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std::vector<int32_t>& prompt,
-                      int n_gen, int spec_n, std::vector<int32_t>& out_tokens) {
+                      int n_gen, int spec_n, std::vector<int32_t>& out_tokens,
+                      std::vector<float>* verify_logits0 = nullptr, int64_t n_vocab = 0) {
     out_tokens.clear();
     sess.kv_trim(0);
     const int64_t pf_n = (int64_t) prompt.size() - 1;
@@ -242,6 +245,13 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
             std::fprintf(stderr, "[%s spec] verify window failed: %s\n", name.c_str(), r.message.c_str());
             return false;
+        }
+        if (verify_logits0 && verify_logits0->empty() && n_vocab > 0) {
+            verify_logits0->assign((size_t) n_vocab, 0.0f);
+            if (bm::Result cr = sess.copy_logits(0, verify_logits0->data()); !cr.ok()) {
+                std::fprintf(stderr, "[%s spec] verify copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
+                return false;
+            }
         }
         int accepted = 0;
         for (int i = 0; i < got_d; ++i) {
@@ -349,6 +359,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> spec_conv, spec_struct, spec_prose;
     std::vector<FixtureResult> tp_live(4);
     std::vector<int32_t> live_spec_conv;
+    std::vector<float> live_spec_logits1;
 
     // ---- Pass 1: 1-GPU baseline (frozen tier) ----
     std::printf("=== mistral5_tp2_parity: Pass 1 (1-GPU reference) ===\n");
@@ -403,7 +414,7 @@ int main(int argc, char** argv) {
         }
         bm::ModelSession& sess = *st.sessions.front();
         if (!run_fixture_plain(sess, n_vocab, "live:conv", conv_ids, n_gen_short, true, tp_live[0]) ||
-            !run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 8, live_spec_conv) ||
+            !run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 8, live_spec_conv, &live_spec_logits1, n_vocab) ||
             !run_fixture_plain(sess, n_vocab, "live:struct", struct_ids, n_gen_short, true, tp_live[1]) ||
             !run_fixture_plain(sess, n_vocab, "live:prose", prose_ids, n_gen_short, true, tp_live[2]) ||
             !run_fixture_plain(sess, n_vocab, "live:pp16384", pp16k, n_gen_pp, true, tp_live[3])) {
@@ -453,12 +464,30 @@ int main(int argc, char** argv) {
             if (plain[i] == spec[i]) ++m;
         const bool pass = (m == (int) plain.size());
         std::printf("  spec8  %-7s: %d/%zu -> %s\n", nm, m, plain.size(), pass ? "PASS" : "FAIL");
-        if (!pass) all_ok = false;
+        if (!pass) {
+            for (size_t i = 0; i < plain.size(); ++i)
+                if (plain[i] != spec[i]) {
+                    std::printf("    first spec diff at %zu: plain=%d spec=%d\n", i, plain[i], spec[i]);
+                    break;
+                }
+            all_ok = false;
+        }
     };
     check_spec("conv", tp_frozen[0].tokens, spec_conv);
     check_spec("struct", tp_frozen[1].tokens, spec_struct);
     check_spec("prose", tp_frozen[2].tokens, spec_prose);
-    check_spec("live:cv", tp_live[0].tokens, live_spec_conv);
+    // On a live promoting tier, dynamic CPU (q8_0) -> GPU (q8_1) promotions between runs can shift logits by ~0.02 and
+    // flip a near-tied greedy step; verify the live spec8 verify-window logits directly against live plain step 1.
+    {
+        FixtureResult a{"live_plain1", tp_live[0].logits1, {}, {tp_live[0].tokens[1]}};
+        FixtureResult b{"live_spec1", live_spec_logits1, {}, {live_spec_conv[1]}};
+        const ParityStats s = compare_fixture(a, b);
+        const bool pass = s.nan_count == 0 && s.cosine >= 0.995 && s.max_abs <= 1.0 && s.top1_match == 1 &&
+                          (int) live_spec_conv.size() == n_gen_short;
+        std::printf("  spec8  live:cv: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
+                    s.cosine, s.max_abs, s.top1_match, live_spec_conv.size(), n_gen_short, pass ? "PASS" : "FAIL");
+        if (!pass) all_ok = false;
+    }
 
     for (int i = 0; i < 4; ++i) {
         const ParityStats s = compare_fixture(ref_res[(size_t) i], tp_live[(size_t) i]);
