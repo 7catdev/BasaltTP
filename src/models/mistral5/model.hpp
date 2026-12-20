@@ -113,6 +113,7 @@ public:
     const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
     const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
+    const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (rewritten identically on both ranks in TP=2).
     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
@@ -233,6 +234,7 @@ private:
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};
     uint8_t* head_screen_[2] = {};   // the draft head's 2-bit copy (mx_screen)
+    uint8_t* vproxy_[2] = {};        // the main head's 2-bit verify proxy (mx_vhead, sharded 50/50 in TP=2)
     spec::DraftCtx dctx_;            // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_[2] = {};      // the spare rows' tokens, staged for their gather

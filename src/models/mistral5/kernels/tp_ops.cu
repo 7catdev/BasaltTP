@@ -141,16 +141,24 @@ __device__ __forceinline__ float4 masked_vec(const Slots& s, const float* e, con
     return acc;
 }
 
+__device__ __forceinline__ void prefetch_l2_slice(const void* ptr, size_t bytes, int tid, int nthreads, int blk, int nblks) {
+    const size_t cap = bytes < (4ull << 20) ? bytes : (4ull << 20);
+    const size_t stride = (size_t) nblks * (size_t) nthreads * 128;
+    const uint8_t* p = static_cast<const uint8_t*>(ptr);
+    for (size_t off = ((size_t) blk * (size_t) nthreads + (size_t) tid) * 128; off < cap; off += stride)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + off));
+}
+
 // Thread 0 of each block: our pushes are out, the peer's are in (the multi-block form: the last block to arrive publishes
 // the epoch; over the host link the others wait for its local broadcast before they read the mapped inbox).
 template <bool kMulti>
 __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_epoch, uint64_t* peer_sig,
                                                     uint32_t* arrive_cnt) {
-    __threadfence_system();
     if constexpr (!kMulti) {
         st_release_sys_u64(peer_sig, ep);
         return 1u;
     } else {
+        __threadfence_system();
         const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
         if (arrived == (uint32_t) gridDim.x) {
             *arrive_cnt = 0u;
@@ -262,7 +270,8 @@ template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
 tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
                          const float* norm, float eps, float* out, const unsigned long long* ring_tab,
-                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa) {
+                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa, const void* pf_ptr,
+                         size_t pf_bytes) {
     bk::pdl_wait();
     __shared__ uint64_t s_ep;
     __shared__ uint32_t s_host_ok;
@@ -302,6 +311,8 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     if (tid == 0)
         exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
+    else if (tid >= 32 && pf_ptr)
+        prefetch_l2_slice(pf_ptr, pf_bytes, tid - 32, kRowThreads - 32, blockIdx.x, gridDim.x);
     __syncthreads();
 
     float ss = 0.f;
@@ -493,6 +504,8 @@ struct TpStepArgs {
     float max_forget, eps;
     int width, reads;
     StreamRead read[2];
+    const void* pf_ptr;
+    size_t pf_bytes;
 };
 
 // 8 consecutive lanes hold 8 x 4 = 32 consecutive floats = 1 exact Q81 block.
@@ -565,6 +578,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     }
 
     if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    else if (tid >= 32 && a.pf_ptr) prefetch_l2_slice(a.pf_ptr, a.pf_bytes, tid - 32, blockDim.x - 32, blockIdx.x, gridDim.x);
     __syncthreads();
 
     u = pair_sum(sa.rank, u, ld_cg_v4_f32(my_v + tid));
@@ -770,7 +784,8 @@ void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const
 void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
                                     int rows, int k, int width, const float* norm, float eps, float* out,
                                     const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
-                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream) {
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream,
+                                    const void* pf_ptr, size_t pf_bytes) {
     if (rows <= 0 || width <= 0) return;
     if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
     need_sync(sync, "tp_latent_merge_allreduce_norm");
@@ -789,29 +804,18 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     }
     const SyncArgs sa = sync_args(sync);
     const bool merge = bell != nullptr && ring_tab != nullptr && host_rows != nullptr && seq != nullptr;
+    auto launch = [&](auto fn, const unsigned long long* rt, const float* hr, MoeBell* bl, const uint32_t* sq) {
+        bk::launch_pdl(fn, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask, k, width, norm, eps, out, rt, hr,
+                       bl, sq, sa, pf_ptr, pf_bytes);
+    };
     if (merge) {
-        if (rows == 1)
-            bk::launch_pdl(tp_latent_ar_norm_kernel<false, true, true>, dim3(1), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
-        else if (sync.link == TpLink::P2P)
-            bk::launch_pdl(tp_latent_ar_norm_kernel<true, true, true>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
-        else
-            bk::launch_pdl(tp_latent_ar_norm_kernel<true, false, true>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sa);
+        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, true>, ring_tab, host_rows, bell, seq);
+        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, true>, ring_tab, host_rows, bell, seq);
+        else launch(tp_latent_ar_norm_kernel<true, false, true>, ring_tab, host_rows, bell, seq);
     } else {
-        if (rows == 1)
-            bk::launch_pdl(tp_latent_ar_norm_kernel<false, true, false>, dim3(1), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
-                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
-        else if (sync.link == TpLink::P2P)
-            bk::launch_pdl(tp_latent_ar_norm_kernel<true, true, false>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
-                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
-        else
-            bk::launch_pdl(tp_latent_ar_norm_kernel<true, false, false>, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids,
-                           own_mask, k, width, norm, eps, out, (const unsigned long long*) nullptr,
-                           (const float*) nullptr, (MoeBell*) nullptr, (const uint32_t*) nullptr, sa);
+        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, false>, nullptr, nullptr, nullptr, nullptr);
+        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, false>, nullptr, nullptr, nullptr, nullptr);
+        else launch(tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
     }
     check("tp_latent_merge_allreduce_norm");
 }
@@ -840,7 +844,8 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                       int width, const basalt::kernels::TpSync& sync, void* stream) {
+                       int width, const basalt::kernels::TpSync& sync, void* stream, const void* pf_ptr,
+                       size_t pf_bytes) {
     if (rows <= 0 || width <= 0) return;
     if (n_reads < 0 || n_reads > 2 || !write || !retain || !update)
         throw std::runtime_error("mistral5 tp_ar_stream_step: bad arguments");
@@ -861,7 +866,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
-    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
+    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}, pf_ptr, pf_bytes};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     const SyncArgs sa = sync_args(sync);
     const unsigned threads = (unsigned) (width >> 2);

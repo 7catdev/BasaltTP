@@ -1,14 +1,8 @@
-// src/models/mistral5/tp_experts.cpp - Mistral 5 TP=2 dual-GPU routed-expert store (see tp_experts.hpp).
-//
-// One authoritative placement, owner[l * NE + e] in {0 (rank 0's card), 1 (rank 1's card), 2 (the RAM tier, computed by
-// rank 0's CPU pool)} with slot[] the slot in that card's cache, generates every table at once (place): the two moe_plan
-// tables, rank 0's ring table, the two ranks' latent masks and the doorbell thread's snapshot, so both ranks always see
-// one disjoint partition of every layer's experts. The placement only moves between windows' launches (issue_copies,
-// lend, reclaim) and the tables follow it at the next begin_window / prompt_begin, after the copies it queued landed.
-//
-// Every CUDA call on dev1 runs on the TpWorker thread (worker.run / run_pair); dev0's on the caller's.
+// One authoritative placement owner[l*NE+e] in {0(R0), 1(R1), 2(CPU)} generates all tables (moe_plan, ring, masks,
+// doorbell snapshot). Dev1 CUDA calls run on TpWorker; dev0's on caller.
 #include "models/mistral5/tp_experts.hpp"
 
+#include "models/mistral5/tp_experts_sparse.hpp"
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/expert_cache.hpp"
@@ -59,20 +53,20 @@ bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (err.empty()) err = std::string("mistral5 TP=2 experts: ") + what + ": " + cudaGetErrorString(e);
     return false;
 }
-
-bool refuse(std::string& err, const std::string& why) {
-    err = "mistral5 TP=2 experts: " + why;
-    return false;
-}
-
+bool refuse(std::string& err, const std::string& why) { err = "mistral5 TP=2 experts: " + why; return false; }
 cudaError_t record(cudaEvent_t ev, cudaStream_t st) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(st, &cs);   // a captured window records the event as its own node
+    cudaStreamIsCapturing(st, &cs);
     return cudaEventRecordWithFlags(ev, st, cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
 }
-
-// the snake: hotness ranks 0, 3, 4, 7, ... prefer rank 1's card, 1, 2, 5, 6, ... rank 0's (rank 0 also serves the RAM tail)
-int snake(int rr) { return (rr % 4 == 0 || rr % 4 == 3) ? 1 : 0; }
+// Asymmetric 9/16 (56.25%) hotness skew toward GPU 1: GPU 0 also serves CPU doorbell, logits gather, sampling, and
+// host sync (+210-237 us/cycle measured on symmetric 50/50). Set BASALT_M5_TP_SYM_SNAKE=1 for symmetric A/B.
+int snake(int rr) {
+    static const bool sym = [] { const char* e = std::getenv("BASALT_M5_TP_SYM_SNAKE"); return e && e[0] == '1'; }();
+    if (sym) return (rr % 4 == 0 || rr % 4 == 3) ? 1 : 0;
+    static constexpr uint16_t kMask = 0x55ADu;   // 9 bits set -> GPU 1 at {0,2,3,5,7,8,10,12,14}, GPU 0 at {1,4,6,9,11,13,15}
+    return (kMask >> (rr & 15)) & 1;
+}
 }  // namespace
 
 struct TpExpertStore::Impl {
@@ -126,8 +120,12 @@ struct TpExpertStore::Impl {
     uint8_t* acts = nullptr;
     size_t act_stride = 0;
     std::vector<uint8_t> quant;
+    std::vector<int32_t> ids_snap;
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
+    bool sparse_down_on = false;
+    uint8_t* unperm_scr[2] = {};
+    size_t down_off = 0, down_bytes = 0;
     std::unique_ptr<cpu::ExpertPool> pool;
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
@@ -150,8 +148,9 @@ struct TpExpertStore::Impl {
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
-            for (void* d : {(void*) d_tab[r], (void*) d_mask[r], r == 0 ? (void*) d_ring : nullptr,
-                            r == 0 ? (void*) d_log : nullptr, r == 0 ? (void*) seq : nullptr})
+            for (void* d : {(void*) d_tab[r], (void*) d_mask[r], (void*) unperm_scr[r],
+                            r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
+                            r == 0 ? (void*) seq : nullptr})
                 if (d) cudaFree(d);
             cache[r].close();
         }
@@ -180,19 +179,9 @@ struct TpExpertStore::Impl {
         basalt::log::error("basalt mistral5", "TP=2 experts: %s", why.c_str());
         if (bell) std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
-
     uint64_t all_layers_mask() const { return NL < 64 ? ((1ull << NL) - 1ull) : ~0ull; }
-
-    void assign(int l, int e, int r, int32_t s) {
-        const size_t idx = (size_t) l * NE + e;
-        owner[idx] = (uint8_t) r; slot[idx] = s; slot_exp[r][(size_t) s] = e; dirty_mask |= (1ull << l); ++gen;
-    }
-
-    void evict(int l, int e) {
-        const size_t idx = (size_t) l * NE + e;
-        if (owner[idx] == kCpu) return;
-        slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; dirty_mask |= (1ull << l); ++gen;
-    }
+    void assign(int l, int e, int r, int32_t s) { const size_t idx = (size_t) l * NE + e; owner[idx] = (uint8_t) r; slot[idx] = s; slot_exp[r][(size_t) s] = e; dirty_mask |= (1ull << l); ++gen; }
+    void evict(int l, int e) { const size_t idx = (size_t) l * NE + e; if (owner[idx] == kCpu) return; slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; dirty_mask |= (1ull << l); ++gen; }
 
     // Incremental per-layer table rebuild (only layers in `mask`).
     void place(TpWorker& worker, uint64_t mask) {
@@ -299,7 +288,11 @@ struct TpExpertStore::Impl {
             for (const Copy& c : pending[r]) {
                 cudaError_t ce = c.layer != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) c.layer], 0) : cudaSuccess;
                 last = c.layer;
-                if (ce == cudaSuccess) ce = cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                if (ce == cudaSuccess)
+                    ce = sparse_down_on
+                             ? tp_ex_sparse::copy_and_unpermute_one(cache[r].device_slot(c.slot), c.blob, down_off,
+                                                                    down_bytes, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r])
+                             : cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
                 if (ce != cudaSuccess) return fail(std::string("promotion copy: ") + cudaGetErrorString(ce));
             }
             if (const cudaError_t ce = cudaEventRecord(copy_done_ev[r], copy_st[r]); ce != cudaSuccess)
@@ -423,11 +416,14 @@ struct TpExpertStore::Impl {
 
     void run(int layer, int rows) {
         const size_t base = (size_t) layer * NE;
+        const int n_pairs = rows * k;
+        for (int p = 0; p < n_pairs; ++p)
+            ids_snap[(size_t) p] = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
-        for (int p = 0; p < rows * k; ++p) {
-            const int e = ids_m[p], r = p / k;
+        for (int p = 0; p < n_pairs; ++p) {
+            const int e = ids_snap[(size_t) p], r = p / k;
             if (e < 0 || e >= NE || on_gpu[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
@@ -469,32 +465,20 @@ struct TpExpertStore::Impl {
             if (now - busy < kSpin) continue;
             std::unique_lock<std::mutex> lk(nap_mu);
             napping.store(true, std::memory_order_seq_cst);
-            nap_cv.wait_for(lk, kNap, [&] {
-                return wakes.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_relaxed) ||
-                       ring.load(std::memory_order_acquire) != 0;
-            });
+            nap_cv.wait_for(lk, kNap, [&] { return wakes.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_relaxed) || ring.load(std::memory_order_acquire) != 0; });
             napping.store(false, std::memory_order_relaxed);
         }
     }
 
     void wake() {
         wakes.fetch_add(1, std::memory_order_seq_cst);
-        if (napping.load(std::memory_order_seq_cst)) {
-            std::lock_guard<std::mutex> lk(nap_mu);
-            nap_cv.notify_one();
-        }
+        if (napping.load(std::memory_order_seq_cst)) { std::lock_guard<std::mutex> lk(nap_mu); nap_cv.notify_one(); }
     }
-
-    // ---- sizing -------------------------------------------------------------------------------------------------------
 
     bool free_bytes(TpWorker& worker, uint64_t out[2]) {
         bool ok = true;
         for (int r = 0; r < 2; ++r)
-            on_rank(r, worker, [&] {
-                size_t f = 0, t = 0;
-                ok = core::gpu_mem_info(&f, &t) == cudaSuccess && ok;
-                out[r] = f;
-            });
+            on_rank(r, worker, [&] { size_t f = 0, t = 0; ok = core::gpu_mem_info(&f, &t) == cudaSuccess && ok; out[r] = f; });
         return ok;
     }
 
@@ -657,14 +641,24 @@ struct TpExpertStore::Impl {
                     dsts.push_back(cache[r].device_slot(s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l)), ++batched;
                 else if (!(ok[r] = cache[r].fill_slot_queued(s, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
             }
+            std::vector<void*> unp;
             if (!dsts.empty()) {
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
+                if (ok[r] && sparse_down_on)
+                    ok[r] = cuda_ok(tp_ex_sparse::unpermute_slots_inplace(dsts, down_off, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r]), "fill unpermute", e[r]);
                 if (ok[r]) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
                 if (ok[r]) cache[r].note_filled(batched);
             }
             if (ok[r]) ok[r] = cache[r].sync_queued(e[r]);
+            if (ok[r] && sparse_down_on) {
+                for (const int32_t s : slots[r])
+                    if (slot_exp[r][(size_t) s] >= 0 && !pinned[(size_t) slot_layer[r][(size_t) s]]) unp.push_back(cache[r].device_slot(s));
+                if (!unp.empty())
+                    ok[r] = cuda_ok(tp_ex_sparse::unpermute_slots_inplace(unp, down_off, unperm_scr[r], width, cfg.n_ff_exp, copy_st[r]), "fill unpermute", e[r]) &&
+                            cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill unpermute sync", e[r]);
+            }
         };
         worker.run_pair([&] { const core::OnDevice on(dev[0]); go(0); }, [&] { go(1); });
         for (int r = 0; r < 2; ++r) if (!ok[r]) return refuse(err, "filling GPU " + std::to_string(dev[r]) + ": " + e[r]);
@@ -777,6 +771,7 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
     for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
     p.quant.assign((size_t) p.rows_cap, 0);
+    p.ids_snap.assign((size_t) p.pairs, -1);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) p.NE, -1);
     return p.size_caches(worker, err);
@@ -796,7 +791,6 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
     if (!p.alloc_tables(worker, err)) return false;
-    // the seeding: each layer's ranking snakes over the cards until both cards' slots are full; the rest stays in RAM
     std::vector<int32_t> filled[2];
     for (int l = 0; l < p.NL; ++l) {
         size_t used[2] = {0, 0};
@@ -804,12 +798,14 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
             for (const int r : {snake(rr), 1 - snake(rr)}) {
                 const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
                 if (used[r] >= ls.size()) continue;
-                p.assign(l, p.ranked(l, rr), r, ls[used[r]]);
-                filled[r].push_back(ls[used[r]++]);
-                break;
+                p.assign(l, p.ranked(l, rr), r, ls[used[r]]); filled[r].push_back(ls[used[r]++]); break;
             }
     }
     if (!p.fill(worker, filled, err)) return false;
+    std::vector<uint64_t> bbs((size_t) p.NL);
+    for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
+    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.dev[0], p.dev[1], p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs,
+                                                        p.ram, p.fmt, worker, p.unperm_scr, p.down_off, p.down_bytes);
     const uint64_t all = p.all_layers_mask();
     p.place(worker, all);
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
@@ -972,6 +968,8 @@ void TpExpertStore::grow(TpWorker& worker) {
         if (std::string err; !reclaim(worker, err, true)) basalt::log::error("basalt mistral5", "TP=2 experts: %s", err.c_str());
 }
 uint64_t TpExpertStore::generation() const { return impl_->gen; }
+bool TpExpertStore::sparse_down() const { return impl_->sparse_down_on; }
+size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }

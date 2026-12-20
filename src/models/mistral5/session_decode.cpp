@@ -42,7 +42,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                    (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
                     r.sampling->penalty_present == 0.0f))));
             const int keep_mode = want_greedy_only ? 1 : 0;
-            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err))
+            const bool exact_logits = (last && r.logits != nullptr);
+            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = head;

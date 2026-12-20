@@ -28,12 +28,14 @@ struct TpPrompt {
     int max_chunk_override = 0; // BASALT_M5_TP_PF_CHUNK override; 0 = auto (kTpMaxChunk = 16384)
     bool f32_ag = false;        // BASALT_M5_TP_PF_F32=1 enables FP32 AG for E=3072 & w.lat
     bool fp8_ag = false;        // Default true on P2P; BASALT_M5_TP_PF_BF16=1 or BASALT_M5_TP_PF_FP8=0 forces BF16
+    bool gdp_overlap = true;    // #3388 side-stream expert_products beside gdp_scan_prompt_tp2
     bool hold[2] = {false, false};
 };
 
 bool PromptPath::init_tp2(std::string& err) {
     tp_ = new TpPrompt();
     tp_->fp8_ag = (m_.tp_link() == bk::TpLink::P2P);
+    if (const char* env = std::getenv("BASALT_M5_TP_NO_PF_OVERLAP"); env && env[0] == '1') tp_->gdp_overlap = false;
     if (const char* env = std::getenv("BASALT_M5_TP_PF_F32"); env && env[0] == '1') {
         tp_->f32_ag = true;
         tp_->fp8_ag = false;
@@ -50,11 +52,13 @@ bool PromptPath::init_tp2(std::string& err) {
     auto init_rank = [&](TpRankPf& p, std::string& er) -> bool {
         int prio_lo = 0, prio_hi = 0;
         cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-        if (cudaStreamCreateWithPriority(&p.copy, cudaStreamNonBlocking, prio_lo) != cudaSuccess) {
-            er = "cannot create TP=2 prompt copy stream";
+        if (cudaStreamCreateWithPriority(&p.copy, cudaStreamNonBlocking, prio_lo) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&p.moe_st, cudaStreamNonBlocking) != cudaSuccess) {
+            er = "cannot create TP=2 prompt streams";
             return false;
         }
-        for (cudaEvent_t* e : {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged})
+        for (cudaEvent_t* e :
+             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
                 er = "cannot create TP=2 prompt events";
                 return false;
@@ -93,13 +97,17 @@ void PromptPath::destroy_tp2() {
     (void) end_tp2(ignored);
     auto destroy_rank = [](TpRankPf& p) {
         if (p.copy) cudaStreamSynchronize(p.copy);
+        if (p.moe_st) cudaStreamSynchronize(p.moe_st);
         free_rank_pf(p);
-        for (cudaEvent_t e : {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged})
+        for (cudaEvent_t e :
+             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done})
             if (e) cudaEventDestroy(e);
         if (p.blas) cublasDestroy((cublasHandle_t) p.blas);
         if (p.copy) cudaStreamDestroy(p.copy);
+        if (p.moe_st) cudaStreamDestroy(p.moe_st);
         p.blas = nullptr;
         p.copy = nullptr;
+        p.moe_st = nullptr;
     };
     if (m_.tp_worker().active()) {
         m_.tp_worker().run_pair([&] { destroy_rank(tp_->rk[0]); }, [&] { destroy_rank(tp_->rk[1]); });
@@ -388,6 +396,7 @@ bool PromptPath::end_tp2(std::string& err) {
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
+        if (tp_->rk[r].moe_st) cudaStreamSynchronize(tp_->rk[r].moe_st);
         if (tp_->rk[r].copy) cudaStreamSynchronize(tp_->rk[r].copy);
         free_rank_pf(tp_->rk[r]);
     };
@@ -576,10 +585,19 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 bk::TpSlicedF32 lat_sl{};
                 bk::TpSlicedBf16 lat_sl_bf16{};
                 const bool has_moe = b.moe.layer >= 0;
+                const bool defer_gdp_moe = has_moe && b.b.kind == Kind::Gdp && tp_->gdp_overlap;
                 // Keep the tiny [rows, 768] latent AR in BF16 (100% hidden behind GDP/SDSA, zero speed cost, much higher
                 // accuracy before lat_norm + lat_up); use FP8 only on the 4x wider [rows, 3072] residual ARs.
                 const bool lat_bf16 = has_moe && !f32_ag && bk::tp_sliced_bf16_fits(sync, nr, LT);
                 bool xa_bf16_ready = false;
+                auto start_lat_ar = [&](const float* ex_src) {
+                    auto sum_lat = [&](int r0, int sn) {
+                        latent_peer_sum(ex_src + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
+                                        p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
+                    };
+                    if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
+                    else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
+                };
                 if (has_moe) {
                     const int l = b.moe.layer;
                     if (!routed_already) {
@@ -593,20 +611,17 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
                     }
                     mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
-                    if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
-                    expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
-                                    reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
-                                    p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st);
-                    if (p.staging && !hold_stage) {
-                        cudaEventRecord(p.done[l & 1], st);
-                        if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
+                    if (!defer_gdp_moe) {
+                        if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
+                        expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
+                                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
+                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st);
+                        if (p.staging && !hold_stage) {
+                            cudaEventRecord(p.done[l & 1], st);
+                            if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
+                        }
+                        start_lat_ar(w.ex_rows);
                     }
-                    auto sum_lat = [&](int r0, int sn) {
-                        latent_peer_sum(w.ex_rows + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
-                                        p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
-                    };
-                    if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
-                    else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
                 } else {
                     xa_bf16_ready = read_only({b.attn.read, b.attn_norm, w.xa, nullptr, p.xb}, {}, 1);
                 }
@@ -667,8 +682,31 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     gdp_conv_prep(w.proj, P, b.gdp.conv, cst, nr, gs, w.conv, nullptr, w.ab, lab, b.gdp.a_log, b.gdp.dt_bias, st);
                     gdp_conv_commit(w.proj, P, 0, cst, 1, nr, gs, st);
                     gdp_gram(w.conv, w.ab, lab, nr, gs, st);
-                    gdp_scan_prompt_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
-                    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
+                    if (defer_gdp_moe) {
+                        const int l = b.moe.layer;
+                        // #3388: fork routed experts onto p.moe_st beside the 48-CTA gdp_scan_prompt_tp2.
+                        // dead_pool buffers (xr, xa, upd, routed, latn, xq, xb) are all dead here.
+                        cudaEventRecord(p.fork_ev, st);
+                        cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
+                        if (p.staging) cudaStreamWaitEvent(p.moe_st, p.copied[l & 1], 0);
+                        ExpertBufs eb_gdp = p.eb;
+                        eb_gdp.xq_h = p.gdp_xq_h;
+                        expert_products(g, eb_gdp, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
+                                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
+                                        p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, p.gdp_ex_rows, p.moe_st);
+                        if (p.staging && !hold_stage) {
+                            cudaEventRecord(p.done[l & 1], p.moe_st);
+                            if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
+                        }
+                        cudaEventRecord(p.moe_done, p.moe_st);
+                        gdp_scan_prompt_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
+                        cudaStreamWaitEvent(st, p.moe_done, 0);
+                        start_lat_ar(p.gdp_ex_rows);
+                        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
+                    } else {
+                        gdp_scan_prompt_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st);
+                        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, eps, nr, gs, w.gn, nullptr, st);
+                    }
                     finish_lat();
                     const int64_t out_k = b.gdp.out.K;
                     attn_did_sl = sliced_ar_step(
@@ -691,13 +729,17 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
                     const float scale = 1.0f / std::sqrt((float) g.head_dim);
                     const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-                    for (int r0 = 0; r0 < nr; r0 += pass) {
-                        const int nn = std::min(pass, nr - r0);
-                        idx_scores(w.qf + (size_t) r0 * H * g.idx_dim, w.qw + (size_t) r0 * H, pos + r0, nn, H, g.top_k, sc,
-                                   kb, w.scores, kb, st);
-                        idx_topk(w.scores, kb, pos + r0, nn, g.top_k, kb, w.sel, w.top_scr, st);
-                        sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, nn, g.n_head, g.top_k, scale, sc,
-                                         w.att + (size_t) r0 * qd, st);
+                    for (int g0 = 0; g0 < nr; g0 += w.pass) {
+                        const int gn = std::min(w.pass, nr - g0);
+                        for (int o = 0; o < gn; o += pass) {
+                            const int nn = std::min(pass, gn - o);
+                            idx_scores(w.qf + (size_t) (g0 + o) * H * g.idx_dim, w.qw + (size_t) (g0 + o) * H,
+                                       pos + g0 + o, nn, H, g.top_k, sc, kb, w.scores, kb, st);
+                            idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
+                                     w.top_scr, st);
+                        }
+                        sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale,
+                                         sc, w.att + (size_t) g0 * qd, st);
                     }
                     finish_lat();
                     attn_did_sl = sliced_ar_step(

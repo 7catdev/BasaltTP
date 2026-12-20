@@ -269,8 +269,10 @@ private:
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
-    bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err);
-    void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
+                     bool exact_logits = false);
+    void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
+                  bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, bool keys_only, bool xq = false);
@@ -297,7 +299,9 @@ private:
     float* r1_logits_dev0_ = nullptr;
     float* r1_logits_dev1_ = nullptr;
     bool head_full_ = true;                  // Audit H4: false after keep_d=1 until lazily re-gathered
+    bool head_exact_ = true;                 // false when mx_vhead ran (lazy exact mmvq on copy_logits/logprobs/resample)
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
+    void* vhead_scr_[2] = {};                // zeroed once per rank for mx_vhead (#3508)
     bool tp_warmed_1_ = false;               // 1-row TP=2 kernel variants loaded
     bool tp_warmed_multi_ = false;           // multi-row TP=2 kernel variants loaded
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools

@@ -11,6 +11,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
@@ -721,6 +722,24 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("TP=2 sharded draft head 2-bit screen out of VRAM");
     }
 
+    // #3508 sharded 50/50 2-bit verify-head proxy (120 MiB/card; disable via BASALT_M5_TP_NO_VHEAD=1 for A/B).
+    const bool want_vhead =
+        (!std::getenv("BASALT_M5_TP_NO_VHEAD") || std::getenv("BASALT_M5_TP_NO_VHEAD")[0] != '1') &&
+        bk::mx_vhead_supported((int) E, (int) head_[0].rows, kRows);
+    if (want_vhead) {
+        const size_t vb0 = bk::mx_vproxy_bytes((int) E, head_[0].rows);
+        const size_t vb1 = bk::mx_vproxy_bytes((int) E, head_[1].rows);
+        vproxy_[0] = static_cast<uint8_t*>(device_buf(vb0, 0));
+        vproxy_[1] = static_cast<uint8_t*>(device_buf(vb1, 1));
+        if (!vproxy_[0] || !vproxy_[1]) {
+            vproxy_[0] = vproxy_[1] = nullptr;
+            basalt::log::warn("basalt mistral5", "TP=2 mx_vhead proxy skipped (insufficient VRAM)");
+        } else {
+            basalt::log::info("basalt mistral5", "TP=2 sharded mx_vhead proxy: %.0f + %.0f MiB across GPU %d/%d",
+                              (double) vb0 / 1048576.0, (double) vb1 / 1048576.0, device_, dev1_);
+        }
+    }
+
     // Queue all K-split host reads now that kshard_stage_ has its final stable address.
     if (!kreads.empty()) {
         reads.planned_ram_bytes += kshard_stage_.size();
@@ -765,8 +784,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t logits_r1 = (uint64_t) kRows * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, want, /*need_lp=*/true, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, want, /*need_lp=*/false, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + kModuleRoom;
+    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
+    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -911,6 +931,13 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
                 p1 = cudaDeviceSynchronize() == cudaSuccess;
             });
         if (!p0 || !p1) return {model::Status::Error, "mistral5: TP=2 sharded draft head 2-bit screen pack failed"};
+    }
+    if (vproxy_[0] && vproxy_[1]) {
+        bool p0 = false, p1 = false;
+        tp_worker_->run_pair(
+            [&] { bk::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr); p0 = cudaDeviceSynchronize() == cudaSuccess; },
+            [&] { bk::mx_vproxy_pack(head_[1].w, (int) pack_.geo.n_embd, head_[1].rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
+        if (!p0 || !p1) return {model::Status::Error, "mistral5: TP=2 sharded mx_vhead proxy pack failed"};
     }
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};

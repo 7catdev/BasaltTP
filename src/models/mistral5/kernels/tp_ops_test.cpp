@@ -94,6 +94,7 @@ struct DBuf {
     void up(const std::vector<T>& v) {
         CK(cudaSetDevice(dev));
         CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(0));
     }
     std::vector<T> down(size_t count = 0) const {
         std::vector<T> v(count ? count : n);

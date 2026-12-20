@@ -274,6 +274,7 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
         const float* bptr = stage + (size_t) sl * StageFloats;
 #pragma unroll 8
         for (int b = 0; b < kScanBatchRows; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + sl);
     }
@@ -283,6 +284,7 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
         const int r0 = full_b * kScanBatchRows;
         const float* bptr = stage + (size_t) sl * StageFloats;
         for (int b = 0; b < rows - r0; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + sl);
     }
@@ -394,6 +396,109 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
             if (rd.out) rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
             if (rd.out_bf16) rd.out_bf16[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
+        }
+    }
+}
+
+// Vectorized 4-wide (float4 / uint32_t FP8x4) stream_step_fp8_halves fast path for prefill (out_q == nullptr,
+// width <= 4096, width % 64 == 0): 1 thread per 4 elements (768 threads for W=3072), 1 __syncthreads(), 128-bit R/W.
+__global__ void __launch_bounds__(1024) step_fp8_rows_v4_kernel(const Fp8StepArgs a) {
+    __shared__ float2 part[32];
+    __shared__ float2 tot;
+    bk::pdl_wait();
+    const int r = blockIdx.x, W = a.width, nv = W >> 2;
+    const int tid = threadIdx.x;
+    const int i = tid << 2, h = W >> 1, hs = h >> 5;
+    float4* x = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
+    float wr[kStreams], ret[kStreams];
+    if (a.write) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            wr[s] = 2.0f * sigmoidf(a.write[s]);
+            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+        }
+    }
+    float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (a.write) {
+        const bool is_lo = (i < h);
+        const int li = is_lo ? i : (i - h);
+        const uint8_t* cp = is_lo ? (a.lo_codes + (size_t) r * h + li) : (a.hi_codes + (size_t) r * h + li);
+        const uint8_t sb =
+            is_lo ? a.lo_scales[(size_t) r * hs + (li >> 5)] : a.hi_scales[(size_t) r * hs + (li >> 5)];
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(cp);
+        u = fp8x4_to_f32x4(packed, ue8m0_to_f32(sb));
+    }
+    float4 xv[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float4 v = x[(size_t) s * nv + tid];
+        if (a.write) {
+            v.x = v.x * ret[s] + u.x * wr[s];
+            v.y = v.y * ret[s] + u.y * wr[s];
+            v.z = v.z * ret[s] + u.z * wr[s];
+            v.w = v.w * ret[s] + u.w * wr[s];
+            x[(size_t) s * nv + tid] = v;
+        }
+        xv[s] = v;
+    }
+    bk::pdl_launch_dependents();
+    if (a.reads == 0) return;
+    float f[2][kStreams];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+    float4 ov[2];
+    float ss[2] = {0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j < a.reads) {
+            float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                t.x += f[j][s] * xv[s].x;
+                t.y += f[j][s] * xv[s].y;
+                t.z += f[j][s] * xv[s].z;
+                t.w += f[j][s] * xv[s].w;
+            }
+            ov[j] = t;
+            ss[j] = t.x * t.x + t.y * t.y + t.z * t.z + t.w * t.w;
+        } else {
+            ov[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
+        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+    }
+    if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
+    __syncthreads();
+    if (tid == 0) {
+        float2 t = make_float2(0.f, 0.f);
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) t.x += part[w].x, t.y += part[w].y;
+        tot = t;
+    }
+    __syncthreads();
+    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+        const StreamRead& rd = a.read[j];
+        const float4 nrm = reinterpret_cast<const float4*>(rd.norm)[tid];
+        const float4 y = make_float4(ov[j].x * inv[j] * nrm.x, ov[j].y * inv[j] * nrm.y,
+                                     ov[j].z * inv[j] * nrm.z, ov[j].w * inv[j] * nrm.w);
+        if (rd.out) reinterpret_cast<float4*>(rd.out + (size_t) r * W)[tid] = y;
+        if (rd.out_bf16) {
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(y.x, y.y);
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(y.z, y.w);
+            ushort4 p4;
+            p4.x = __bfloat16_as_ushort(b0.x);
+            p4.y = __bfloat16_as_ushort(b0.y);
+            p4.z = __bfloat16_as_ushort(b1.x);
+            p4.w = __bfloat16_as_ushort(b1.y);
+            reinterpret_cast<ushort4*>(rd.out_bf16 + (size_t) r * W)[tid] = p4;
         }
     }
 }
@@ -522,9 +627,22 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
     }
     Fp8StepArgs a{streams, lo_codes, lo_scales, hi_codes, hi_scales, write, retain, max_forget, eps, width, n_reads,
                   {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    bk::launch_pdl(step_fp8_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kStepThreads), 0, (cudaStream_t) stream,
-                   a);
+    bool any_q = false;
+    for (int j = 0; j < n_reads; ++j) {
+        a.read[j] = reads[j];
+        any_q = any_q || (reads[j].out_q != nullptr);
+    }
+    static const bool use_v4 = [] {
+        const char* e = std::getenv("BASALT_M5_TP_FP8_SCALAR");
+        return !(e && e[0] == '1');
+    }();
+    if (use_v4 && !any_q && width <= 4096 && (width % 64) == 0 && (width / 4) % 32 == 0) {
+        bk::launch_pdl(step_fp8_rows_v4_kernel, dim3((unsigned) rows), dim3((unsigned) (width / 4)), 0,
+                       (cudaStream_t) stream, a);
+    } else {
+        bk::launch_pdl(step_fp8_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kStepThreads), 0,
+                       (cudaStream_t) stream, a);
+    }
     check("stream_step_fp8_halves");
 }
 

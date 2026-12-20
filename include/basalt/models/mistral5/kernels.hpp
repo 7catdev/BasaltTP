@@ -290,7 +290,8 @@ void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int3
 void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
                                     int rows, int k, int width, const float* norm, float eps, float* out,
                                     const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
-                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream);
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream,
+                                    const void* pf_ptr = nullptr, size_t pf_bytes = 0);
 
 /// Broadcasts a single device `int32_t` from Rank 0 (`*val`) to Rank 1 (`*val`) over `sync`'s 4-slot ring.
 /// Used to send Rank 0's `mx_screen_top1` draft pick to Rank 1 so Rank 1 needs no replicated draft head.
@@ -301,7 +302,8 @@ void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* s
 /// launch with zero intermediate `update` global round-trip and stream loads overlapped behind P2P flight time.
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                       int width, const basalt::kernels::TpSync& sync, void* stream);
+                       int width, const basalt::kernels::TpSync& sync, void* stream,
+                       const void* pf_ptr = nullptr, size_t pf_bytes = 0);
 
 /// Batched multi-layer DeltaProduct state settle scan: updates `state[l]` in place over `rows` recorded steps for all
 /// `n_layers` GDP layers in one launch (replaces the 32-launch loop in `settle_tp2` when drafts reject).

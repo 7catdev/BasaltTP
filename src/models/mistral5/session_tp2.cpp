@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -126,8 +127,13 @@ bool Session::init_tp2(std::string& err) {
                        tap_, h_last_, pick_, stage_ev_, err))
         return false;
     bool ok0 = true;
+    const size_t vhs = (m_.vproxy(0) && m_.vproxy(1)) ? bk::mx_vhead_scratch_bytes() : 0;
     logits_ = (float*) alloc((size_t) kRows * (size_t) g_.n_vocab * sizeof(float), ok0);
     keep_d_[0] = (int32_t*) alloc(sizeof(int32_t), ok0);
+    if (vhs > 0) {
+        vhead_scr_[0] = alloc(vhs, ok0);
+        ok0 = ok0 && cudaMemset(vhead_scr_[0], 0, vhs) == cudaSuccess;
+    }
     for (int s = 0; s < kStage; ++s)
         ok0 = ok0 && cudaEventCreateWithFlags(&mtp_io_ev_[0][s], cudaEventDisableTiming) == cudaSuccess;
     if (!ok0) { cudaGetLastError(); err = "out of VRAM for Rank 0 TP=2 logits"; return false; }
@@ -142,6 +148,10 @@ bool Session::init_tp2(std::string& err) {
         bool mem_ok = true;
         r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) kRows * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
         keep_d_[1] = (int32_t*) core::device_take(r1_.bufs, sizeof(int32_t), mem_ok);
+        if (vhs > 0) {
+            vhead_scr_[1] = core::device_take(r1_.bufs, vhs, mem_ok);
+            mem_ok = mem_ok && cudaMemset(vhead_scr_[1], 0, vhs) == cudaSuccess;
+        }
         for (int s = 0; s < kStage; ++s)
             mem_ok = mem_ok && cudaEventCreateWithFlags(&mtp_io_ev_[1][s], cudaEventDisableTiming) == cudaSuccess;
         if (!mem_ok) { cudaGetLastError(); e1 = "out of VRAM for Rank 1 TP=2 logits"; ok1 = false; }
@@ -555,7 +565,8 @@ void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, c
                               w.exq, w.ex_scr, w.ex_rows, st);
 }
 
-void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block,
+                       bool use_vhead) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const cudaStream_t side = rank == 0 ? side_ : r1_.side;
     const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev;
@@ -566,10 +577,26 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used, V = g_.n_vocab;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
+    static const bool l2_pf = [] {
+        const char* e = std::getenv("BASALT_M5_TP_L2_PF");
+        return e && e[0] == '1';
+    }();
 
     const auto& blocks = m_.blocks(rank);
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
+    auto next_pf = [&](size_t idx) -> std::pair<const void*, size_t> {
+        if (!l2_pf || (only_block >= 0 && idx >= end)) return {nullptr, 0};
+        if (idx >= blocks.size()) {
+            if (head <= 0) return {nullptr, 0};
+            return {(use_vhead && m_.vproxy(rank)) ? (const void*) m_.vproxy(rank) : (const void*) m_.head(rank).w,
+                    4ull << 20};
+        }
+        const BlockWeights& nb = blocks[idx];
+        if (nb.b.kind == Kind::Mlp) return {nb.up.w, 4ull << 20};
+        if (nb.b.kind == Kind::Gdp) return {nb.gdp.in.w, 4ull << 20};
+        return {nb.sdsa.qkv.w, 4ull << 20};
+    };
     auto block_reads = [&](size_t idx, StreamRead (&rd)[2]) -> int {
         if (only_block >= 0 && idx >= end) return 0;
         if (idx >= blocks.size()) {
@@ -600,8 +627,9 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::native_mxfp8_mmvq(b.down.w, w.xq, w.upd, (int) b.down.K, (int) b.down.rows, rows, st);
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
+            const auto [pfp, pfb] = next_pf(bi + 1);
             tp_ar_stream_step(w.streams, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows,
-                              E, sync, st);
+                              E, sync, st, pfp, pfb);
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -631,28 +659,32 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         if (b.moe.layer < 0) {
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
+            const auto [pfp, pfb] = next_pf(bi + 1);
             tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nrd, nn, eps, rows,
-                              E, sync, st);
+                              E, sync, st, pfp, pfb);
             continue;
         }
         const StreamRead ffn_rd{b.ffn.read, b.ffn_norm, w.xf, w.xq};
+        const size_t sh_pf_b = l2_pf ? (size_t) b.moe.sh_up.rows * (size_t) (b.moe.sh_up.K / 128) * 132 : 0;
         tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &ffn_rd, 1, eps, rows,
-                          E, sync, st);
+                          E, sync, st, l2_pf ? b.moe.sh_up.w : nullptr, sh_pf_b);
         shared_expert_tp2(rank, w, b.moe, w.xf, rows, w.upd, true);
         cudaStreamWaitEvent(st, join_ev, 0);
         // Fused CPU doorbell wait + host-row merge + latent combine + P2P all-reduce + RMSNorm -> w.latn [rows][LT]
         const auto db = (rank == 0 && tp_ex->off_card()) ? tp_ex->doorbell_r0() : TpExpertStore::DoorbellR0{};
+        const int half_lt = LT / 2;
+        const size_t lu_pf_b = l2_pf ? (size_t) E * (size_t) half_lt * 2 : 0;
         tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
                                        b.moe.lat_norm, eps, w.latn,
                                        db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows, db.bell,
-                                       db.seq, sync, st);
+                                       db.seq, sync, st, l2_pf ? b.moe.lat_up.w : nullptr, lu_pf_b);
         // K-split lat_up [E][LT/2] reading half of w.latn (stride LT), fused with sh_down + AR + next stream_step!
-        const int half_lt = LT / 2;
         bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, b.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
         StreamRead nrd[2];
         const int nn = block_reads(bi + 1, nrd);
+        const auto [pfp, pfb] = next_pf(bi + 1);
         tp_ar_stream_step(w.streams, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows, E,
-                          sync, st);
+                          sync, st, pfp, pfb);
     }
 
     if (only_block >= 0) return;
@@ -662,12 +694,20 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const float* hx = w.hn + (size_t) (rows - head) * E;
         const int r0 = (int) m_.head(0).rows;
         const int r1 = (int) m_.head(1).rows;
+        const bool run_vh = use_vhead && m_.vproxy(rank) && vhead_scr_[rank] &&
+                            bk::mx_vhead_supported(E, rank == 0 ? r0 : r1, head);
         bk::native_quantize_q8_1(hx, w.xq, E, head, st);
         if (rank == 0) {
-            bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
+            if (run_vh)
+                bk::mx_vhead(m_.vproxy(0), m_.head(0).w, w.xq, logits_, E, r0, head, vhead_scr_[0], st, nullptr, V);
+            else
+                bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
             bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st);
         } else {
-            bk::native_mxfp8_mmvq(m_.head(1).w, w.xq, r1_.logits, E, r1, head, st);
+            if (run_vh)
+                bk::mx_vhead(m_.vproxy(1), m_.head(1).w, w.xq, r1_.logits, E, r1, head, vhead_scr_[1], st, nullptr, 0);
+            else
+                bk::native_mxfp8_mmvq(m_.head(1).w, w.xq, r1_.logits, E, r1, head, st);
             float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (logits_ + r0) : r1_logits_dev1_;
             const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
             bk::tp_head_push(r1_.logits, peer_dst, keep_d_[1], head, r0, r1, ld_dst, sync, st);
@@ -675,7 +715,8 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     }
 }
 
-bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err) {
+bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
+                          bool exact_logits) {
     TpExpertStore* ex = m_.tp_experts();
     if (!ex->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
 
@@ -694,7 +735,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
 
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
-    const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
+                           vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head);
+    const uint64_t key =
+        ((uint64_t) keys << 16) | ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
     // Eagerly capture decode windows (head > 0) so struct/conv never run uncaptured when keys buckets advance;
     // keep one-shot direct skip only for prefill tail windows (head == 0) after lazy modules are warmed.
@@ -725,7 +769,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     const bk::PdlScope pdl(true, true);
                     if (!gr.begin(st, er)) return false;
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
-                    body_tp2(rank, w, rows, head, keys, true);
+                    body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                     return gr.end(st, er);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
@@ -776,7 +820,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
                 embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
-                body_tp2(rank, w, rows, head, keys, true);
+                body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
             }
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
@@ -798,6 +842,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     }
 
     head_full_ = (head == 0 || keep_mode == 0);
+    head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
@@ -805,14 +850,20 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     return !ex->failed(err);
 }
 
-// Audit H4: lazily re-gather Rank 1's half of logits_ after a greedy keep_d=1 fast-path window.
+// Audit H4 + #3508: lazily recompute exact full-vocab logits (if mx_vhead ran) or re-gather Rank 1's half (if keep_d=1).
 bool Session::ensure_full_logits_tp2(std::string& err) {
-    if (head_full_ || head_rows_ <= 0) return true;
-    const int r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
+    if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
+    const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
+    const bool recompute = !head_exact_;
+    const int row_off = std::max(0, win_rows_ - T);
     bool ok0 = false, ok1 = false;
     m_.tp_worker().run_pair(
         [&] {
             if (!m_.tp_gate().arrive(0)) return;
+            if (recompute) {
+                bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
+                bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
+            }
             bk::tp_wait_logits(m_.tp_dec(0), stream_);
             if (m_.tp_link() == bk::TpLink::Host)
                 cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
@@ -821,6 +872,10 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
         },
         [&] {
             if (!m_.tp_gate().arrive(1)) return;
+            if (recompute) {
+                bk::native_quantize_q8_1(r1_.tap + (size_t) row_off * E, r1_.w.xq, E, T, r1_.stream);
+                bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
+            }
             float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (logits_ + r0) : r1_logits_dev1_;
             bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, m_.tp_link() == bk::TpLink::P2P ? V : r1,
                                    m_.tp_dec(1), r1_.stream);
@@ -833,6 +888,7 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
         return false;
     }
     head_full_ = true;
+    head_exact_ = true;
     return true;
 }
 
