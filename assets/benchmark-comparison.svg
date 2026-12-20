@@ -7,7 +7,7 @@
 </defs>
 <rect width="920" height="686" rx="12" fill="#0d1117" stroke="#262d38" stroke-width="1"/>
 <text x="32" y="42" fill="#f0f3f6" font-size="24" font-weight="650" letter-spacing="-0.5">Mistral 5 Nano MXFP4 — Multi-GPU Scaling</text>
-<text x="32" y="66" fill="#7a8494" font-size="13.5" class="mono">--kv int8 --max-context 65536 --spec 8 --seed 1 (-r 2) · e48e585e0</text>
+<text x="32" y="66" fill="#7a8494" font-size="13.5" class="mono">--kv int8 --max-context 65536 --spec 8 --seed 1 (-r 2) · v0.1.1 (0bff0f016)</text>
 <rect x="32" y="82" width="12" height="12" rx="2.5" fill="#3b4350"/>
 <text x="52" y="93" fill="#a7b0be" font-size="13.5" font-weight="500">Peer offload</text>
 <rect x="178" y="82" width="12" height="12" rx="2.5" fill="#c9d1d9"/>
@@ -32,20 +32,20 @@
 <text x="214.0" y="260.3" text-anchor="middle" fill="#7a8494" font-size="13" font-weight="650" class="mono">10,047</text>
 <rect x="256.0" y="259.0" width="64.0" height="61.0" rx="3" fill="#c9d1d9"/>
 <text x="288.0" y="252.0" text-anchor="middle" fill="#a7b0be" font-size="13" font-weight="650" class="mono">11,620</text>
-<rect x="330.0" y="223.4" width="64.0" height="96.6" rx="3" fill="#e05a1e"/>
-<text x="362.0" y="216.4" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">18,409</text>
+<rect x="330.0" y="219.9" width="64.0" height="100.1" rx="3" fill="#e05a1e"/>
+<text x="362.0" y="212.9" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">19,071</text>
 <rect x="250.0" y="166.0" width="76" height="21" rx="4.5" fill="#26140c" stroke="#6e2e12" stroke-width="1"/>
-<text x="288.0" y="181.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+83.2%</text>
-<text x="288.0" y="343.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">pp16384 <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.83× vs peer</tspan></text>
+<text x="288.0" y="181.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+89.8%</text>
+<text x="288.0" y="343.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">pp16384 <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.90× vs peer</tspan></text>
 <rect x="562.0" y="268.1" width="64.0" height="51.9" rx="3" fill="#3b4350"/>
 <text x="594.0" y="261.1" text-anchor="middle" fill="#7a8494" font-size="13" font-weight="650" class="mono">9,884</text>
 <rect x="636.0" y="257.2" width="64.0" height="62.8" rx="3" fill="#c9d1d9"/>
 <text x="668.0" y="250.2" text-anchor="middle" fill="#a7b0be" font-size="13" font-weight="650" class="mono">11,956</text>
-<rect x="710.0" y="214.4" width="64.0" height="105.6" rx="3" fill="#e05a1e"/>
-<text x="742.0" y="207.4" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">20,112</text>
+<rect x="710.0" y="211.4" width="64.0" height="108.6" rx="3" fill="#e05a1e"/>
+<text x="742.0" y="204.4" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">20,677</text>
 <rect x="630.0" y="166.0" width="76" height="21" rx="4.5" fill="#26140c" stroke="#6e2e12" stroke-width="1"/>
-<text x="668.0" y="181.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+103.5%</text>
-<text x="668.0" y="343.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">pp65536 <tspan fill="#57606e" font-size="12.5" font-weight="500">· 2.03× vs peer</tspan></text>
+<text x="668.0" y="181.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+109.2%</text>
+<text x="668.0" y="343.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">pp65536 <tspan fill="#57606e" font-size="12.5" font-weight="500">· 2.09× vs peer</tspan></text>
 <rect x="32" y="388" width="856" height="258" rx="10" fill="#131820" stroke="#262d38" stroke-width="1"/>
 <text x="56" y="420" fill="#f0f3f6" font-size="16.5" font-weight="650">Decode</text>
 <text x="864" y="419" text-anchor="end" fill="#57606e" font-size="13" class="mono">tok/s</text>
@@ -64,28 +64,28 @@
 <text x="158.9" y="551.8" text-anchor="middle" fill="#7a8494" font-size="13" font-weight="650" class="mono">195</text>
 <rect x="196.8" y="542.0" width="55.7" height="54.0" rx="3" fill="#c9d1d9"/>
 <text x="224.7" y="535.0" text-anchor="middle" fill="#a7b0be" font-size="13" font-weight="650" class="mono">283</text>
-<rect x="262.5" y="534.5" width="55.7" height="61.5" rx="3" fill="#e05a1e"/>
-<text x="290.4" y="527.5" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">322</text>
+<rect x="262.5" y="530.2" width="55.7" height="65.8" rx="3" fill="#e05a1e"/>
+<text x="290.4" y="523.2" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">345</text>
 <rect x="186.7" y="442.0" width="76" height="21" rx="4.5" fill="#26140c" stroke="#6e2e12" stroke-width="1"/>
-<text x="224.7" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+65.3%</text>
-<text x="224.7" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg conv <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.65× vs peer</tspan></text>
+<text x="224.7" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+77.1%</text>
+<text x="224.7" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg conv <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.77× vs peer</tspan></text>
 <rect x="384.4" y="530.8" width="55.7" height="65.2" rx="3" fill="#3b4350"/>
 <text x="412.3" y="523.8" text-anchor="middle" fill="#7a8494" font-size="13" font-weight="650" class="mono">341</text>
 <rect x="450.1" y="510.7" width="55.7" height="85.3" rx="3" fill="#c9d1d9"/>
 <text x="478.0" y="503.7" text-anchor="middle" fill="#a7b0be" font-size="13" font-weight="650" class="mono">447</text>
-<rect x="515.9" y="490.0" width="55.7" height="106.0" rx="3" fill="#e05a1e"/>
-<text x="543.7" y="483.0" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">555</text>
+<rect x="515.9" y="484.0" width="55.7" height="112.0" rx="3" fill="#e05a1e"/>
+<text x="543.7" y="477.0" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">587</text>
 <rect x="440.0" y="442.0" width="76" height="21" rx="4.5" fill="#26140c" stroke="#6e2e12" stroke-width="1"/>
-<text x="478.0" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+62.6%</text>
-<text x="478.0" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg struct <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.63× vs peer</tspan></text>
+<text x="478.0" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+71.9%</text>
+<text x="478.0" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg struct <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.72× vs peer</tspan></text>
 <rect x="637.7" y="561.6" width="55.7" height="34.4" rx="3" fill="#3b4350"/>
 <text x="665.6" y="554.6" text-anchor="middle" fill="#7a8494" font-size="13" font-weight="650" class="mono">180</text>
 <rect x="703.5" y="544.8" width="55.7" height="51.2" rx="3" fill="#c9d1d9"/>
 <text x="731.3" y="537.8" text-anchor="middle" fill="#a7b0be" font-size="13" font-weight="650" class="mono">268</text>
-<rect x="769.2" y="535.1" width="55.7" height="60.9" rx="3" fill="#e05a1e"/>
-<text x="797.1" y="528.1" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">319</text>
+<rect x="769.2" y="531.3" width="55.7" height="64.7" rx="3" fill="#e05a1e"/>
+<text x="797.1" y="524.3" text-anchor="middle" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">339</text>
 <rect x="693.3" y="442.0" width="76" height="21" rx="4.5" fill="#26140c" stroke="#6e2e12" stroke-width="1"/>
-<text x="731.3" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+76.9%</text>
-<text x="731.3" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg prose <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.77× vs peer</tspan></text>
+<text x="731.3" y="457.0" text-anchor="middle" fill="#e05a1e" font-size="12" font-weight="650" class="mono">+88.0%</text>
+<text x="731.3" y="619.0" text-anchor="middle" fill="#f0f3f6" font-size="14.5" font-weight="650" class="mono">tg prose <tspan fill="#57606e" font-size="12.5" font-weight="500">· 1.88× vs peer</tspan></text>
 <text x="32" y="668" fill="#57606e" font-size="12" class="mono">Badges show gain vs peer offload on 2× RTX 5070 Ti + 9900X. 5090 ref from upstream docs.</text>
 </svg>
