@@ -513,11 +513,11 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8, 3>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16, 1>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (mid_16w && n_out == 3072 && n_in == 1536) {
-                // Three full iterations for the short output projection.
+            } else if (sms > 0 && blocks <= 3 * sms && n_out == 3072 && n_in == 1536) {
+                // Three full iterations at 40 regs/thread (3 blocks/SM on sm_120 -> 1 wave on 70 SMs).
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (mid_16w && n_out == 3072 && (n_in == 12288 || (n_in == 4096 && ncols <= 4))) {
-                // Spread longer rows over more blocks without changing which warps sum a row.
+            } else if (mid_16w && n_out == 3072 && (n_in == 12288 || ((n_in == 4096 || n_in == 6144) && ncols <= 4))) {
+                // Spread longer rows over more blocks (40 regs/thread, 3 blocks/SM) without changing which warps sum a row.
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8, 1>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w && n_in == 3072) {
@@ -525,22 +525,14 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (n_out == 3072 && n_in == 1536) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 1, 1536>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
                 launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
         } else if (ct == 2) {
             if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16, 1>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (mid_16w && n_out == 3072 && n_in == 1536) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 1, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (mid_16w && n_in == 3072) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 1, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
                 launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 1>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
-            } else if (n_out == 3072 && n_in == 1536) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 1, 1536>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
                 launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
