@@ -60,9 +60,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                 const size_t i = (size_t) r * width + c;
                 cuda::atomic_ref<float, cuda::thread_scope_system>(x_m[i]).store(x[i], cuda::memory_order_relaxed);
             }
-    __threadfence_system();
+    // One system fence, by thread 0 after the barrier: bar.sync orders every thread's payload stores before thread 0's
+    // fence at CTA scope, and fence.sc.sys is cumulative over what thread 0 has observed (the PTX model's causality
+    // order), so it covers the whole block's payload as 256 fences would.
     __syncthreads();
     if (threadIdx.x == 0) {
+        __threadfence_system();
         bk::doorbell_store_relaxed(&bell->ticket, ticket);
         cuda::atomic_thread_fence(cuda::memory_order_seq_cst, cuda::thread_scope_system);
         // A system-scope fence alone can leave earlier posted writes to ids_m/x_m behind ring on PCIe;
