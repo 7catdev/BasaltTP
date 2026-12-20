@@ -6,26 +6,26 @@
   </style>
 </defs>
 <rect width="1120" height="392" rx="12" fill="#0d1117" stroke="#262d38" stroke-width="1"/>
-<text x="36" y="42" fill="#f0f3f6" font-size="20" font-weight="600" letter-spacing="-0.4">Architecture — Tensor-Parallel Flow</text>
-<text x="36" y="63" fill="#7a8494" font-size="12" class="mono">50/50 dense shard · 56/44 disjoint MoE experts · overlapped P2P collectives · AVX-512 cold tier</text>
+<text x="36" y="42" fill="#f0f3f6" font-size="20" font-weight="600" letter-spacing="-0.4">How TP=2 Splits the Work</text>
+<text x="36" y="63" fill="#7a8494" font-size="12" class="mono">50/50 dense weights · 44/56 disjoint experts · overlapped P2P · AVX-512 cold tier</text>
 <rect x="36" y="86" width="386" height="198" rx="8" fill="#131820" stroke="#262d38" stroke-width="1"/>
 <text x="54" y="110" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">RANK 0 · PRIMARY</text>
 <text x="54" y="130" fill="#f0f3f6" font-size="14" font-weight="600">RTX 5070 Ti (16 GiB)</text>
 <line x1="36" y1="142" x2="422" y2="142" stroke="#262d38" stroke-width="1"/>
-<text x="54" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% shard + SP 3-stream res.</text>
+<text x="54" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% + seq-par 3-stream</text>
 <text x="54" y="185" fill="#7a8494" font-size="11.2" class="mono">MoE Experts: ~44% disjoint (col-major)</text>
 <text x="54" y="206" fill="#7a8494" font-size="11.2" class="mono">Prefill: TMA mx8_dense + TC SDSA + GDP</text>
 <text x="54" y="227" fill="#7a8494" font-size="11.2" class="mono">Sparse W_down: ReLU² ballot (2.25–2.73×)</text>
-<text x="54" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Draft: striped block-128 + DIV</text>
+<text x="54" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Draft: striped-128 + Draft-in-Verify</text>
 <rect x="698" y="86" width="386" height="198" rx="8" fill="#131820" stroke="#262d38" stroke-width="1"/>
 <text x="716" y="110" fill="#57606e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">RANK 1 · PEER</text>
 <text x="716" y="130" fill="#f0f3f6" font-size="14" font-weight="600">RTX 5070 Ti (16 GiB)</text>
 <line x1="698" y1="142" x2="1084" y2="142" stroke="#262d38" stroke-width="1"/>
-<text x="716" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% shard + SP 3-stream res.</text>
+<text x="716" y="164" fill="#a7b0be" font-size="11.2" class="mono">Dense MXFP8: 50% + seq-par 3-stream</text>
 <text x="716" y="185" fill="#7a8494" font-size="11.2" class="mono">MoE Experts: ~56% disjoint (snake skew)</text>
 <text x="716" y="206" fill="#7a8494" font-size="11.2" class="mono">Prefill: TMA mx8_dense + TC SDSA + GDP</text>
 <text x="716" y="227" fill="#7a8494" font-size="11.2" class="mono">Sparse W_down: ReLU² ballot (2.25–2.73×)</text>
-<text x="716" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Side: striped block-128 + cutoff</text>
+<text x="716" y="248" fill="#7a8494" font-size="11.2" class="mono">LM / Side: striped-128 + cutoff sync</text>
 <rect x="448" y="96" width="224" height="178" rx="8" fill="#131820" stroke="#6e2e12" stroke-width="1"/>
 <rect x="466" y="96" width="52" height="2" fill="#e05a1e"/>
 <text x="466" y="120" fill="#e05a1e" font-size="9.5" font-weight="600" letter-spacing="1.1" class="mono">PCIE 5.0 ×8 P2P</text>

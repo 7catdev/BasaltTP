@@ -1,143 +1,133 @@
-<div align="center">
-
-<img src="assets/basalttp-banner.svg" alt="BasaltTP — Multi-GPU Tensor Parallelism" width="100%" />
-
-**Tensor-Parallel Flow for Multi-GPU NVIDIA Blackwell Inference**
-
-*Fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (MIT License) — balanced multi-GPU tensor parallelism (currently 2-rank TP=2, scaling to N GPUs) delivering **+63% to +104% speedups** (`2.03×` prefill at 64K) over peer offload with **zero KLD loss**.*
-
-[![Upstream](https://img.shields.io/badge/upstream-jesdga95%2Fbasalt-262d38?style=flat-square&labelColor=0d1117)](https://github.com/jesdga95/basalt)
-[![License: MIT](https://img.shields.io/badge/license-MIT-262d38?style=flat-square&labelColor=0d1117)](LICENSE)
-[![Target](https://img.shields.io/badge/target-2%C3%97%20SM120-e05a1e?style=flat-square&labelColor=0d1117)](#hardware--reproducibility)
-[![pp65536](https://img.shields.io/badge/pp65536-20%2C112%20tok%2Fs-e05a1e?style=flat-square&labelColor=0d1117)](#same-hardware-scaling-mistral-5-nano-preview-mxfp4---kv-int8---max-context-65536---spec-8---seed-1)
-
-</div>
-
----
-
-> **Attribution:** BasaltTP is a multi-GPU tensor-parallel fork of [**`jesdga95/basalt`**](https://github.com/jesdga95/basalt) by Jesús Gulfo. All original work remains under the [MIT License](LICENSE). See [UPSTREAM_README.md](UPSTREAM_README.md) for the original Basalt overview.
-
-> **Verified Release (`e48e585e0`, Wave 5 Final):** Clean tree, zero temporary `getenv` knobs, zero dead ablation code, `0 CRITICAL` Opus 5.5 `xhigh` cross-lab audit, `13/13` parity, `4/4` long-context needle up to `58.7K` tokens, and full `-r 2` + official KLD suite verified below.
-
----
-
-## Why BasaltTP?
-
-Consumer multi-GPU setups (tested on **2× RTX 5070 Ti 16 GiB**) are commonly bottlenecked by peer-offload asymmetry (`87% / 14%` GPU utilization) and PCIe transfer overhead. BasaltTP turns multiple cards into one tightly balanced tensor-parallel engine — achieving **`92.4% / 91.7%`** decode utilization and **`87.1% / 87.1%`** (`0.0%` skew) prefill utilization, delivering **`1.64×–1.80×`** speedups over peer offload on identical hardware with **zero quality penalty**.
-
 <p align="center">
-  <img src="assets/benchmark-comparison.svg" alt="BasaltTP TP=2 vs Peer Offload" width="100%" />
+  <img src="assets/basalttp-banner.svg" alt="BasaltTP — Multi-GPU Tensor Parallelism" width="100%" />
 </p>
 
-### Same-Hardware Scaling (`Mistral-5-Nano-Preview-MXFP4`, `--kv int8 --max-context 65536 --spec 8 --seed 1`)
-
-| Test | Peer Offload (`m5-final-tuned`) | **BasaltTP (`e48e585e0`, `-r 2`)** | Gain vs Peer | 1× RTX 5090 (400 W ref)* |
-|---|---:|---:|---:|---:|
-| **`pp16384`** | 10,047 tok/s | **`18,409 ± 32` tok/s** | **+83.2%** (`1.83×`) | 11,620 tok/s |
-| **`pp65536`** | 9,884 tok/s | **`20,112 ± 87` tok/s** | **+103.5%** (`2.03×`) | 11,620 tok/s |
-| **`tg conv`** | 194.8 tok/s | **`322 ± 10` tok/s** *(pk 333.2)* | **+65.3%** (`1.65×`) | 283 tok/s |
-| **`tg struct`** | 341.4 tok/s | **`555 ± 16` tok/s** *(pk 574.1)* | **+62.6%** (`1.63×`) | 447 tok/s |
-| **`tg prose`** | 180.3 tok/s | **`319 ± 8` tok/s** *(pk 324.8)* | **+76.9%** (`1.77×`) | 268 tok/s |
-
-*<sub>Single-card RTX 5090 (400 W) reference figures are from upstream `docs/models/mistral5.md` (`--spec 4`, `--kv int8`) for context only.</sub>*
-
----
-
-## Architecture — Tensor-Parallel Flow
+<h3 align="center">Run big models faster across multiple Blackwell GPUs.</h3>
+<p align="center">Balanced tensor parallelism (TP=2 today, more GPUs later) with no drop in output quality.</p>
 
 <p align="center">
-  <img src="assets/architecture-tp2.svg" alt="BasaltTP Tensor-Parallel Flow Architecture" width="100%" />
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#quality">Quality</a> ·
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#help">Help</a>
 </p>
-
-### Key Technical Additions
-
-- **Balanced 50/50 Dense + 56/44 Disjoint MoE Store (`TpExpertStore`):** Shards GDP, SDSA, dense MLP, and shared-expert MXFP8 weights evenly while placing disjoint routed experts across both cards with an asymmetric snake skew (`0x55AD`) and a single-`.sys`-fence `moe_ring` doorbell to the AVX-512 host tier.
-- **Unified Column-Major ReLU² Sparse `W_down`:** Matches CPU AVX-512 and GPU decode (`mxfp4_down_sparse.cuh`, `2.25–2.73×` down projection) with prefill (`Product::colmajor_w4`, `−4.8%`), eliminating runtime unpermute passes.
-- **Low-Overhead P2P Collectives:**
-  - **Decode:** BF16 P2P wire with early `pdl_launch_dependents()` (`tp_ar_wire.cuh`) and fused latent merge/all-reduce/RMSNorm.
-  - **Prefill:** Block-32 **`Q8_0` (`INT8 + BF16` ceil scale)** sliced P2P all-reduce (`39×` lower cosine error than FP8 E4M3, zero rank divergence).
-- **Split `mx_vhead` + Global Cutoff Sync (`tp_allmax_f32`):** One-warp deterministic 2-GPU FP32 all-max ensures both head shards share the global top-64 cutoff — cutting GPU 1 `mx_vrescore` p50 **`7.7×`** (`166.9 → 21.7 µs`) and GPU 0 `tp_head_finish` p50 **`24.5×`** (`105.4 → 4.3 µs`), strictly gated for exact non-greedy sampling.
-- **Chunk-16 Tensor-Core WY GDP Scan (`gdp_scan_tc_tp2`):** 2×BF16 split-S default, verified directly against a CPU FP64 double reference.
-- **x-Stationary BF16 MMVF (`bf16_f32_mmvf_xs`):** Small-N wide-K speedup for routers and latent projections.
-- **Also included on branch `qwen4exp-tp2-main`:** Dual-GPU tensor parallelism for Qwen4-35B-A3B (linked to upstream PR [`jesdga95/basalt#2402`](https://github.com/jesdga95/basalt/pull/2402)).
 
 ---
 
-## Optimization Trajectory
+With normal peer offload on two RTX 5070 Ti cards, the main GPU does most of the work (~87%) while the second card sits mostly idle (~14%). BasaltTP splits every layer across both cards instead, keeping them busy together (~92% / 92% on decode, 87% / 87% on prefill).
+
+## Benchmarks
+
+Tested on **2× RTX 5070 Ti (16 GiB each, PCIe 5.0 ×8 P2P)** with a Ryzen 9 9900X and 123 GiB DDR5, running **Mistral 5 Nano Preview MXFP4** (`--kv int8 --max-context 65536 --spec 8 --seed 1`, mean of 2 runs).
 
 <p align="center">
-  <img src="assets/optimization-trajectory.svg" alt="BasaltTP Optimization Trajectory" width="100%" />
+  <img src="assets/benchmark-comparison.svg" alt="BasaltTP TP=2 vs peer offload and 1x RTX 5090 reference" width="100%" />
 </p>
 
-Every change is gated by **real `nsys` traces** and **ruthless A/B ablations**. Ideas that looked good on paper and regressed live (e.g., `Int8` MTP cache `−19 tok/s`, `BF16` prefill streams `cos=0.9716`, `mx_mmvq` `v4+shuffle` `+32%` slower, `BASALT_M5_TP_L2_PF=1`, 3rd doorbell stream) were measured and reverted.
+| Test | Peer offload | BasaltTP (TP=2) | Gain vs peer | 1× RTX 5090 ref* |
+| --- | ---: | ---: | ---: | ---: |
+| `pp16384` | 10,047 tok/s | **18,409 ± 32 tok/s** | +83.2% (1.83×) | 11,620 tok/s |
+| `pp65536` | 9,884 tok/s | **20,112 ± 87 tok/s** | +103.5% (2.03×) | 11,956 tok/s |
+| `tg conv` | 194.8 tok/s | **322 ± 10 tok/s** (peak 333.2) | +65.3% (1.65×) | 283 tok/s |
+| `tg struct` | 341.4 tok/s | **555 ± 16 tok/s** (peak 574.1) | +62.6% (1.63×) | 447 tok/s |
+| `tg prose` | 180.3 tok/s | **319 ± 8 tok/s** (peak 324.8) | +76.9% (1.77×) | 268 tok/s |
 
----
+<sub>*The 1× RTX 5090 (400 W) numbers are just for reference, taken from upstream `docs/models/mistral5.md` (`--kv int8`, decode with `--spec 4`). Full run log and milestone table: [docs/benchmarks/mistral5-tp2.md](docs/benchmarks/mistral5-tp2.md).</sub>
 
-## Quality & Verification
+## How it works
 
 <p align="center">
-  <img src="assets/gpu-balance-kld.svg" alt="Dual-GPU Balance and Paired KLD Verification" width="100%" />
+  <img src="assets/architecture-tp2.svg" alt="How TP=2 splits dense layers, experts, and cold RAM across two GPUs" width="100%" />
 </p>
 
-### Official Quality Suite (`--kv int8` vs vLLM BF16 Ground Truth)
+Both cards hold half of every dense layer and their own disjoint set of MoE experts (~44% / 56%, skewed slightly to balance the work). Anything that doesn't fit in VRAM stays in system RAM and runs on the CPU with AVX-512. While each card computes its slice, activations sync directly over PCIe 5.0 P2P so the cards stay fed instead of waiting around.
 
-| Slice | Rows | Mean KLD | Top-1 Agreement | PPL Ratio | Notes |
-|---|---:|---:|---:|---:|---|
-| **Wave 5 — 21-conv smoke** | 26,133 | **`0.004814 ± 0.000374`** | **`97.42%`** | **`1.0039`** | `0.2σ` tie vs Wave 4 (`0.004730`) |
-| **Wave 5 — 7 long convs (cold)** | 12,530 | **`0.009190 ± 0.000255`** | **`96.85%`** | **`1.0087`** | **`−0.000370` better than Wave 4** |
-| **Wave 5 — 7 long convs (live)** | 12,530 | **`0.009674 ± 0.000451`** | **`96.78%`** | **`1.0091`** | `+0.10%` top-1 vs Wave 5C |
-| *Upstream `--kv fp8` ref (`all` / `long`)* | 491,059 | *`0.00601` / `0.0100`* | *`97.32%`* | *`1.0053`* | *`docs/precision/mistral5.md`* |
+<details>
+<summary><b>Under the hood (kernel details)</b></summary>
 
-### Verification Gates (`e48e585e0`)
+- **Sequence-parallel prefill (`prompt_tp2_sp.hpp`):** 3-stream residual sharded across ranks with single-rounding `Q8_0` reduce-scatter and overlapped `qkv` projections across GDP and SDSA+MoE blocks.
+- **Sparse attention (`sdsa_attend_tc.cuh`, `sdsa_sampled.cuh`):** SM120 `m16n8k32` INT8/FP8 Tensor Core `attend_rows_tc_h8_sel` (4-CTA) with 1-pass sampled-threshold `idx_topk` and 16-byte `cp.async.cg` scoring. This is why 64K prefill runs faster per token than 16K.
+- **Fused kernels:** `mx8_dense::dense_relu2_mxfp8`, `PackedPre` chunk-16 Tensor Core WY GDP scan (`gdp_scan_tc`), `gdp_conv_prep_gram_prompt`, bit-exact `native_mxfp8_mmvq_relu2_q8_1`, and `bf16_f32_mmvf_xs` for routers.
+- **Disjoint MoE store (`TpExpertStore`):** Asymmetric snake skew (`0x55AD`), single-`.sys`-fence `moe_ring` doorbell to the AVX-512 host tier, and unified column-major ReLU² sparse `W_down` (2.25–2.73× faster down projection).
+- **P2P collectives:** BF16 decode wire with early `pdl_launch_dependents()` (`tp_ar_wire.cuh`) and block-32 `Q8_0` (`INT8 + BF16` ceil scale) sliced prefill all-reduce.
+- **Head & drafting:** Striped block-128 LM head with 1-warp FP32 `tp_allmax_f32` global top-64 cutoff sync (7.7× faster GPU 1 `mx_vrescore`, 24.5× faster GPU 0 `tp_head_finish`) and greedy-only Draft-in-Verify.
 
-- **Builds (`-DWERROR=ON -DBUILD_TESTING=ON`):** 11/11 targets clean (0 warnings); 8/8 test binaries pass (`mistral5_tp_ops_test`, `mistral5_prefill_tp2_ops_test`, `mistral5_sdsa_parity`, `mistral5_kernels_parity`, `mmvq_mx_parity`, `bf16_gemv_parity`, `moe_mxfp8_test`, `mx8_dense_test`).
-- **Static checks:** 7/7 CI checkers pass (`check_pdl_order.py`, `check_isa_isolation.py`, `check_model_layering.py`, `check_cu_includes.sh`, `check_stderr_logging.sh`, `check_platform_boundary.sh`, `tools/flags/gen.py --check`).
-- **Parity (`mistral5_tp2_parity`):** **13/13 PASS** (`one-token cos=0.9999526`, `frozen pp16384 cos=0.98577 top1=1`, all `spec8` 32/32 exact).
-- **Long-context needle (`mistral5_long_gate.py`):** **4/4 PASS** up to **`58.7K` tokens** (`17,545 tok/s` HTTP wall incl. answer, `124 / 114 MiB` VRAM free, zero OOMs).
-- **Audit:** Claude Opus 5.5 `xhigh` cross-lab audit (`ctx_8410837f5131`) — **0 CRITICAL**, all findings fixed in `e48e585e0`.
+</details>
 
----
+**Qwen4-35B-A3B** TP=2 lives on the `qwen4exp-tp2-main` branch (open upstream PR [#2402](https://github.com/jesdga95/basalt/pull/2402)).
 
-## Hardware & Reproducibility
+## Quality
 
-**Tested rig:**
-- 2× NVIDIA GeForce RTX 5070 Ti (`16,303 MiB`, `sm_120`, 70 SMs, PCIe 5.0 x8 PHB direct P2P: `28.9 GB/s` H2D, `28.14 GB/s/dir` P2P)
-- AMD Ryzen 9 9900X (12C/24T, AVX-512), 123 GiB DDR5
+Measured against vLLM BF16 ground truth with `--kv int8`. Speedups don't come from cutting corners on precision — anything that hurt KLD (like W4A4 `W_up`, which regressed long-context KLD by +20.7σ) was thrown out.
 
-**Reproduce benchmark:**
-```bash
+<p align="center">
+  <img src="assets/gpu-balance-kld.svg" alt="GPU utilization balance and paired KLD quality checks" width="100%" />
+</p>
+
+| Slice | Rows | Mean KLD | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 21-conv smoke | 26,133 | **0.004814 ± 0.000374** | **97.42%** | **1.0039** |
+| 7 long convs (cold tier) | 12,530 | **0.009190 ± 0.000255** | **96.85%** | **1.0087** |
+| 7 long convs (live tier) | 12,530 | **0.009674 ± 0.000451** | **96.78%** | **1.0091** |
+| *Upstream 1× 5090 `--kv fp8` ref (all / long)* | 491,059 | *0.00601 / 0.0100* | *97.32%* | *1.0053* |
+
+<details>
+<summary><b>Test & verification summary (commit `e48e585e0`)</b></summary>
+
+- `-DWERROR=ON -DBUILD_TESTING=ON`: 11/11 targets clean, 8/8 test binaries pass.
+- 7/7 CI static checks pass (`check_pdl_order`, `check_isa_isolation`, `check_model_layering`, `check_cu_includes`, `check_stderr_logging`, `check_platform_boundary`, `flags/gen.py --check`).
+- `mistral5_tp2_parity`: 13/13 pass (`one-token cos=0.9999526`, `frozen pp16384 cos=0.98577`, all `spec8` 32/32 exact).
+- `mistral5_long_gate.py`: 4/4 exact needle hits up to 58.7K tokens (17,545 tok/s HTTP wall, 124 / 114 MiB free).
+
+</details>
+
+## Quick start
+
+Right now `main` targets **Mistral 5 Nano Preview MXFP4** on two NVIDIA Blackwell GPUs (`sm_120`, Linux). You'll need CMake 3.30+ and a CUDA 13 Blackwell toolchain.
+
+**1. Build**
+
+```sh
+cmake --workflow --preset release
+```
+
+**2. Grab the model pack** (~55.2 GiB)
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+```
+
+**3. Run the server** (OpenAI and Anthropic compatible API)
+
+```sh
+./bin/basalt serve \
+  --model models/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
+```
+
+**4. Or run the benchmark**
+
+```sh
 ./bin/basalt-bench \
-  --model /path/to/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --model models/Mistral-5-Nano-Preview-MXFP4.basalt \
   -t conv,struct,prose -p 16384,65536 -r 2 --seed 1 -- \
   --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
 ```
 
-**Reproduce serving:**
-```bash
-./bin/basalt serve \
-  --model /path/to/Mistral-5-Nano-Preview-MXFP4.basalt \
-  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 8
-```
+## What's next
 
----
+- **More than 2 GPUs:** ring/tree collectives and N-way sharding for 3–4+ Blackwell cards.
+- **Upstreaming:** splitting standalone kernel wins into smaller PRs for upstream Basalt.
 
-## Roadmap
+## Help
 
-- [x] Wave 4D finalized & audited (`49c5918f`) — `+64%` to `+80%` over peer offload, `0.0%` prefill skew
-- [x] Wave 5 finalized, cleaned & audited (`e48e585e0`) — **`20,112 tok/s` `pp65536` (`2.03×` peer)**, **`18,409 tok/s` `pp16384`**, **`0.00919` long KLD**, zero dead code & zero `getenv` knobs
-- [ ] **N-GPU Ring/Tree TP:** Generalize beyond 2 ranks to 3–4+ GPUs with ring/tree collectives and `N`-way head/expert sharding
-- [ ] **Upstream PR Split:** Peel off standalone kernel wins into crisp upstream PRs (see [`UPSTREAM_PR_PLAN.md`](UPSTREAM_PR_PLAN.md))
+This is tested on Linux with **2× RTX 5070 Ti**. Support is best-effort through **Issues** and **Discussions**. If you hit a single-GPU or non-TP bug, report it upstream instead.
 
----
+If you test BasaltTP on other hardware (`2× 5090`, `2× 5060 Ti`, `4×` Blackwell, PCIe 3/4/5), I'd love to see your `basalt-bench` output, `nvidia-smi topo -m`, flags, and commit SHA in **Discussions**.
 
-## Contributing & Support
+Small fixes and docs PRs are welcome. Open an issue first if you're thinking about something big.
 
-- **Support:** Tested on Linux with **2× RTX 5070 Ti (`sm_120`)**. Best-effort community support via GitHub **Issues** and **Discussions**. For non-TP bugs or single-GPU questions, please report upstream at [`jesdga95/basalt`](https://github.com/jesdga95/basalt).
-- **Hardware Reports Wanted:** If you run BasaltTP on other rigs (`2× RTX 5090`, `2× RTX 5060 Ti`, `4×` Blackwell, PCIe 3.0/4.0/5.0), please share `basalt-bench` output, `nvidia-smi topo -m`, exact flags, and commit SHA in Discussions.
-- **Pull Requests:** Small, focused fixes and docs PRs are welcome. Please open an Issue first before starting a large feature PR.
+## Credits & license
 
----
-
-## License
-
-MIT License — see [LICENSE](LICENSE). Original engine by Jesús Gulfo ([`jesdga95/basalt`](https://github.com/jesdga95/basalt)).
+Built on [jesdga95/basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo ([original README](UPSTREAM_README.md)). Released under the [MIT License](LICENSE).
