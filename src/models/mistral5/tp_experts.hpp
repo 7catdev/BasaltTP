@@ -32,7 +32,8 @@ class TpWorker;
 ///    generates:
 ///      * `tab(0, l)`       : Rank 0 VRAM blob addresses (0 if on R1 or CPU) -> Rank 0 `moe_plan`
 ///      * `tab(1, l)`       : Rank 1 VRAM blob addresses (0 if on R0 or CPU) -> Rank 1 `moe_plan`
-///      * `ring_tab_r0(l)`  : non-zero if on R0 OR R1, 0 iff on CPU -> Rank 0 `moe_ring` / `moe_merge`
+///      * `ring_tab(r, l)`  : non-zero if on R0 OR R1, 0 iff on CPU, mirrored on both cards -> Rank 0 `moe_ring` /
+///                            `moe_merge`, and both ranks' `layer_has_cpu` (tp_moe_route_plan_ring_q8) from the same bits
 ///      * `own_mask(0, l)`  : uint8_t[NE], 1 if on R0 OR CPU, 0 if on R1 -> Rank 0 latent combine
 ///      * `own_mask(1, l)`  : uint8_t[NE], 1 if on R1, 0 otherwise -> Rank 1 latent combine
 ///      * host `on_gpu`     : exact match with `ring_tab_r0` -> Rank 0 CPU doorbell thread
@@ -86,7 +87,8 @@ public:
 
     /// Device tables (valid after attach; updated by begin_window / prompt_begin).
     const unsigned long long* tab(int rank, int layer) const;
-    const unsigned long long* ring_tab_r0(int layer) const;
+    const unsigned long long* ring_tab(int rank, int layer) const;   ///< the same bits on both cards (one upload)
+    const unsigned long long* ring_tab_r0(int layer) const { return ring_tab(0, layer); }
     const uint8_t* own_mask(int rank, int layer) const;
 
     /// Prefill helpers: current residency & RAM blob views.
@@ -116,6 +118,17 @@ public:
         const uint32_t* seq = nullptr;
     };
     DoorbellR0 doorbell_r0() const;
+
+    /// 3c. Rank 0's hand-off for the fused dispatch (tp_moe_route_plan_ring_q8): moe_ring's mapped inputs and choices,
+    /// the bell and its device sequence, and layer `l`'s row of the choice log (log_ids_r0's destination).
+    struct RingR0 {
+        float* x_m = nullptr;
+        int32_t* ids_m = nullptr;
+        MoeBell* bell = nullptr;
+        uint32_t* seq = nullptr;
+        int32_t* log = nullptr;
+    };
+    RingR0 ring_args_r0(int l) const;
 
     /// Legacy separate merge (retained for callers outside fused latent AR).
     void merge_r0(int l, int rows, const int32_t* ids, float* out, cudaStream_t st0,
