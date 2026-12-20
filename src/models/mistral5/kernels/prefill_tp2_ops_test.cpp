@@ -8,6 +8,7 @@
 // Exit 77 if no CUDA device (Test 2 skips gracefully if < 2 P2P GPUs).
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -400,6 +401,318 @@ void test_tp_sliced_fp8_halves() {
 
 }  // namespace
 
+// ---- Test 3: gdp_conv_prep_gram_prompt parity & microbench ----------------------------------------------------------
+void test_gdp_conv_prep_gram_prompt() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    Rng rng{0xabcdef0123456789ull};
+    for (int heads : {8, 12}) {
+        m5::GdpShape s{};
+        s.heads = heads;
+        s.n = 3;
+        s.conv = 4;
+        const int cols = s.conv_cols();
+        const int64_t ld = cols + 768; // ld > conv_cols, 16B aligned
+        const int64_t ld_ab = (int64_t) heads * (1 + s.n + s.rec_n());
+        std::vector<float> h_w((size_t) cols * 4), h_st((size_t) 3 * cols), h_alog(heads), h_dt(heads);
+        for (float& v : h_w) v = rng.uni(-0.5f, 0.5f);
+        for (float& v : h_st) v = rng.uni(-0.5f, 0.5f);
+        for (int h = 0; h < heads; ++h) {
+            h_alog[h] = rng.uni(-2.0f, 0.3f);
+            h_dt[h] = rng.uni(-0.5f, 0.5f);
+        }
+        DBuf<float> d_w(0, h_w.size()), d_st(0, h_st.size()), d_alog(0, heads), d_dt(0, heads);
+        d_w.up(h_w);
+        d_st.up(h_st);
+        d_alog.up(h_alog);
+        d_dt.up(h_dt);
+        for (int rows : {1, 7, 16, 127, 256, 1024, 4096}) {
+            std::vector<float> h_proj((size_t) rows * ld), h_ab((size_t) rows * ld_ab, 0.f);
+            for (float& v : h_proj) v = rng.uni(-0.8f, 0.8f);
+            for (int r = 0; r < rows; ++r) {
+                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, 1.5f);
+                for (int j = 0; j < heads * 3; ++j) h_ab[(size_t) r * ld_ab + heads + j] = rng.uni(-1.0f, 1.0f);
+            }
+            DBuf<float> d_proj(0, h_proj.size()), d_out_r(0, (size_t) rows * cols), d_out_f(0, (size_t) rows * cols);
+            DBuf<float> d_inc_r(0, (size_t) rows * cols), d_inc_f(0, (size_t) rows * cols);
+            DBuf<float> d_ab_r(0, h_ab.size()), d_ab_f(0, h_ab.size());
+            d_proj.up(h_proj);
+            for (int use_inc : {0, 1}) {
+                d_ab_r.up(h_ab);
+                d_ab_f.up(h_ab);
+                float* inc_r = use_inc ? d_inc_r.p : nullptr;
+                float* inc_f = use_inc ? d_inc_f.p : nullptr;
+                m5::gdp_conv_prep(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out_r.p, inc_r, d_ab_r.p, ld_ab, d_alog.p,
+                                  d_dt.p, st);
+                m5::gdp_gram(d_out_r.p, d_ab_r.p, ld_ab, rows, s, st);
+                m5::gdp_conv_prep_gram_prompt(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out_f.p, inc_f, d_ab_f.p, ld_ab,
+                                              d_alog.p, d_dt.p, st);
+                CK(cudaStreamSynchronize(st));
+                const double do_ = max_abs_diff(d_out_r.down(), d_out_f.down());
+                const double da = max_abs_diff(d_ab_r.down(), d_ab_f.down());
+                const double di = use_inc ? max_abs_diff(d_inc_r.down(), d_inc_f.down()) : 0.0;
+                const bool ok = do_ < 1e-5 && da < 1e-5 && di < 1e-5;
+                if (!ok || (heads == 12 && (rows == 16 || rows == 4096) && use_inc == 1))
+                    expect(ok, "gdp_conv_prep_gram_prompt H=%d R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads, rows,
+                           use_inc, do_, da, di);
+                else
+                    ++g_pass;
+            }
+        }
+    }
+    // Microbench at rows=16384, heads=12, n=3, ld=9216
+    {
+        m5::GdpShape s{12, 3, 4};
+        const int rows = 16384, cols = s.conv_cols();
+        const int64_t ld = 9216, ld_ab = (int64_t) s.heads * (1 + s.n + s.rec_n());
+        DBuf<float> d_proj(0, (size_t) rows * ld), d_w(0, (size_t) cols * 4), d_st(0, (size_t) 3 * cols);
+        DBuf<float> d_out(0, (size_t) rows * cols), d_inc(0, (size_t) rows * cols), d_ab(0, (size_t) rows * ld_ab);
+        DBuf<float> d_alog(0, s.heads), d_dt(0, s.heads);
+        auto bench = [&](auto fn, int iters) {
+            for (int i = 0; i < 5; ++i) fn();
+            CK(cudaStreamSynchronize(st));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0, st));
+            for (int i = 0; i < iters; ++i) fn();
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            CK(cudaEventDestroy(e0));
+            CK(cudaEventDestroy(e1));
+            return ms / iters;
+        };
+        const float ms_ref = bench([&] {
+            m5::gdp_conv_prep(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out.p, d_inc.p, d_ab.p, ld_ab, d_alog.p, d_dt.p, st);
+            m5::gdp_gram(d_out.p, d_ab.p, ld_ab, rows, s, st);
+        }, 20);
+        const float ms_fus = bench([&] {
+            m5::gdp_conv_prep_gram_prompt(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out.p, d_inc.p, d_ab.p, ld_ab,
+                                          d_alog.p, d_dt.p, st);
+        }, 20);
+        std::printf("BENCH gdp_conv_prep_gram_prompt (R=16384 H=12 N=3 ld=9216): ref=%.3f ms fused=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
+                    ms_ref, ms_fus, ms_ref / ms_fus, ms_ref * 32.f, ms_fus * 32.f);
+    }
+    CK(cudaStreamDestroy(st));
+}
+
+// ---- Test 4: gdp_gate_norm_mxfp8 bit-exact parity & microbench ------------------------------------------------------
+void test_gdp_gate_norm_mxfp8() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    Rng rng{0x0f1e2d3c4b5a6978ull};
+    for (int heads : {8, 12, 24}) {
+        m5::GdpShape s{heads, 3, 4};
+        const int64_t cols = (int64_t) heads * m5::kGdpV;
+        const int64_t ld = 9216;
+        std::vector<float> h_w(cols);
+        for (float& v : h_w) v = rng.uni(0.2f, 2.0f);
+        DBuf<float> d_w(0, cols);
+        d_w.up(h_w);
+        for (int rows : {1, 17, 256, 4096}) {
+            std::vector<float> h_x((size_t) rows * cols), h_g((size_t) rows * ld);
+            for (float& v : h_x) v = rng.uni(-3.0f, 3.0f);
+            for (float& v : h_g) v = rng.uni(-4.0f, 4.0f);
+            const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, cols);
+            DBuf<float> d_x(0, h_x.size()), d_g(0, h_g.size()), d_y(0, (size_t) rows * cols);
+            DBuf<uint8_t> d_act_r(0, act_b), d_act_f(0, act_b);
+            d_x.up(h_x);
+            d_g.up(h_g);
+            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, nullptr, st);
+            basalt::prefill::mxfp8::quantize_tokens(d_y.p, rows, cols, cols, d_act_r.p, st);
+            m5::gdp_gate_norm_mxfp8(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_act_f.p, st);
+            CK(cudaStreamSynchronize(st));
+            const auto ar = d_act_r.down(), af = d_act_f.down();
+            const size_t sc_off = basalt::prefill::mxfp8::scale_off(rows, cols);
+            const size_t cd_diff = byte_diffs(ar.data(), af.data(), (size_t) rows * cols);
+            const size_t sc_diff = byte_diffs(ar.data() + sc_off, af.data() + sc_off, (size_t) rows * (cols / 32));
+            expect(cd_diff == 0 && sc_diff == 0,
+                   "gdp_gate_norm_mxfp8 H=%d R=%d (code_diff=%zu scale_diff=%zu)", heads, rows, cd_diff, sc_diff);
+        }
+    }
+    // Microbench at rows=16384, heads=12, ld=9216
+    {
+        m5::GdpShape s{12, 3, 4};
+        const int rows = 16384;
+        const int64_t cols = (int64_t) s.heads * m5::kGdpV, ld = 9216;
+        const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, cols);
+        DBuf<float> d_x(0, (size_t) rows * cols), d_g(0, (size_t) rows * ld), d_w(0, cols), d_y(0, (size_t) rows * cols);
+        DBuf<uint8_t> d_act(0, act_b);
+        auto bench = [&](auto fn, int iters) {
+            for (int i = 0; i < 5; ++i) fn();
+            CK(cudaStreamSynchronize(st));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0, st));
+            for (int i = 0; i < iters; ++i) fn();
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            CK(cudaEventDestroy(e0));
+            CK(cudaEventDestroy(e1));
+            return ms / iters;
+        };
+        const float ms_ref = bench([&] {
+            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, nullptr, st);
+            basalt::prefill::mxfp8::quantize_tokens(d_y.p, rows, cols, cols, d_act.p, st);
+        }, 30);
+        const float ms_fus = bench([&] {
+            m5::gdp_gate_norm_mxfp8(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_act.p, st);
+        }, 30);
+        std::printf("BENCH gdp_gate_norm_mxfp8 (R=16384 H=12 ld=9216): ref=%.3f ms fused=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
+                    ms_ref, ms_fus, ms_ref / ms_fus, ms_ref * 32.f, ms_fus * 32.f);
+    }
+    CK(cudaStreamDestroy(st));
+}
+
+// ---- Test 5: gdp_scan_tc_tp2 parity, stability & microbench ---------------------------------------------------------
+void test_gdp_scan_tc_tp2() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    Rng rng{0x55aa33cc996611eeull};
+    auto check_rel = [](const std::vector<float>& ref, const std::vector<float>& got, double& cos_o, double& rel_o) {
+        double dot = 0.0, nr = 0.0, ng = 0.0, max_e = 0.0, max_r = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double a = ref[i], b = got[i];
+            dot += a * b;
+            nr += a * a;
+            ng += b * b;
+            max_e = std::max(max_e, std::fabs(a - b));
+            max_r = std::max(max_r, std::fabs(a));
+        }
+        cos_o = (nr == 0.0 && ng == 0.0) ? 1.0 : (nr == 0.0 || ng == 0.0 ? 0.0 : dot / (std::sqrt(nr) * std::sqrt(ng)));
+        rel_o = max_r > 0.0 ? max_e / max_r : max_e;
+    };
+    auto any_nonfinite = [](const std::vector<float>& v) {
+        for (float x : v)
+            if (!std::isfinite(x)) return true;
+        return false;
+    };
+    auto make_inputs = [&](int heads, int rows, float g_lo, float g_hi, std::vector<float>& h_conv,
+                           std::vector<float>& h_ab, std::vector<float>& h_st, int64_t ld_ab) {
+        m5::GdpShape s{heads, 3, 4};
+        const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols();
+        h_conv.assign((size_t) rows * cols, 0.f);
+        h_ab.assign((size_t) rows * ld_ab, 0.f);
+        h_st.assign((size_t) heads * m5::kGdpV * m5::kGdpK, 0.f);
+        auto norm_vec = [&](float* p) {
+            float ss = 0.f;
+            for (int c = 0; c < m5::kGdpK; ++c) { p[c] = rng.uni(-1.f, 1.f); ss += p[c] * p[c]; }
+            const float inv = 1.0f / std::sqrt(ss + 1e-6f);
+            for (int c = 0; c < m5::kGdpK; ++c) p[c] *= inv;
+        };
+        for (int r = 0; r < rows; ++r) {
+            float* cr = h_conv.data() + (size_t) r * cols;
+            for (int h = 0; h < heads; ++h) {
+                norm_vec(cr + (size_t) h * m5::kGdpK);
+                for (int j = 0; j < 3; ++j) {
+                    norm_vec(cr + qc + ((size_t) h * 3 + j) * m5::kGdpK);
+                    for (int v = 0; v < m5::kGdpV; ++v)
+                        cr[qc + kc + ((size_t) h * 3 + j) * m5::kGdpV + v] = rng.uni(-0.5f, 0.5f);
+                }
+                h_ab[(size_t) r * ld_ab + h] = rng.uni(g_lo, g_hi);
+                for (int j = 0; j < 3; ++j) h_ab[(size_t) r * ld_ab + heads + h * 3 + j] = rng.uni(0.05f, 0.5f);
+            }
+        }
+        for (float& v : h_st) v = rng.uni(-0.1f, 0.1f);
+    };
+    for (int heads : {8, 12}) {
+        m5::GdpShape s{heads, 3, 4};
+        const int64_t ld_ab = (int64_t) heads * (1 + 3 + s.rec_n());
+        const size_t st_sz = (size_t) heads * m5::kGdpV * m5::kGdpK;
+        for (int rows : {1, 15, 16, 17, 64, 100, 1024, 4096, 16384}) {
+            if (heads == 8 && rows == 16384) continue;
+            std::vector<float> h_conv, h_ab, h_st;
+            make_inputs(heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
+            const size_t out_sz = (size_t) rows * s.out_cols();
+            DBuf<float> d_conv(0, h_conv.size()), d_ab(0, h_ab.size()), d_st0(0, st_sz);
+            DBuf<float> d_sr(0, st_sz), d_st(0, st_sz), d_or(0, out_sz), d_ot(0, out_sz);
+            d_conv.up(h_conv);
+            d_ab.up(h_ab);
+            d_st0.up(h_st);
+            m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+            m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_sr.p, rows, s, d_or.p, st);
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_ot.p, st);
+            CK(cudaStreamSynchronize(st));
+            const auto sr = d_sr.down(), stc = d_st.down(), oor = d_or.down(), oot = d_ot.down();
+            double scos = 0, srel = 0, ocos = 0, orel = 0;
+            check_rel(sr, stc, scos, srel);
+            check_rel(oor, oot, ocos, orel);
+            const bool ok = !any_nonfinite(stc) && !any_nonfinite(oot) && scos >= 0.9999 && ocos >= 0.9999 &&
+                            srel <= 5e-3 && orel <= 5e-3;
+            expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
+                   orel, scos, srel);
+        }
+        // In-place state_out == state, out == nullptr, and extreme small-decay stability (g_t = 0.01)
+        if (heads == 12) {
+            const int rows = 257;
+            std::vector<float> h_conv, h_ab, h_st;
+            make_inputs(heads, rows, 0.01f, 0.01f, h_conv, h_ab, h_st, ld_ab);
+            DBuf<float> d_conv(0, h_conv.size()), d_ab(0, h_ab.size()), d_sr(0, st_sz), d_st(0, st_sz);
+            d_conv.up(h_conv);
+            d_ab.up(h_ab);
+            d_sr.up(h_st);
+            d_st.up(h_st);
+            m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+            m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_sr.p, d_sr.p, rows, s, nullptr, st);
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st.p, d_st.p, rows, s, nullptr, st);
+            CK(cudaStreamSynchronize(st));
+            const auto sr = d_sr.down(), stc = d_st.down();
+            double scos = 0, srel = 0;
+            check_rel(sr, stc, scos, srel);
+            expect(!any_nonfinite(stc) && scos >= 0.9999 && srel <= 5e-3,
+                   "gdp_scan_tc_tp2 extreme_decay=0.01 inplace null_out (st cos=%.6f rel=%.2e)", scos, srel);
+        }
+    }
+    // Microbench at rows=16384, heads=12, n=3
+    {
+        m5::GdpShape s{12, 3, 4};
+        const int rows = 16384;
+        const int64_t ld_ab = (int64_t) s.heads * (1 + 3 + s.rec_n());
+        const size_t st_sz = (size_t) s.heads * m5::kGdpV * m5::kGdpK;
+        std::vector<float> h_conv, h_ab, h_st;
+        make_inputs(s.heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
+        DBuf<float> d_conv(0, h_conv.size()), d_ab(0, h_ab.size()), d_st0(0, st_sz), d_st(0, st_sz);
+        DBuf<float> d_out(0, (size_t) rows * s.out_cols());
+        d_conv.up(h_conv);
+        d_ab.up(h_ab);
+        d_st0.up(h_st);
+        m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+        auto bench = [&](auto fn, int iters) {
+            for (int i = 0; i < 3; ++i) fn();
+            CK(cudaStreamSynchronize(st));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0, st));
+            for (int i = 0; i < iters; ++i) fn();
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            CK(cudaEventDestroy(e0));
+            CK(cudaEventDestroy(e1));
+            return ms / iters;
+        };
+        const float ms_ref = bench([&] {
+            m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_out.p, st);
+        }, 15);
+        const float ms_tc = bench([&] {
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_out.p, st);
+        }, 15);
+        std::printf("BENCH gdp_scan_tc_tp2 (R=16384 H=12 N=3): ref=%.3f ms tc=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
+                    ms_ref, ms_tc, ms_ref / ms_tc, ms_ref * 32.f, ms_tc * 32.f);
+    }
+    CK(cudaStreamDestroy(st));
+}
+
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
@@ -408,6 +721,9 @@ int main() {
     }
     test_gdp_scan_prompt_tp2();
     test_tp_sliced_fp8_halves();
+    test_gdp_conv_prep_gram_prompt();
+    test_gdp_gate_norm_mxfp8();
+    test_gdp_scan_tc_tp2();
     std::printf("mistral5_prefill_tp2_ops_test: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail > 0) return 1;
     if (ndev < 2) return 77;

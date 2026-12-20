@@ -355,4 +355,25 @@ void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scale
                                 const uint8_t* hi_scales, const float* norm, int rows, int width, int rank, float eps,
                                 uint16_t* out_bf16, void* stream);
 
+/// Fused gdp_conv_prep + gdp_gram for prompt slices (rows >= 1, conv == 4): computes causal depthwise conv + SiLU +
+/// L2-norm for q/k, writes `out` (and optional `in_copy`), computes decay/betas and Gram inner products (k_i . k_j,
+/// k_j . q) directly in registers/SMEM without re-reading `out` from HBM, and writes both `ab[0..heads*(1+n))` and
+/// `ab[heads*(1+n) + h*16 .. +16)` identically to `gdp_conv_prep` followed by `gdp_gram`.
+void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, const float* state, int rows,
+                               const GdpShape& s, float* out, float* in_copy, float* ab, int64_t ld_ab,
+                               const float* a_log, const float* dt_bias, void* stream);
+
+/// Fused gdp_gate_norm writing directly into MXFP8 activation planes `act` (E4M3 codes [rows][heads*kGdpV], then
+/// UE8M0 per-32 scales at `((rows * heads * kGdpV + 15) & ~15)`), matching `gdp_gate_norm` followed by
+/// `basalt::prefill::mxfp8::quantize_tokens` bit-for-bit.
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows,
+                         const GdpShape& s, void* act, void* stream);
+
+/// Chunk-16 Tensor-Core WY DeltaProduct prompt scan (sm_120a): exact chunked WY reformulation of the N-step
+/// Householder recurrence using Tensor Cores for intra-chunk and inter-chunk matrix products, targeting >2x speedup
+/// over serial `gdp_scan_prompt_tp2` at `rows = 16384, heads = 12, n = 3`.
+/// Controlled in callers (and internally falls back to `gdp_scan_prompt_tp2` if `rows < 64` or `n != 3`).
+void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                     int rows, const GdpShape& s, float* out, void* stream);
+
 }  // namespace basalt::models::mistral5
