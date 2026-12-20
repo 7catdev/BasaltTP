@@ -52,7 +52,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 want_greedy_only ||
                 (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
                  r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
-            const int keep_mode = want_greedy_only ? 1 : 0;
+            const int keep_mode = want_greedy_only ? 1 : (vhead_safe ? std::max(2, r.sampling->top_k) : 0);
             const bool exact_logits = !vhead_safe;
             // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
             // holding every position before it; greedy picks run its MTP rows in the window's graph, drawn ones after
