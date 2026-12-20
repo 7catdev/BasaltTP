@@ -38,6 +38,7 @@ bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
 bool mxfp4_512_fits(int, int) noexcept { return false; }
+bool mxfp4_sparse_down_fits(int, int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
@@ -101,6 +102,13 @@ void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, f
     absent("mxfp4_512_down_rows");
 }
 void mxfp4_512_relu2_cap(float*, int, float) noexcept { absent("mxfp4_512_relu2_cap"); }
+void mxfp4_512_up_relu2_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
+    absent("mxfp4_512_up_relu2_rows");
+}
+void mxfp4_permute_down_colmajor(uint8_t*, int, int) { absent("mxfp4_permute_down_colmajor"); }
+void mxfp4_512_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
+    absent("mxfp4_512_sparse_down_rows");
+}
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");

@@ -4,14 +4,19 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,7 +199,52 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    init_sparse_down();
     return true;
+}
+
+// ExpertTierSpec::sparse_down: every RAM W_down permuted column-major once, by a few threads, after the seeding copies
+// have read them; a tier it does not fit (or that cannot spare the two W_down of scratch) keeps them as read.
+void ExpertTier::init_sparse_down() {
+    namespace kc = kernels::cpu;
+    if (!s_.sparse_down || !kc::cpu_avx512_ok() || n_layers_ <= 0) return;
+    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+    const size_t down_bytes = mxfp4_down_bytes(s_.n_embd, s_.n_ff);
+    for (int l = 0; l < n_layers_; ++l) {
+        const kc::NativeFmt& f = fmt_[(size_t) l];
+        if (f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
+            f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
+            s_.layers[(size_t) l].blob_bytes != f.bytes)
+            return;
+    }
+    if (cudaMalloc((void**) &sparse_down_copy_scratch_, down_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &sparse_down_fetch_scratch_, down_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(sparse_down_copy_scratch_);
+        sparse_down_copy_scratch_ = nullptr;
+        basalt::log::warn(s_.area.c_str(), "no room for the sparse W_down scratch: the CPU experts stay dense");
+        return;
+    }
+    if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {   // no copy may still read the RAM rows
+        basalt::log::warn(s_.area.c_str(), "sparse W_down: %s; the CPU experts stay dense", cudaGetErrorString(ce));
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+    std::atomic<int> next{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < n_threads; ++t)
+        workers.emplace_back([&] {
+            for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                for (int e = 0; e < n_expert_; ++e)
+                    kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
+        });
+    for (std::thread& w : workers) w.join();
+    sparse_down_ = true;
+    for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+    basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
+                      n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
