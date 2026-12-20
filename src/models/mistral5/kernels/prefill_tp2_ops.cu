@@ -67,11 +67,19 @@ __device__ __forceinline__ float4 fp8x4_to_f32x4(uint32_t packed, float scale) {
 }
 
 // ---- SM-balanced gdp_scan_prompt_tp2 --------------------------------------------------------------------------------
-// Exact mirror of ops.cu's gdp_scan_prompt_kernel, templated on BlkWarps (1 => 4 value rows/block => 192 CTAs for
-// 12 heads on 70 SMs; 2 => 8 value rows/block => 96 CTAs). Bit-identical 8-lane reduction order and s[16] layout.
-constexpr int kScanStages = 8;
+// Hybrid-producer, batch-staged DeltaProduct prompt scan for TP=2 prefill (sm_120).
+// On RTX 5070 Ti (70 SMs, 4 SMSPs/SM):
+// - Baseline 6-TMA producer (lane 0 issuing 6 cp.async.bulk/row) hits a per-SM TMA serialization wall (~3.07 ms at
+//   rows=14856, heads=12, n=3, independent of warp count).
+// - Splitting the producer warp (lane 0: TMA q, lane 1: TMA k, lanes 2..1+RVA: cp.async.cg rec+v) drops TMA ops from
+//   6 -> 2/row and cuts producer-only time 3.07 ms -> 1.20 ms (2.56x), fully hidden behind consumer compute.
+// - Batching BatchRows=16 rows per mbarrier (Stages=2 double-buffered, 72 KiB SMEM for N=3) cuts mbarrier traffic 16x,
+//   and __launch_bounds__(..., 1) + #pragma unroll 8 lets ptxas software-pipeline SMEM loads across rows (0 spills,
+//   215 regs): 3.48 ms -> 2.11 ms (1.65x, +44 ms/32L), bit-exact (0.0e+00) for LanesRow=8.
+// Supports BlkWarps = 1, 2, 4 (LanesRow=8, RowsWarp=4) and BlkWarps = 8 (LanesRow=16, RowsWarp=2, BlkRows=16).
+constexpr int kScanStages = 2;
+constexpr int kScanBatchRows = 16;
 constexpr int kScanRec = 16;
-constexpr int kScanRowsWarp = 4;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
@@ -96,80 +104,142 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
                  "l"(src), "r"(bytes), "r"(su32(b))
                  : "memory");
 }
+__device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
+}
 
-template <int N, int BlkWarps>
-__global__ void __launch_bounds__((BlkWarps + 1) * 32)
+template <int N, int BlkWarps, int LanesRow>
+__global__ void __launch_bounds__((BlkWarps + 1) * 32, 1)
 gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                            const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
                            float* __restrict__ out) {
-    constexpr int BlkRows = BlkWarps * kScanRowsWarp;
-    static_assert(kGdpV % BlkRows == 0, "kGdpV must be divisible by BlkRows");
+    constexpr int RowsWarp = 32 / LanesRow;
+    constexpr int BlkRows = BlkWarps * RowsWarp;
+    constexpr int Chunks = (kGdpK / 4) / LanesRow;
+    static_assert(kGdpV % BlkRows == 0 && (kGdpK / 4) % LanesRow == 0, "gdp_scan tiling");
     constexpr int RS = kGdpK * (1 + N) + kScanRec + N * BlkRows;
     constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
-    static_assert(1 + N + N * (N - 1) / 2 + N <= kScanRec && RS % 4 == 0, "a row's staging");
+    constexpr int StageFloats = kScanBatchRows * RS;
+    constexpr int RVA = (kScanRec / 4) + N * (BlkRows / 4);
+    static_assert(1 + N + N * (N - 1) / 2 + N <= kScanRec && RS % 4 == 0 && (2 + RVA) <= 32, "a row's staging");
     extern __shared__ __align__(16) float stage[];
-    uint64_t* full = reinterpret_cast<uint64_t*>(stage + (size_t) kScanStages * RS);
+    uint64_t* full = reinterpret_cast<uint64_t*>(stage + (size_t) kScanStages * StageFloats);
     uint64_t* empty = full + kScanStages;
     bk::pdl_wait();
-    const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
-    const int h = blockIdx.x / (kGdpV / BlkRows), v0 = blockIdx.x % (kGdpV / BlkRows) * BlkRows;
+    const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5;
+    const int part = lane & (LanesRow - 1), rl = lane / LanesRow;
+    const int h = blockIdx.x / (kGdpV / BlkRows), v0 = (blockIdx.x % (kGdpV / BlkRows)) * BlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     const int cols = qc + kc + heads * N * kGdpV;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, BlkWarps);
+        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 2 + RVA), mbar_init(empty + i, BlkWarps);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
+    const int full_b = rows / kScanBatchRows;
     if (wl == BlkWarps) {
-        if (lane != 0) return;
-        for (int r = 0; r < rows; ++r) {
-            const int sl = r % kScanStages;
-            if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
-            float* dst = stage + (size_t) sl * RS;
-            const float* cr = conv + (size_t) r * cols;
-            mbar_expect(full + sl, RS * 4);
-            bulk_copy(dst, cr + (size_t) h * kGdpK, kGdpK * 4, full + sl);
-            bulk_copy(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4, full + sl);
-            bulk_copy(dst + REC, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec,
-                      kScanRec * 4, full + sl);
-            for (int j = 0; j < N; ++j)
-                bulk_copy(dst + VOFF + j * BlkRows, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0, BlkRows * 4,
-                          full + sl);
+        if (lane >= 2 + RVA) return;
+        if (lane < 2) {
+            const float* src = (lane == 0) ? (conv + (size_t) h * kGdpK) : (conv + qc + (size_t) h * N * kGdpK);
+            const int dst_off = (lane == 0) ? 0 : kGdpK;
+            const uint32_t bytes = (lane == 0) ? (kGdpK * 4) : (N * kGdpK * 4);
+            for (int bi = 0; bi < full_b; ++bi) {
+                const int sl = bi % kScanStages;
+                if (bi >= kScanStages) mbar_wait(empty + sl, ((bi / kScanStages) - 1) & 1);
+                float* bdst = stage + (size_t) sl * StageFloats + dst_off;
+                mbar_expect(full + sl, (uint32_t) (kScanBatchRows * bytes));
+#pragma unroll
+                for (int b = 0; b < kScanBatchRows; ++b) {
+                    bulk_copy(bdst + (size_t) b * RS, src, bytes, full + sl);
+                    src += cols;
+                }
+            }
+            if (full_b * kScanBatchRows < rows) {
+                const int sl = full_b % kScanStages;
+                if (full_b >= kScanStages) mbar_wait(empty + sl, ((full_b / kScanStages) - 1) & 1);
+                const int bn = rows - full_b * kScanBatchRows;
+                float* bdst = stage + (size_t) sl * StageFloats + dst_off;
+                mbar_expect(full + sl, (uint32_t) (bn * bytes));
+                for (int b = 0; b < bn; ++b) {
+                    bulk_copy(bdst + (size_t) b * RS, src, bytes, full + sl);
+                    src += cols;
+                }
+            }
+        } else {
+            const int id = lane - 2;
+            const float* src;
+            int dst_off;
+            int64_t stride;
+            if (id < kScanRec / 4) {
+                src = ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec + id * 4;
+                dst_off = REC + id * 4;
+                stride = ld_ab;
+            } else {
+                const int vv = id - (kScanRec / 4);
+                const int j = vv / (BlkRows / 4), vo = (vv % (BlkRows / 4)) * 4;
+                src = conv + qc + kc + ((size_t) h * N + j) * kGdpV + v0 + vo;
+                dst_off = VOFF + j * BlkRows + vo;
+                stride = cols;
+            }
+            for (int bi = 0; bi < full_b; ++bi) {
+                const int sl = bi % kScanStages;
+                if (bi >= kScanStages) mbar_wait(empty + sl, ((bi / kScanStages) - 1) & 1);
+                float* bdst = stage + (size_t) sl * StageFloats + dst_off;
+#pragma unroll
+                for (int b = 0; b < kScanBatchRows; ++b) {
+                    cp_async16_cg(bdst + (size_t) b * RS, src);
+                    src += stride;
+                }
+                cp_async_mbar_noinc(full + sl);
+            }
+            if (full_b * kScanBatchRows < rows) {
+                const int sl = full_b % kScanStages;
+                if (full_b >= kScanStages) mbar_wait(empty + sl, ((full_b / kScanStages) - 1) & 1);
+                const int bn = rows - full_b * kScanBatchRows;
+                float* bdst = stage + (size_t) sl * StageFloats + dst_off;
+                for (int b = 0; b < bn; ++b) {
+                    cp_async16_cg(bdst + (size_t) b * RS, src);
+                    src += stride;
+                }
+                cp_async_mbar_noinc(full + sl);
+            }
         }
         return;
     }
-    const int vl = wl * kScanRowsWarp + rl, v = v0 + vl;
+    const int vl = wl * RowsWarp + rl, v = v0 + vl;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
-    float s[16];
+    float s[Chunks * 4];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float4 t = *reinterpret_cast<const float4*>(srow + (c * 8 + part) * 4);
+    for (int c = 0; c < Chunks; ++c) {
+        const float4 t = *reinterpret_cast<const float4*>(srow + (c * LanesRow + part) * 4);
         s[4 * c] = t.x, s[4 * c + 1] = t.y, s[4 * c + 2] = t.z, s[4 * c + 3] = t.w;
     }
     const float qscale = 1.0f / sqrtf((float) kGdpK);
-    for (int r = 0; r < rows; ++r) {
-        const int sl = r % kScanStages;
-        mbar_wait(full + sl, (r / kScanStages) & 1);
-        const float* row = stage + (size_t) sl * RS;
+    auto do_row = [&](const float* row, int r) {
         float x[N + 1];
 #pragma unroll
         for (int j = 0; j <= N; ++j) {
             float acc = 0.f;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (j == N ? 0 : 1 + j) + (c * 8 + part) * 4);
+            for (int c = 0; c < Chunks; ++c) {
+                const float4 k =
+                    *reinterpret_cast<const float4*>(row + kGdpK * (j == N ? 0 : 1 + j) + (c * LanesRow + part) * 4);
                 acc += s[4 * c] * k.x + s[4 * c + 1] * k.y + s[4 * c + 2] * k.z + s[4 * c + 3] * k.w;
             }
             x[j] = acc;
         }
 #pragma unroll
-        for (int off = 4; off >= 1; off >>= 1)
+        for (int off = LanesRow / 2; off >= 1; off >>= 1)
 #pragma unroll
             for (int j = 0; j <= N; ++j) x[j] += __shfl_xor_sync(0xffffffffu, x[j], off);
-        float sc[kScanRec];
+        constexpr int ScVecs = (N == 4) ? (kScanRec / 4) : 3;
+        float sc[ScVecs * 4];
 #pragma unroll
-        for (int i = 0; i < kScanRec / 4; ++i) {
+        for (int i = 0; i < ScVecs; ++i) {
             const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
             sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
         }
@@ -187,21 +257,38 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
         for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
         if (part == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
+        for (int c = 0; c < Chunks; ++c) {
             float a[4] = {s[4 * c] * decay, s[4 * c + 1] * decay, s[4 * c + 2] * decay, s[4 * c + 3] * decay};
 #pragma unroll
             for (int j = 0; j < N; ++j) {
-                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (1 + j) + (c * 8 + part) * 4);
+                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (1 + j) + (c * LanesRow + part) * 4);
                 a[0] += d[j] * k.x, a[1] += d[j] * k.y, a[2] += d[j] * k.z, a[3] += d[j] * k.w;
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
+    };
+    for (int bi = 0; bi < full_b; ++bi) {
+        const int sl = bi % kScanStages;
+        mbar_wait(full + sl, (bi / kScanStages) & 1);
+        const int r0 = bi * kScanBatchRows;
+        const float* bptr = stage + (size_t) sl * StageFloats;
+#pragma unroll 8
+        for (int b = 0; b < kScanBatchRows; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
+        __syncwarp();
+        if (lane == 0) mbar_arrive(empty + sl);
+    }
+    if (full_b * kScanBatchRows < rows) {
+        const int sl = full_b % kScanStages;
+        mbar_wait(full + sl, (full_b / kScanStages) & 1);
+        const int r0 = full_b * kScanBatchRows;
+        const float* bptr = stage + (size_t) sl * StageFloats;
+        for (int b = 0; b < rows - r0; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + sl);
     }
 #pragma unroll
-    for (int c = 0; c < 4; ++c)
-        *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) =
+    for (int c = 0; c < Chunks; ++c)
+        *reinterpret_cast<float4*>(orow + (c * LanesRow + part) * 4) =
             make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
 }
 
@@ -356,22 +443,37 @@ rms_norm_fp8_halves_kshard_kernel(const uint8_t* __restrict__ lo_codes, const ui
     }
 }
 
-template <int BlkWarps>
+template <int BlkWarps, int LanesRow>
 void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, cudaStream_t st) {
-    constexpr int BlkRows = BlkWarps * kScanRowsWarp;
+    constexpr int RowsWarp = 32 / LanesRow;
+    constexpr int BlkRows = BlkWarps * RowsWarp;
     const dim3 grid((unsigned) (s.heads * (kGdpV / BlkRows)));
     const auto go = [&](auto kernel, int n) {
         const size_t smem =
-            (size_t) kScanStages * (kGdpK * (1 + n) + kScanRec + n * BlkRows) * sizeof(float) + 2 * kScanStages * 8;
+            (size_t) kScanStages * kScanBatchRows * (kGdpK * (1 + n) + kScanRec + n * BlkRows) * sizeof(float) +
+            2 * kScanStages * 8;
+        if (smem > 48 * 1024) {
+            static int set_smem[16] = {};
+            int dev = 0;
+            cudaGetDevice(&dev);
+            const int di = (dev >= 0 && dev < 16) ? dev : 0;
+            if ((int) smem > set_smem[di]) {
+                if (const cudaError_t e =
+                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                    e != cudaSuccess)
+                    throw std::runtime_error(std::string("mistral5 gdp_scan_prompt_tp2 smem: ") + cudaGetErrorString(e));
+                set_smem[di] = (int) smem;
+            }
+        }
         bk::launch_pdl(kernel, grid, dim3((BlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
     };
     switch (s.n) {
-        case 1: go(gdp_scan_prompt_tp2_kernel<1, BlkWarps>, 1); break;
-        case 2: go(gdp_scan_prompt_tp2_kernel<2, BlkWarps>, 2); break;
-        case 3: go(gdp_scan_prompt_tp2_kernel<3, BlkWarps>, 3); break;
-        case 4: go(gdp_scan_prompt_tp2_kernel<4, BlkWarps>, 4); break;
+        case 1: go(gdp_scan_prompt_tp2_kernel<1, BlkWarps, LanesRow>, 1); break;
+        case 2: go(gdp_scan_prompt_tp2_kernel<2, BlkWarps, LanesRow>, 2); break;
+        case 3: go(gdp_scan_prompt_tp2_kernel<3, BlkWarps, LanesRow>, 3); break;
+        case 4: go(gdp_scan_prompt_tp2_kernel<4, BlkWarps, LanesRow>, 4); break;
         default: throw std::runtime_error("mistral5 gdp_scan_prompt_tp2: 1 to 4 Householder steps");
     }
 }
@@ -381,27 +483,31 @@ void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, void* stream) {
     if (rows <= 0 || s.heads <= 0) return;
+    // cp.async.cg requires 16-byte aligned global addresses; fall back to ops.cu baseline for unaligned odd shapes.
+    const bool aligned = ((ld_ab & 3) == 0) && (((s.heads * (1 + s.n)) & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(conv) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(ab) & 15) == 0);
+    if (!aligned) {
+        gdp_scan_prompt(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+        return;
+    }
     static const int env_warps = []() -> int {
         const char* e = std::getenv("BASALT_M5_GDP_SCAN_WARPS");
         if (!e || !*e) return 0;
         const int v = std::atoi(e);
-        return (v == 1 || v == 2 || v == 4) ? v : 0;
+        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0;
     }();
     int bw = env_warps;
     if (bw == 0) {
-        // Measured on 2x RTX 5070 Ti (sm_120, 70 SMs): gdp_scan_prompt is serial-chain latency-bound per value row,
-        // so keeping <= 1 CTA/SM matters more than filling every SM (heads=12, rows=4096, n=3:
-        // bw=4 [48 CTAs] = 0.98 ms, bw=2 [96 CTAs] = 1.42 ms, bw=1 [192 CTAs] = 1.81 ms;
-        // heads<=8 [<=64 CTAs] with bw=2 = 0.91 ms, 7% faster than bw=4's 0.98 ms).
+        // Measured on 2x RTX 5070 Ti (sm_120, 70 SMs): keep <= 1 CTA/SM with 1 consumer warp/SMSP.
+        // At heads=12, rows=14856, n=3: bw=4/l=8 (48 CTAs) = 2.11 ms vs bw=8/l=16 = 2.85 ms vs baseline 3.48 ms.
         bw = (s.heads * (kGdpV / 8) <= 70) ? 2 : 4;
     }
-    if (bw == 4) {
-        gdp_scan_prompt(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
-        return;
-    }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (bw == 1) launch_gdp_scan_tp2<1>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
-    else launch_gdp_scan_tp2<2>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
+    if (bw == 1) launch_gdp_scan_tp2<1, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
+    else if (bw == 2) launch_gdp_scan_tp2<2, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
+    else if (bw == 8) launch_gdp_scan_tp2<8, 16>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
+    else launch_gdp_scan_tp2<4, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
     check("gdp_scan_prompt_tp2");
 }
 
