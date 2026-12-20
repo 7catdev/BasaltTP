@@ -111,6 +111,30 @@ if(WIN32)
   endif()
 endif()
 
+# Optional host-CPU tuning and LTO (both off by default so portable builds stay generic x86-64/Arm64).
+set(BASALT_CPU_TUNE "" CACHE STRING "Opt-in host CPU -march/-mtune target (e.g. znver5 or native; empty = portable)")
+option(BASALT_LTO "Opt-in link-time optimization for host C/C++ targets" OFF)
+if(NOT MSVC)
+  if(BASALT_CPU_TUNE)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=${BASALT_CPU_TUNE}>
+                        $<$<COMPILE_LANGUAGE:C,CXX>:-mtune=${BASALT_CPU_TUNE}>)
+    if(BASALT_CPU_TUNE MATCHES "^znver[45]$")
+      add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mprefer-vector-width=512>)
+    endif()
+    message(STATUS "basalt: opt-in host CPU tune '${BASALT_CPU_TUNE}'")
+  endif()
+  if(BASALT_LTO)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      set(_basalt_lto_flag "-flto=auto")
+    else()
+      set(_basalt_lto_flag "-flto")
+    endif()
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${_basalt_lto_flag}>)
+    add_link_options(${_basalt_lto_flag})
+    message(STATUS "basalt: opt-in host LTO enabled (${_basalt_lto_flag})")
+  endif()
+endif()
+
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cuda_host_flags.cmake)
 
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
