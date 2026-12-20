@@ -228,7 +228,15 @@ __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float*
 // holding heads 0 and 1 of the 8 queries, the second heads 2 and 3. A thread then holds the four heads of one (query, key) in
 // its own accumulators and sums them in the order the shuffles did, (head 0 + head 1) + (head 2 + head 3), with no shuffle.
 // Every product and sum is a separate rounding (no fused multiply add), as before. The queries' A fragments stay in registers
-// for all the tiles, and the keys of the next tile are copied in while the MMAs of this one run.
+// for all the tiles, and the keys of the next tile are copied in while the MMAs of this one run. kStream: the scores are more
+// than L2 holds, so they go out with evict-first stores (st.global.cs) and leave the indexer keys in L2.
+template <bool kStream>
+__device__ __forceinline__ void st_score(float* p, float v) {
+    if constexpr (kStream) __stcs(p, v);
+    else *p = v;
+}
+
+template <bool kStream>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
@@ -309,23 +317,25 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 const int key = key0 + kk;
                 float* dst = row_dst + key;
                 if (pair_ok && key + 1 < n_row) {
-                    *reinterpret_cast<float2*>(dst) = make_float2(s[0], s[1]);
+                    if constexpr (kStream) __stcs(reinterpret_cast<float2*>(dst), make_float2(s[0], s[1]));
+                    else *reinterpret_cast<float2*>(dst) = make_float2(s[0], s[1]);
                 } else {
-                    if (key < n_row) dst[0] = s[0];
-                    if (key + 1 < n_row) dst[1] = s[1];
+                    if (key < n_row) st_score<kStream>(dst, s[0]);
+                    if (key + 1 < n_row) st_score<kStream>(dst + 1, s[1]);
                 }
             }
         }
     }
 }
 
+template <bool kStream>
 __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
                                                                       float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_wide_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
 // Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
@@ -741,8 +751,9 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
         const int64_t workers = std::max<int64_t>((tiles + kScoreTilesPerBlock - 1) / kScoreTilesPerBlock,
                                                   (2 * score_sm_count() + groups - 1) / groups);
         const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
-        bk::launch_pdl(idx_scores_kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores,
-                       ld);
+        const bool stream = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);   // more scores than L2 keeps
+        bk::launch_pdl(stream ? idx_scores_kernel<true> : idx_scores_kernel<false>, grid, dim3(kScoreWarps * 32), 0, st, qf,
+                       qw, pos, rows, top_k, c.idx, cs, scores, ld);
     }
     check("idx_scores");
 }

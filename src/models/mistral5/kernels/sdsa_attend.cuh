@@ -56,14 +56,16 @@ __device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
     return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
 }
 
+// Each signed code c as the float 2^23 + (c + 128) (its biased byte under the exponent of 2^23), less 2^23 + 128: exact
+// for all 256 codes, with no half conversions (TRT-LLM #22779).
 __device__ __forceinline__ uint2 int8x4_to_bf16x4(uint32_t c4) {
     const uint32_t u4 = c4 ^ 0x80808080u;
-    const uint32_t h0u = __byte_perm(u4, 0x00006400u, 0x5150u);
-    const uint32_t h1u = __byte_perm(u4, 0x00006400u, 0x5352u);
-    const __half2 bias = __float2half2_rn(-1152.0f);
-    const float2 f0 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h0u), bias));
-    const float2 f1 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h1u), bias));
-    return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
+    constexpr float kBias = -(8388608.0f + 128.0f);   // -(2^23 + 128)
+    const float f0 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7650u)) + kBias;
+    const float f1 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7651u)) + kBias;
+    const float f2 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7652u)) + kBias;
+    const float f3 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7653u)) + kBias;
+    return make_uint2(pack_bf16(f0, f1), pack_bf16(f2, f3));
 }
 
 template <KvFmt F>

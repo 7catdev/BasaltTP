@@ -361,16 +361,15 @@ void test_idx_scores_wide(cudaStream_t st, bool bench) {
             if ((int64_t) pos_h[(size_t) r] + 1 > kTop) pairs += (double) pos_h[(size_t) r] + 1;
         }
         int32_t* d_pos = dev(pos_h); uint64_t total = 0;
-        for (int mode = 0; mode < 3; ++mode) {
+        // modes: whole, pooled cache, split in two, split in calls of <= 32 MiB of scores (cached stores: the same bits as
+        // the whole call's evict-first stores when it is larger)
+        for (int mode = 0; mode < 4; ++mode) {
             const SdsaCache& c = mode == 1 ? cl : cp;
             ck(cudaMemsetAsync(d_sc, 0, (size_t) cs.rows * cs.ld * sizeof(float), st), "memset scores");
-            if (mode < 2) idx_scores(d_qf, d_qw, d_pos, cs.rows, kH, kTop, c, cs.depth, d_sc, cs.ld, st);
-            else {
-                const int sp = cs.rows / 2 + 5;
-                idx_scores(d_qf, d_qw, d_pos, sp, kH, kTop, c, cs.depth, d_sc, cs.ld, st);
-                idx_scores(d_qf + (size_t) sp * kH * kIdxDim, d_qw + (size_t) sp * kH, d_pos + sp, cs.rows - sp, kH,
-                           kTop, c, cs.depth, d_sc + (size_t) sp * cs.ld, cs.ld, st);
-            }
+            const int sp = mode < 2 ? cs.rows : mode == 2 ? cs.rows / 2 + 5 : (int) std::max<int64_t>(1, (32ll << 20) / (cs.ld * 4));
+            for (int r0 = 0; r0 < cs.rows; r0 += sp)
+                idx_scores(d_qf + (size_t) r0 * kH * kIdxDim, d_qw + (size_t) r0 * kH, d_pos + r0, std::min(sp, cs.rows - r0),
+                           kH, kTop, c, cs.depth, d_sc + (size_t) r0 * cs.ld, cs.ld, st);
             ck(cudaStreamSynchronize(st), "idx_scores wide");
             const auto h = host(d_sc, (size_t) cs.rows * cs.ld); char msg[180];
             if (mode == 0) {
@@ -399,7 +398,7 @@ void test_idx_scores_wide(cudaStream_t st, bool bench) {
                 std::snprintf(msg, sizeof(msg), "idx_scores wide r=%d d=%lld ld=%lld (max_rel=%.2e)", cs.rows, (long long) cs.depth, (long long) cs.ld, max_rel);
                 expect(max_rel < 1e-5 && bounds_ok, msg);
             } else {
-                std::snprintf(msg, sizeof(msg), "idx_scores wide r=%d d=%lld %s match", cs.rows, (long long) cs.depth, mode == 1 ? "pooled" : "split2");
+                std::snprintf(msg, sizeof(msg), "idx_scores wide r=%d d=%lld %s match", cs.rows, (long long) cs.depth, mode == 1 ? "pooled" : mode == 2 ? "split2" : "split <= 32 MiB");
                 expect(fnv64(h.data(), h.size()) == total, msg);
             }
         }
