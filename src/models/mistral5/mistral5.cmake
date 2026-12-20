@@ -1,8 +1,7 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu src/models/mistral5/kernels/tp_ops.cu
-  src/models/mistral5/kernels/prefill_tp2_ops.cu src/models/mistral5/kernels/gdp_scan_tc.cu
-  src/models/mistral5/kernels/tp_moe_dispatch.cu)
+  src/models/mistral5/kernels/prefill_tp2_ops.cu src/models/mistral5/kernels/gdp_scan_tc.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})

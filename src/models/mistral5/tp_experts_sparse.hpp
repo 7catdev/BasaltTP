@@ -11,16 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5::tp_ex_sparse {
-
-inline bool env_enabled() {
-    const char* e = std::getenv("BASALT_M5_TP_NO_SPARSE_DOWN");
-    return !(e && e[0] == '1');
-}
 
 // Permutes every RAM layer's W_down in place into 32-column-major groups BEFORE initial VRAM fill so RAM, GPU 0/1
 // VRAM (native_down_colmajor_sparse_kernel), and prefill staging (moe_mxfp8::Product::colmajor_w4) share the exact
@@ -28,7 +22,7 @@ inline bool env_enabled() {
 inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
                                std::vector<core::RamAllocation>& ram, std::vector<kernels::cpu::NativeFmt>& fmt,
                                size_t& down_off_out, size_t& down_bytes_out) {
-    if (!env_enabled() || !kernels::cpu::cpu_avx512_ok() || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
+    if (!kernels::cpu::cpu_avx512_ok() || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
         return false;
     const size_t db = core::mxfp4_down_bytes(width, n_ff_exp);
     const size_t up_b = (size_t) n_ff_exp * (size_t) (width / 32) * 17;

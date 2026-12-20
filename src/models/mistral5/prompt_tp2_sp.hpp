@@ -14,21 +14,11 @@
 #include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <vector>
 
 namespace basalt::models::mistral5::tp_pf {
-
-/// BASALT_M5_TP_PF_NO_SP=1 keeps the replicated residual (the A/B and KLD baseline).
-inline bool pf_sp_env() {
-    static const bool v = [] {
-        const char* e = std::getenv("BASALT_M5_TP_PF_NO_SP");
-        return !(e && e[0] == '1');
-    }();
-    return v;
-}
 
 /// Copy each rank's head-sharded gdp.ab weights onto the peer rank's SP arena so sp_post computes both own and peer
 /// heads from the hot local xb_slice without gathering BF16 attention inputs.
@@ -94,8 +84,6 @@ struct SpCtx {
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
-    bool gdp_overlap;
-    bool one_pass_rt;
     int cur = 0;   // the plane holding the current consumer's input
     bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
     bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
@@ -130,7 +118,7 @@ inline int sp_reads(SpCtx& c, const SpNext& nx, int s, PfStreamRead (&rd)[2]) {
         rd[0] = at;
         return 1;
     }
-    rd[0] = {{nb.moe.read, nb.moe.norm, c.one_pass_rt ? nullptr : w.xr + r0 * E, nullptr, c.p.xb + r0 * E}, nullptr};
+    rd[0] = {{nb.moe.read, nb.moe.norm, w.xr + r0 * E, nullptr, c.p.xb + r0 * E}, nullptr};
     rd[1] = at;
     return 2;
 }
@@ -178,21 +166,17 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         ra.n_expert = (int) NE, ra.n_embd = (int) E, ra.k = (int) k, ra.weight_scale = g.routed_scale,
         ra.gate = bk::RouterGate::Sigmoid;
         route_pf(g, p, w.xr + r0 * E, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
-                 w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb + r0 * E, c.one_pass_rt);
-        // The latent's MXFP8 (W4A4: MXFP4, half the code bytes) rows go to their place in the full [nr] planes (codes,
-        // then scales at scale_off(nr) / scale_off_fp4(nr)).
-        const bool fp4 = pf_w4a4_env();
-        const size_t cb = fp4 ? (size_t) LT / 2 : (size_t) LT;
+                 w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb + r0 * E);
+        // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
         uint8_t* scr = reinterpret_cast<uint8_t*>(p.xb_slice);
-        quantize_lat_pf(w.lat + r0 * LT, sn, LT, scr, st);
+        mx::quantize_tokens(w.lat + r0 * LT, sn, LT, LT, scr, st);
         uint8_t* xl = static_cast<uint8_t*>(p.xq_lat);
         uint8_t* xl_q = static_cast<uint8_t*>(q.xq_lat);
-        const size_t c_off = (size_t) r0 * cb;
-        const size_t s_off = (fp4 ? mx::scale_off_fp4(nr, LT) : mx::scale_off(nr, LT)) + (size_t) r0 * (LT / 32);
-        const size_t scr_s = fp4 ? mx::scale_off_fp4(sn, LT) : mx::scale_off(sn, LT);
-        cudaMemcpyAsync(xl + c_off, scr, (size_t) sn * cb, cudaMemcpyDeviceToDevice, st);
-        cudaMemcpyAsync(xl + s_off, scr + scr_s, (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice, st);
-        add(xl_q + c_off, xl + c_off, (size_t) sn * cb);
+        const size_t c_off = (size_t) r0 * LT, s_off = mx::scale_off(nr, LT) + (size_t) r0 * (LT / 32);
+        cudaMemcpyAsync(xl + c_off, scr, (size_t) sn * LT, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(xl + s_off, scr + mx::scale_off(sn, LT), (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice,
+                        st);
+        add(xl_q + c_off, xl + c_off, (size_t) sn * LT);
         add(xl_q + s_off, xl + s_off, (size_t) sn * (LT / 32));
         add(q.w.ids + r0 * k, w.ids + r0 * k, (size_t) sn * k * 4);
         add(q.w.rw + r0 * k, w.rw + r0 * k, (size_t) sn * k * 4);
@@ -306,7 +290,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     }
 
     const bool has_moe = b.moe.layer >= 0;
-    const bool defer_gdp_moe = has_moe && b.b.kind == Kind::Gdp && c.gdp_overlap;
+    const bool defer_gdp_moe = has_moe && b.b.kind == Kind::Gdp;
     const bool lat_bf16 = has_moe && bk::tp_sliced_bf16_fits(sync, nr, LT);
     const bool colmajor_dn = m.tp_experts() && m.tp_experts()->sparse_down();
     bk::TpSlicedF32 lat_sl{};
@@ -322,15 +306,16 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     auto experts = [&](const ExpertBufs& eb, float* out, cudaStream_t es) {
         const int l = b.moe.layer;
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
-        expert_products_pf(g, eb, p.up_ptrs + (size_t) l * NE, p.dn_ptrs + (size_t) l * NE, p.xq_lat, p.ids_mine,
-                           nr, out, es, colmajor_dn);
+        expert_products(g, eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
+                        p.ids_mine, nr, (int64_t) nr * k, out, es, colmajor_dn);
         if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
     };
     if (has_moe) {
-        // ids, rw and the latent's planes were gathered by the previous exchange.
+        // ids, rw and the latent's MXFP8 planes were gathered by the previous exchange.
         split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
         if (!defer_gdp_moe) {
             // H in dead_pool, not w.proj (p.eb.xq_h), which may hold sp_pre_next's own-slice in-proj / qkv. Nothing

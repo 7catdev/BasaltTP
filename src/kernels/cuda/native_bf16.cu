@@ -1,8 +1,6 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/native_bf16.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "native_mmvq_mx_epilogue.cuh"
 
 #include <cuda_runtime.h>
 #include <limits>
@@ -414,31 +412,33 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 // [0, b0_count) cover (w0, y0, n0), the rest (w1, y1, n1).  The block's rows are bulk-prefetched into L2 before pdl_wait
 // (constant data); x is the launch before's output: no __restrict__, its loads stay below pdl_wait.
 template <int BS, int PPT, int NT, int R>
-struct XsTile {
-    static constexpr int N_IN = 2 * BS * PPT, NW = BS / 32, S = NW + 1;
-    static constexpr int P = R * NT <= 1 ? 1 : R * NT <= 2 ? 2 : R * NT <= 4 ? 4 : R * NT <= 8 ? 8 : R * NT <= 16 ? 16 : 32;
-    static constexpr int SH = P == 32 ? 0 : P == 16 ? 1 : P == 8 ? 2 : P == 4 ? 3 : P == 2 ? 4 : 5;
+__global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
+    bf16_f32_mmvf_xs_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w0, float* __restrict__ y0,
+                            int64_t ldy0, int n0, const uint16_t* __restrict__ w1, float* __restrict__ y1, int64_t ldy1,
+                            int n1, int b0_count, int n_tok) {
+    constexpr int N_IN = 2 * BS * PPT, NW = BS / 32, S = NW + 1;
+    constexpr int P = R * NT <= 1 ? 1 : R * NT <= 2 ? 2 : R * NT <= 4 ? 4 : R * NT <= 8 ? 8 : R * NT <= 16 ? 16 : 32;
+    constexpr int SH = P == 32 ? 0 : P == 16 ? 1 : P == 8 ? 2 : P == 4 ? 3 : P == 2 ? 4 : 5;
     static_assert((NW == 6 || NW == 8) && R * NT <= 32, "6 or 8 warps, a warp's items");
-};
-
-// The rows [r0, r0 + R) prefetch of bf16_f32_mmvf_xs_kernel (thread 0, before pdl_wait: constant data).
-template <int N_IN, int R>
-__device__ __forceinline__ void xs_prefetch(const uint16_t* w, int r0, int n_out) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(w + (size_t) r0 * N_IN);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(w + (size_t) min(r0 + R, n_out) * N_IN);
-    const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
-    const uintptr_t hi = end & ~(uintptr_t) 15;
-    if (hi > lo) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi - lo)) : "memory");
-}
-
-// A block's R x NT sums (after pdl_wait; x at the tile's first token, n_tok the tile's tokens): warp 0's lane l < R NT
-// returns row l / NT, token l % NT (the other lanes and warps return 0).
-template <int BS, int PPT, int NT, int R>
-__device__ __forceinline__ float xs_sums(const float* x, int64_t ldx, const uint16_t* __restrict__ w, int n_out, int r0,
-                                         int n_tok) {
-    using T = XsTile<BS, PPT, NT, R>;
-    constexpr int N_IN = T::N_IN, NW = T::NW, S = T::S, P = T::P, SH = T::SH;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const bool hi = (int) blockIdx.x >= b0_count;
+    const uint16_t* const __restrict__ w = hi ? w1 : w0;
+    const int64_t ldy = hi ? ldy1 : ldy0;
+    const int n_out = hi ? n1 : n0;
+    const int r0 = (hi ? (int) blockIdx.x - b0_count : (int) blockIdx.x) * R;
+    if (t == 0) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(w + (size_t) r0 * N_IN);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(w + (size_t) min(r0 + R, n_out) * N_IN);
+        const uintptr_t lo = (base + 15) & ~(uintptr_t) 15;
+        const uintptr_t hi = end & ~(uintptr_t) 15;
+        if (hi > lo)
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(lo), "r"((uint32_t) (hi - lo)) : "memory");
+    }
+    pdl_wait();
+    const int k0 = blockIdx.y * NT;
+    float* const __restrict__ y = (hi ? y1 : y0) + (size_t) k0 * ldy;
+    x += (size_t) k0 * ldx;
+    n_tok = min(n_tok - k0, NT);
     float2 in[PPT][NT];
 #pragma unroll
     for (int ii = 0; ii < PPT; ++ii)
@@ -469,84 +469,17 @@ __device__ __forceinline__ float xs_sums(const float* x, int64_t ldx, const uint
     const float v = mmvf_reduce_scatter<P>(acc, lane);
     if ((lane & ((1 << SH) - 1)) == 0) partials[lane >> SH][warp] = v;
     __syncthreads();
-    float e = 0.0f;
     if (warp == 0 && lane < R * NT) {
         // the original's second warp sum over its 32 partials (warps 0..NW-1, then zeros): each partial added to a zero
         // first, then the xor tree 4, 2, 1 (with six warps the seventh and eighth are zeros, and q + 0 is q)
         float q[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) q[i] = i < NW ? partials[lane][i] + 0.0f : 0.0f;
-        e = NW == 8 ? ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]))
-                    : ((q[0] + q[4]) + q[2]) + ((q[1] + q[5]) + q[3]);
-    }
-    return e;
-}
-
-// bf16_f32_mmvf_kernel<BS> for n_in == 2 BS PPT (PPT pairs a thread), bit for bit, over a window of a few tokens: a
-// block holds its tile's NT activation rows and R weight rows' words in registers, every word in flight at once (a row
-// past n_out reads the last row again, its sums never stored); the R NT (row, token) sums, padded to P (a power of two),
-// leave the warps as one reduce-scatter (lane l: item l >> SH) and warp 0 adds the NW warps' partials in the original's
-// second mmvf_warp_sum tree (its zero lanes included).  One group of rows a block: on sm_120 walking several groups a
-// block (x read once for more rows) lost to the groups' serial latency.  Two weights sharing x as one launch: blocks
-// [0, b0_count) cover (w0, y0, n0), the rest (w1, y1, n1).  The block's rows are bulk-prefetched into L2 before pdl_wait
-// (constant data); x is the launch before's output: no __restrict__, its loads stay below pdl_wait.
-template <int BS, int PPT, int NT, int R>
-__global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
-    bf16_f32_mmvf_xs_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w0, float* __restrict__ y0,
-                            int64_t ldy0, int n0, const uint16_t* __restrict__ w1, float* __restrict__ y1, int64_t ldy1,
-                            int n1, int b0_count, int n_tok) {
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const bool hi = (int) blockIdx.x >= b0_count;
-    const uint16_t* const __restrict__ w = hi ? w1 : w0;
-    const int64_t ldy = hi ? ldy1 : ldy0;
-    const int n_out = hi ? n1 : n0;
-    const int r0 = (hi ? (int) blockIdx.x - b0_count : (int) blockIdx.x) * R;
-    if (t == 0) xs_prefetch<XsTile<BS, PPT, NT, R>::N_IN, R>(w, r0, n_out);
-    pdl_wait();
-    const int k0 = blockIdx.y * NT;
-    float* const __restrict__ y = (hi ? y1 : y0) + (size_t) k0 * ldy;
-    n_tok = min(n_tok - k0, NT);
-    const float e = xs_sums<BS, PPT, NT, R>(x + (size_t) k0 * ldx, ldx, w, n_out, r0, n_tok);
-    if (warp == 0 && lane < R * NT) {
+        const float e = NW == 8 ? ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]))
+                                : ((q[0] + q[4]) + q[2]) + ((q[1] + q[5]) + q[3]);
         const int r = lane / NT, k = lane % NT;
         if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
     }
-}
-
-// bf16_f32_mmvf_xs_kernel's sums (one weight, R a multiple of 4) plus add_in, as one rank's partial of a TP=2 decode
-// all-reduce: token k's n_out sums rounded to BF16 into y16[k * n_out ..] and the peer's inbox slot (the TP push of
-// native_mmvq_mx_epilogue.cuh). add_in (the launch before's output) and y16 are not __restrict__: read after pdl_wait.
-template <int BS, int PPT, int NT, int R>
-__global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
-    bf16_f32_mmvf_xs_push_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w, const float* add_in,
-                                 uint16_t* y16, int n_out, int n_tok, mx_epi::TpPushArgs push) {
-    static_assert(R % 4 == 0, "whole BF16 quads a block");
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int r0 = (int) blockIdx.x * R, k0 = (int) blockIdx.y * NT;
-    __shared__ uint64_t s_ep;
-    __shared__ float so[R][NT];
-    pdl_launch_dependents();
-    if (t == 0) xs_prefetch<XsTile<BS, PPT, NT, R>::N_IN, R>(w, r0, n_out);
-    pdl_wait();
-    if (t == 0) s_ep = mx_epi::tp_push_epoch(push);
-    n_tok = min(n_tok - k0, NT);
-    const float e = xs_sums<BS, PPT, NT, R>(x + (size_t) k0 * ldx, ldx, w, n_out, r0, n_tok);
-    if (warp == 0) {
-        if (lane < R * NT) {
-            const int r = lane / NT, k = lane % NT;
-            if (k < n_tok) so[r][k] = mx_epi::add_rn_noftz(add_in[(size_t) (k0 + k) * n_out + r0 + r], e);
-        }
-        __syncwarp();
-        if (lane < (R / 4) * NT) {
-            const int q = lane / NT, k = lane % NT;
-            if (k < n_tok)
-                mx_epi::tp_push_store(y16, mx_epi::tp_push_slot(push, s_ep), (size_t) (k0 + k) * n_out + r0 + 4 * q,
-                                      mx_epi::wire_bf16_pack4(so[4 * q][k], so[4 * q + 1][k], so[4 * q + 2][k],
-                                                              so[4 * q + 3][k]));
-        }
-    }
-    __syncthreads();
-    if (t == 0) mx_epi::tp_push_arrive(push, s_ep, gridDim.x * gridDim.y);
 }
 
 int sm_count() {
@@ -606,28 +539,6 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
 }
 
 }  // namespace
-
-bool bf16_gemv_fp32_mmvf_add_tp_push(const float* x, int64_t ldx, const uint16_t* w, const float* add_in,
-                                     uint16_t* y_bf16, int64_t n_in, int64_t n_out, int n_tok, const TpSync& sync,
-                                     void* stream) {
-    if (n_in != 384 || n_out <= 0 || n_out % 16 != 0 || n_out > std::numeric_limits<int>::max() || n_tok < 1 ||
-        n_tok > 16 || (ldx & 1) != 0 || !x || !w || !add_in || !y_bf16 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
-        (reinterpret_cast<uintptr_t>(w) & 3u) != 0 || (reinterpret_cast<uintptr_t>(y_bf16) & 7u) != 0 ||
-        !mx_epi::tp_push_fits(sync, n_tok, (int) n_out))
-        return false;
-    using Fn = void (*)(const float*, int64_t, const uint16_t*, const float*, uint16_t*, int, int, mx_epi::TpPushArgs);
-    // a multiple of 4 rows a block (any tile has the same bits): pairs of tokens on 16 rows push 32-byte runs, which
-    // measured faster than mmvf_xs's own tiles (8-byte runs at 4 rows a block) from 3 tokens up
-    int nt = 2, r = 16;
-    Fn fn = bf16_f32_mmvf_xs_push_kernel<192, 1, 2, 16>;
-    if (n_tok == 1) fn = bf16_f32_mmvf_xs_push_kernel<192, 1, 1, 8>, nt = 1, r = 8;
-    launch_pdl(fn, dim3((unsigned) (n_out / r), (unsigned) ((n_tok + nt - 1) / nt)), dim3(192), 0, (cudaStream_t) stream,
-               x, ldx, w, add_in, y_bf16, (int) n_out, n_tok, mx_epi::tp_push_args(sync));
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_add_tp_push launch: ") + cudaGetErrorString(e));
-    return true;
-}
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {

@@ -107,22 +107,6 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
-/// Fused single-CTA TP=2 MoE decode dispatch (rows <= kRows, n_expert == 512, k <= 16, width <= 1024, width % 32 == 0),
-/// one launch with the bits of router_select (sigmoid gate) + native_quantize_q8_1 + moe_plan + the choice log + moe_ring:
-///   1. top-k over `rlog` [rows][512] + `bias` [512] (may be null) -> `ids`, `rw` [rows][k] (and `d_log`, if not null);
-///   2. `lat` [rows][width] -> `exq` (q8_1 blocks);
-///   3. the grouped plan (`ex_ptr`, `ex_start`, `ex_ng`, `ex_dst`, `ex_tok`) of `ids` over the card's `tab` [512];
-///   4. `*layer_has_cpu` (if not null) = 1 when some pair has ring_tab[id] == 0 (ring_tab may be null: 0), the same on
-///      both ranks when both pass the same table;
-///   5. its dependents may launch before 6 (pdl_launch_dependents);
-///   6. with `bell` (rank 0) and a pair off the cards: moe_ring's hand-off of `ids_m`, `x_m` (the rows with such a pair),
-///      the ticket and the ring (one PCIe round trip: the ticket's read-back).
-void tp_moe_route_plan_ring_q8(const float* rlog, const float* bias, float weight_scale, const float* lat, int rows,
-                               int k, int width, int layer, const unsigned long long* tab,
-                               const unsigned long long* ring_tab, int32_t* ids, float* rw, int32_t* d_log, void* exq,
-                               unsigned long long* ex_ptr, int32_t* ex_start, int32_t* ex_ng, int32_t* ex_dst,
-                               int32_t* ex_tok, uint8_t* layer_has_cpu, float* x_m, int32_t* ids_m, MoeBell* bell,
-                               uint32_t* seq, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -303,15 +287,11 @@ void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int3
 
 /// Same as `tp_latent_combine_allreduce_norm`, with optional fused Rank 0 CPU doorbell wait + host-row merge
 /// (when `bell != nullptr`, any slot with `ring_tab[id] == 0` waits on `bell->done` and reads `host_rows` via `.cv`,
-/// eliminating the separate `moe_merge` kernel launch and intermediate global copy). With `skip_if_zero`, both ranks
-/// skip the whole exchange (no epoch) when the device byte is 0: the latent already went out with the attention's
-/// all-reduce (tp_ar_attn_moe_stream_step); the fused path only (rows * width within the inbox, width <= 4096).
+/// eliminating the separate `moe_merge` kernel launch and intermediate global copy).
 void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
                                     int rows, int k, int width, const float* norm, float eps, float* out,
                                     const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
-                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream,
-                                    const void* pf_ptr = nullptr, size_t pf_bytes = 0,
-                                    const uint8_t* skip_if_zero = nullptr);
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream);
 
 /// Broadcasts `n` (1..128) device `int32_t` from Rank 0 (`val[0..n)`) to Rank 1 (`val[0..n)`) over `sync`'s 4-slot ring
 /// in one exchange (a verify window's picks to Rank 1's MTP rows).
@@ -327,42 +307,7 @@ void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const floa
 /// launch with zero intermediate `update` global round-trip and stream loads overlapped behind P2P flight time.
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                       int width, const basalt::kernels::TpSync& sync, void* stream,
-                       const void* pf_ptr = nullptr, size_t pf_bytes = 0);
-
-/// D3, the decode fusions (session_tp2.cpp): the up projection's fused ReLU^2 q8_1 epilogue
-/// (basalt::kernels::native_mxfp8_mmvq_relu2_q8_1) unless BASALT_M5_TP_NO_D3=1 (read once).
-bool tp_d3_enabled();
-/// D3's producer-fused all-reduce, opt-in: BASALT_M5_TP_D3=1 (read once; and not BASALT_M5_TP_NO_D3=1). Off by default:
-/// on 2 x RTX 5070 Ti over P2P the producer's per-block system fence and small BF16 runs cost more than the fused
-/// exchange saves (tp_ops_test BASALT_BENCH_AR=1: 7-14% slower a GEMV + all-reduce pair at 1..9 rows).
-bool tp_ar_d3_push_on();
-/// Whether tp_ar_stream_step's exchange of these rows and reads over `sync` may be split into a producer GEMV that
-/// pushes its BF16 wire itself (basalt::kernels::native_mxfp8_mmvq_tp_push, bf16_gemv_fp32_mmvf_add_tp_push) and
-/// tp_ar_stream_step_consume: tp_ar_d3_push_on, a P2P pair on the BF16 wire (tp_dec_ar_wire_mode: no fp32 or fp8 pin
-/// or BASALT_M5_TP_DEC_AR), 1..16 rows, tp_ar_stream_step's fused shape (width % 128 == 0 up to 4096, rows x width
-/// within the inbox) and FP32 reads only. Both ranks get the same answer.
-bool tp_ar_d3_ok(int rows, int width, const StreamRead* reads, int n_reads, const basalt::kernels::TpSync& sync);
-/// tp_ar_stream_step's consumer half after such a producer: `update_bf16` holds this rank's [rows][width] BF16 partial
-/// (the producer's local copy), the peer's is in this rank's inbox; no push, no signal, just the wait, the rank-0-first
-/// sum, the stream step and the reads: the bits of tp_ar_stream_step on the BF16 wire fed the producer's FP32 output
-/// (both ranks the same). Requires tp_ar_d3_ok's shape (not its switch: the tests run it either way).
-void tp_ar_stream_step_consume(float* streams, const uint16_t* update_bf16, const float* write, const float* retain,
-                               float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width,
-                               const basalt::kernels::TpSync& sync, void* stream, const void* pf_ptr = nullptr,
-                               size_t pf_bytes = 0);
-
-/// tp_ar_stream_step (no update2) with the MoE latent's all-reduce in the same exchange when `layer_has_cpu` is null or
-/// its device byte is 0: the slot carries [update (the BASALT_M5_TP_DEC_AR wire) | the masked weighted latent sum of
-/// tp_latent_combine_allreduce_norm, FP32], and `lat_out` [rows][lat_width] = rms_norm(lat_r0 + lat_r1) * lat_norm, the
-/// bits of tp_latent_combine_allreduce_norm. When the byte is not 0 only `update` goes and `lat_out` is untouched (then
-/// tp_latent_merge_allreduce_norm(..., skip_if_zero = layer_has_cpu) does the latent). Both ranks must read the same
-/// byte. Graph-capture & PDL safe; both ranks write the same bits.
-void tp_ar_attn_moe_stream_step(float* streams, const float* update, const float* write, const float* retain,
-                                float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                                int width, const float* ex_rows, const float* rw, const int32_t* ids,
-                                const uint8_t* own_mask, int k, int lat_width, const float* lat_norm, float* lat_out,
-                                const uint8_t* layer_has_cpu, const basalt::kernels::TpSync& sync, void* stream);
+                       int width, const basalt::kernels::TpSync& sync, void* stream);
 
 /// Batched multi-layer DeltaProduct state settle scan: updates `state[l]` in place over `rows` recorded steps for all
 /// `n_layers` GDP layers in one launch (replaces the 32-launch loop in `settle_tp2` when drafts reject).

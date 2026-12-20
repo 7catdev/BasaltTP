@@ -724,9 +724,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("TP=2 sharded draft head 2-bit screen out of VRAM");
     }
 
-    // Sharded 2-bit verify-head proxy (disable via BASALT_M5_TP_NO_VHEAD=1).
+    // Sharded 2-bit verify-head proxy.
     const bool want_vhead =
-        (!std::getenv("BASALT_M5_TP_NO_VHEAD") || std::getenv("BASALT_M5_TP_NO_VHEAD")[0] != '1') &&
         bk::mx_vhead_supported((int) E, (int) head_[0].rows, kRows) &&
         bk::mx_vhead_supported((int) E, (int) head_[1].rows, kRows);
     if (want_vhead) {

@@ -11,9 +11,9 @@
 //           streams (in = nullptr step, same plan) and gather B's plane and rows, with A's own rows of `in` overwritten
 //           after the pushes are queued (own-slice after-push products); and with B on another plan, a write-only
 //           exchange then a gather-only one. Streams, planes and rows bit-identical to a fused write + separate gather.
-//   Test 10: sp_post's latent planes (MXFP8, and MXFP4 for BASALT_M5_TP_PF_W4A4=1): each slice quantized on its own and
-//           copied to its place in the full [nr] planes (codes at r0 * code bytes, scales at scale_off(nr) + r0 * LT/32)
-//           byte-equal to quantizing all nr rows at once (run from test_sp_multipass).
+//   Test 10: sp_post's MXFP8 latent planes: each slice quantized on its own and copied to its place in the full [nr]
+//           planes (codes at r0 * LT, scales at scale_off(nr) + r0 * LT/32) byte-equal to quantizing all nr rows at
+//           once (run from test_sp_multipass).
 
 namespace sp_test {
 
@@ -324,30 +324,23 @@ void test_sp_lat_planes() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     DBuf<float> d_lat(0, h_lat.size());
     d_lat.up(h_lat);
-    for (const bool fp4 : {false, true}) {
-        const size_t bytes = fp4 ? mx::act_bytes_fp4(NR, LT) : mx::act_bytes(NR, LT);
-        const size_t cb = fp4 ? LT / 2 : LT;
-        DBuf<uint8_t> whole(0, bytes), placed(0, bytes), scr(0, bytes);
-        if (fp4) mx::quantize_tokens_fp4(d_lat.p, NR, LT, LT, whole.p, st);
-        else mx::quantize_tokens(d_lat.p, NR, LT, LT, whole.p, st);
-        for (int s = 0; s + 1 < (int) (sizeof(r0s) / sizeof(r0s[0])); ++s) {
-            const int r0 = r0s[s], sn = r0s[s + 1] - r0s[s];
-            const float* x = d_lat.p + (size_t) r0 * LT;
-            if (fp4) mx::quantize_tokens_fp4(x, sn, LT, LT, scr.p, st);
-            else mx::quantize_tokens(x, sn, LT, LT, scr.p, st);
-            const size_t s_off = (fp4 ? mx::scale_off_fp4(NR, LT) : mx::scale_off(NR, LT)) + (size_t) r0 * (LT / 32);
-            const size_t scr_s = fp4 ? mx::scale_off_fp4(sn, LT) : mx::scale_off(sn, LT);
-            CK(cudaMemcpyAsync(placed.p + (size_t) r0 * cb, scr.p, (size_t) sn * cb, cudaMemcpyDeviceToDevice, st));
-            CK(cudaMemcpyAsync(placed.p + s_off, scr.p + scr_s, (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice, st));
-        }
-        CK(cudaStreamSynchronize(st));
-        CK(cudaGetLastError());
-        const auto a = whole.down(), b = placed.down();
-        const size_t used = (fp4 ? mx::scale_off_fp4(NR, LT) : mx::scale_off(NR, LT)) + (size_t) NR * (LT / 32);
-        expect(byte_diffs(a.data(), b.data(), used) == 0 && used <= bytes,
-               "sp latent planes %s: %d rows in 3 slices placed byte-equal to one quantize (%zu bytes)",
-               fp4 ? "MXFP4 (W4A4)" : "MXFP8", NR, used);
+    const size_t bytes = mx::act_bytes(NR, LT);
+    DBuf<uint8_t> whole(0, bytes), placed(0, bytes), scr(0, bytes);
+    mx::quantize_tokens(d_lat.p, NR, LT, LT, whole.p, st);
+    for (int s = 0; s + 1 < (int) (sizeof(r0s) / sizeof(r0s[0])); ++s) {
+        const int r0 = r0s[s], sn = r0s[s + 1] - r0s[s];
+        mx::quantize_tokens(d_lat.p + (size_t) r0 * LT, sn, LT, LT, scr.p, st);
+        const size_t s_off = mx::scale_off(NR, LT) + (size_t) r0 * (LT / 32);
+        CK(cudaMemcpyAsync(placed.p + (size_t) r0 * LT, scr.p, (size_t) sn * LT, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(placed.p + s_off, scr.p + mx::scale_off(sn, LT), (size_t) sn * (LT / 32),
+                           cudaMemcpyDeviceToDevice, st));
     }
+    CK(cudaStreamSynchronize(st));
+    CK(cudaGetLastError());
+    const auto a = whole.down(), b = placed.down();
+    const size_t used = mx::scale_off(NR, LT) + (size_t) NR * (LT / 32);
+    expect(byte_diffs(a.data(), b.data(), used) == 0 && used <= bytes,
+           "sp latent planes MXFP8: %d rows in 3 slices placed byte-equal to one quantize (%zu bytes)", NR, used);
     CK(cudaStreamDestroy(st));
 }
 

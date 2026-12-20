@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,52 +34,8 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 64 * kMiB;
 constexpr int kTpMaxChunk = 16384;
 
-inline bool pf_bf16_streams_env() {
-    static const bool v = [] {
-        const char* e = std::getenv("BASALT_M5_TP_PF_BF16_STREAMS");
-        return e && e[0] == '1';
-    }();
-    return v;
-}
-
-/// BASALT_M5_TP_PF_1PASS_ROUTE=1|0 picks the one-pass (BF16 hi) or two-pass (hi + lo) router; unset, `dflt`.
-inline bool pf_one_pass_route(bool dflt) {
-    const char* e = std::getenv("BASALT_M5_TP_PF_1PASS_ROUTE");
-    if (e && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
-    return dflt;
-}
-
-/// BASALT_M5_TP_PF_W4A4=1: the routed experts' W_up reads MXFP4 latent planes on the SM120 mxf4nvf4 W4A4 tensor cores
-/// (W_down stays W4A8). Opt-in: the latent is rounded to E2M1 instead of E4M3.
-inline bool pf_w4a4_env() {
-    static const bool v = [] {
-        const char* e = std::getenv("BASALT_M5_TP_PF_W4A4");
-        return e && e[0] == '1';
-    }();
-    return v;
-}
-
-inline void* stream_row_ptr(void* base, int64_t r0, int64_t E, bool bf16_streams) {
-    const size_t off = (size_t) r0 * (size_t) kStreams * (size_t) E;
-    return bf16_streams ? static_cast<void*>(static_cast<uint16_t*>(base) + off)
-                        : static_cast<void*>(static_cast<float*>(base) + off);
-}
-
-inline void pf_embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, void* streams,
-                             bool bf16_streams, cudaStream_t st) {
-    if (bf16_streams) embed_streams_bf16(table, tokens, rows, width, static_cast<uint16_t*>(streams), st);
-    else embed_streams(table, tokens, rows, width, static_cast<float*>(streams), st);
-}
-
-inline void pf_stream_step(void* streams, const float* update, const float* update2, const float* write,
-                           const float* retain, float max_forget, const PfStreamRead* reads, int n_reads, float eps,
-                           int rows, int width, bool bf16_streams, cudaStream_t st) {
-    if (bf16_streams)
-        stream_step_bf16_streams(static_cast<uint16_t*>(streams), update, update2, write, retain, max_forget, reads,
-                                 n_reads, eps, rows, width, st);
-    else
-        stream_step_pf(static_cast<float*>(streams), update, update2, write, retain, max_forget, reads, n_reads, eps,
-                       rows, width, st);
+inline float* stream_row_ptr(void* base, int64_t r0, int64_t E) {
+    return static_cast<float*>(base) + (size_t) r0 * (size_t) kStreams * (size_t) E;
 }
 
 struct TpStaged {
@@ -138,13 +93,12 @@ inline size_t sp_plane_bytes(int64_t R, int64_t E) {
 // sit contiguously in dead_pool so #3388 side-stream expert_products aliases (gdp_xq_h, gdp_ex_rows) over them with
 // zero conflict against w.proj, w.conv, w.ab, w.go, w.gn, w.lat, w.ids, w.rw, or p.xq_lat.
 template <class A>
-void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool need_xln, A&& a,
-                    bool bf16_streams = false, int stream_rows = 0) {
+void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool need_xln, A&& a, int stream_rows = 0) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     const size_t srows = (size_t) (stream_rows > 0 ? stream_rows : R);
-    w.streams = (float*) a(srows * (size_t) kStreams * (size_t) E * (bf16_streams ? 2u : 4u));
+    w.streams = (float*) a(srows * (size_t) kStreams * (size_t) E * 4u);
     const int64_t pw = std::max<int64_t>({(int64_t) g.gdp.conv_cols() + g.gdp.out_cols(),
                                           (int64_t) g.n_head * g.head_dim + 2 * g.head_dim, 2 * E});
     const size_t proj_b = std::max<size_t>({(size_t) R * (size_t) pw * 4, ExpertBufs::hidden_bytes(g, R),
@@ -171,12 +125,11 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
 }
 
 template <class A>
-void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool bf16_streams = false,
-                     bool sp = false) {
+void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool sp = false) {
     const Geometry& g = m.local_geo();
     const int64_t R = rows, E = g.n_embd, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * E);
-    lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, bf16_streams, sp ? sp_stream_rows(rows) : 0);
+    lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, sp ? sp_stream_rows(rows) : 0);
     const size_t xq_b = mx::act_bytes(R, wide);
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
@@ -243,28 +196,27 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     }
 }
 
-inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool bf16_streams = false,
-                                bool sp = false) {
+inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false) {
     TpRankPf tmp;
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, tmp, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, bf16_streams, sp);
+    }, sp);
     const uint64_t arena = core::cuda_malloc_bytes(off);
     const uint64_t sl_elems = (uint64_t) rows * (uint64_t) m.local_geo().n_embd;
     return arena + (sl_elems / 2) * 8 + 8 * kMiB;
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool bf16_streams = false, bool sp = false) {
+                                 bool sp = false) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, bf16_streams, sp);
+    }, sp);
     uint8_t* arena = nullptr;
     if (const cudaError_t e = cudaMalloc((void**) &arena, off); e != cudaSuccess) return e;
     p.bufs.push_back(arena);
@@ -273,7 +225,7 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         uint8_t* ptr = arena + cur;
         cur += align256(b);
         return ptr;
-    }, bf16_streams, sp);
+    }, sp);
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
@@ -380,52 +332,15 @@ inline void bf16_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, co
 
 inline void route_pf(const Geometry& g, TpRankPf& p, const float* x, int rows, const uint16_t* router,
                      const float* bias, const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids,
-                     float* rw, float* lat, cudaStream_t st, uint16_t* x_bf16_mut = nullptr, bool one_pass = false) {
+                     float* rw, float* lat, cudaStream_t st, uint16_t* x_bf16_mut = nullptr) {
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
     uint16_t* xb = x_bf16_mut ? x_bf16_mut : p.xb;
     if (!x_bf16_mut) bk::f32_to_bf16_bulk(x, xb, n, st);
     gemm_xb_pf(p, lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st, xb);
     gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, false, st, xb);
-    if (!one_pass) {
-        bf16_lo(x, xb, n, st);
-        gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, true, st, xb);
-    }
+    bf16_lo(x, xb, n, st);
+    gemm_xb_pf(p, router, g.n_expert, E, rows, rlog, g.n_expert, true, st, xb);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
-}
-
-/// The latent rows' planes the routed experts' W_up reads: MXFP4 (act_bytes_fp4) under pf_w4a4_env, else MXFP8.
-inline void quantize_lat_pf(const float* lat, int64_t rows, int64_t LT, void* dst, cudaStream_t st) {
-    if (pf_w4a4_env()) mx::quantize_tokens_fp4(lat, rows, LT, LT, dst, st);
-    else mx::quantize_tokens(lat, rows, LT, LT, dst, st);
-}
-
-/// expert_products (prompt.cpp) of `rows` rows on the latent planes quantize_lat_pf wrote; under pf_w4a4_env the same
-/// sort and products with W_up on the W4A4 kernel (act_fp4), W_down unchanged (W4A8 on the MXFP8 H planes).
-inline void expert_products_pf(const Geometry& g, const ExpertBufs& b, const void* const* up_ptrs,
-                               const void* const* dn_ptrs, const void* xq_lat, const int32_t* ids, int rows, float* out,
-                               cudaStream_t st, bool colmajor_down) {
-    const auto* up_blobs = reinterpret_cast<const unsigned long long*>(up_ptrs);
-    const auto* dn_blobs = reinterpret_cast<const unsigned long long*>(dn_ptrs);
-    const int64_t max_pairs = (int64_t) rows * g.n_used;
-    if (!pf_w4a4_env()) {
-        expert_products(g, b, up_blobs, dn_blobs, xq_lat, rows, ids, rows, max_pairs, out, st, colmajor_down);
-        return;
-    }
-    const int NE = g.n_expert;
-    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;
-    up.blobs = up_blobs, up.w_rows = g.n_ff_exp, up.w_cols = g.n_latent, up.n = NE;
-    up.act = xq_lat, up.act_rows = rows, up.act_fp4 = true, up.w_mxfp4 = true;
-    up.bounds = b.bounds, up.blk_off = b.blk, up.blocks = mx::max_blocks_w4(max_pairs, NE), up.ids = b.tok;
-    up.relu2_act = b.xq_h, up.relu2_rows = max_pairs, up.relu2_cap = g.clamp;
-    mx::run(up, st);
-    mx::Product dn = up;
-    dn.relu2_act = nullptr, dn.act_fp4 = false;
-    dn.blobs = dn_blobs, dn.w_rows = g.n_latent, dn.w_cols = g.n_ff_exp;
-    dn.act = b.xq_h, dn.act_rows = max_pairs, dn.ids = nullptr, dn.dst_ids = b.dst;
-    dn.dst = out, dn.ld_dst = g.n_latent, dn.colmajor_w4 = colmajor_down;
-    mx::run(dn, st);
 }
 
 inline void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
@@ -513,7 +428,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
 
 // Warm ALL prefill CUDA kernels & cuBLAS on a tiny temporary 256-row arena (freed immediately) so Rep 1 hits
 // zero lazy-load context syncs behind start_rank_pf H2D.
-inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_streams = false) {
+inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     const cudaStream_t st = m.stream(r);
     const Geometry& g = m.local_geo();
     const int E = g.n_embd, W = 256;
@@ -540,23 +455,13 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
     const auto* fp8_z = reinterpret_cast<const uint8_t*>(tmp.xb);
     stream_step_fp8_halves(w.streams, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
                            g.rms_eps, 1, E, st);
-    if (bf16_streams) {
-        auto* bs = reinterpret_cast<uint16_t*>(w.streams);
-        embed_streams_bf16(m.embedding(), w.io, 1, E, bs, st);
-        stream_step_bf16_streams(bs, nullptr, nullptr, nullptr, nullptr, g.max_forget, &prd, 1, g.rms_eps, 1, E, st);
-        stream_step_fp8_halves_bf16_streams(bs, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain,
-                                            g.max_forget, &prd, 1, g.rms_eps, 1, E, st);
-        stream_step_bf16_halves_bf16_streams(bs, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
-                                             g.rms_eps, 1, E, st);
-    } else {
-        stream_step_pf(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &prd, 1, g.rms_eps, 1, E, st);
-        stream_step_fp8_halves_pf(w.streams, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget,
-                                  &prd, 1, g.rms_eps, 1, E, st);
-        stream_step_bf16_halves_pf(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
-                                   g.rms_eps, 1, E, st);
-        stream_step_sp_pf(w.streams, w.xa, w.xa, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
-                          g.rms_eps, 1, E, st);
-    }
+    stream_step_pf(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &prd, 1, g.rms_eps, 1, E, st);
+    stream_step_fp8_halves_pf(w.streams, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget,
+                              &prd, 1, g.rms_eps, 1, E, st);
+    stream_step_bf16_halves_pf(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
+                               g.rms_eps, 1, E, st);
+    stream_step_sp_pf(w.streams, w.xa, w.xa, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &prd, 1,
+                      g.rms_eps, 1, E, st);
     f32_to_bf16_strided(w.xa, E, tmp.xb, 1, E, st);
     bf16_lo(w.xa, tmp.xb, E, st);
     add(w.xa, w.xa, w.upd, E, st);
@@ -636,10 +541,11 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r, bool bf16_
     cudaMemsetAsync(w.ids, 0xff, (size_t) W * g.n_used * 4, st);
     cudaMemsetAsync(tmp.pf_mask, 0, (size_t) g.n_expert, st);
     split_peer_ids(w.ids, tmp.pf_mask, tmp.ids_skip, tmp.ids_mine, g.n_used, st);
-    // The production latent quantize and products (W_up on W4A4 under BASALT_M5_TP_PF_W4A4=1).
-    quantize_lat_pf(w.lat, W, g.n_latent, tmp.xq_lat, st);
+    mx::quantize_tokens(w.lat, W, g.n_latent, g.n_latent, tmp.xq_lat, st);
     const bool colmajor_dn = m.tp_experts() && m.tp_experts()->sparse_down();
-    expert_products_pf(g, tmp.eb, tmp.up_ptrs, tmp.dn_ptrs, tmp.xq_lat, w.ids, W, w.ex_rows, st, colmajor_dn);
+    expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
+                    reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
+                    (int64_t) W * g.n_used, w.ex_rows, st, colmajor_dn);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);
@@ -728,7 +634,7 @@ inline void warm_tp_exchange(Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1) {
 template <class Produce, class Between, class OnSlice>
 bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_xln, float* tmp_f32, void* streams,
                     const float* write, const float* retain, float max_forget, const PfStreamRead* reads, int n_reads,
-                    float eps, int rows, int E, bool f32_ag, bool fp8_ag, bool bf16_streams, const bk::TpSync& sync,
+                    float eps, int rows, int E, bool fp8_ag, const bk::TpSync& sync,
                     cudaStream_t st, Produce&& produce, Between&& between, OnSlice&& on_slice,
                     const uint16_t* slice_bf16_base = nullptr, void* slice_mxfp8_base = nullptr) {
     auto slice_reads = [&](int r0, int sn, PfStreamRead (&sr)[2], bool allow_mx) {
@@ -747,7 +653,7 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
                                   : nullptr;
         }
     };
-    if (fp8_ag && !f32_ag && bk::tp_sliced_fp8_fits(sync, rows, E)) {
+    if (fp8_ag && bk::tp_sliced_fp8_fits(sync, rows, E)) {
         bk::TpSlicedFp8 sl = bk::tp_sliced_begin_fp8(in_f32, rows, E, sync, st, std::forward<Produce>(produce), in_f32_2);
         between();
         for (int s = 0; s < sl.slices; ++s) {
@@ -757,18 +663,13 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
             bk::tp_sliced_slice_fp8(sl, s, sync, st, lc, ls, hc, hs);
             PfStreamRead sr[2];
             slice_reads(r0, sn, sr, true);
-            void* sptr = stream_row_ptr(streams, r0, E, bf16_streams);
-            if (bf16_streams)
-                stream_step_fp8_halves_bf16_streams(static_cast<uint16_t*>(sptr), lc, ls, hc, hs, write, retain,
-                                                    max_forget, sr, n_reads, eps, sn, E, st);
-            else
-                stream_step_fp8_halves_pf(static_cast<float*>(sptr), lc, ls, hc, hs, write, retain, max_forget, sr,
-                                          n_reads, eps, sn, E, st);
+            stream_step_fp8_halves_pf(stream_row_ptr(streams, r0, E), lc, ls, hc, hs, write, retain, max_forget, sr,
+                                      n_reads, eps, sn, E, st);
             on_slice(r0, sn);
         }
         bk::tp_sliced_end_fp8(sl, sync, st);
         return true;
-    } else if (!f32_ag && bk::tp_sliced_bf16_fits(sync, rows, E)) {
+    } else if (bk::tp_sliced_bf16_fits(sync, rows, E)) {
         bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(in_f32, rows, E, sync, st, std::forward<Produce>(produce), in_f32_2);
         between();
         for (int s = 0; s < sl.slices; ++s) {
@@ -778,36 +679,12 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
             bk::tp_sliced_slice_bf16(sl, s, sync, st, lo, hi);
             PfStreamRead sr[2];
             slice_reads(r0, sn, sr, true);
-            void* sptr = stream_row_ptr(streams, r0, E, bf16_streams);
-            if (bf16_streams)
-                stream_step_bf16_halves_bf16_streams(static_cast<uint16_t*>(sptr), lo, hi, write, retain, max_forget,
-                                                     sr, n_reads, eps, sn, E, st);
-            else
-                stream_step_bf16_halves_pf(static_cast<float*>(sptr), lo, hi, write, retain, max_forget, sr, n_reads,
-                                           eps, sn, E, st);
+            stream_step_bf16_halves_pf(stream_row_ptr(streams, r0, E), lo, hi, write, retain, max_forget, sr, n_reads,
+                                       eps, sn, E, st);
             on_slice(r0, sn);
         }
         bk::tp_sliced_end_bf16(sl, sync, st);
         return true;
-    } else if (f32_ag) {
-        auto prod_wrap = [&](int r0, int sn) {
-            produce(r0, sn);
-            if (in_f32_2) add(in_f32 + (size_t) r0 * E, in_f32_2 + (size_t) r0 * E,
-                              const_cast<float*>(in_f32) + (size_t) r0 * E, (int64_t) sn * E, st);
-        };
-        bk::TpSlicedF32 sl = bk::tp_sliced_begin_f32(in_f32, scratch_xln, rows, E, sync, st, prod_wrap);
-        between();
-        for (int s = 0; s < sl.slices; ++s) {
-            int r0 = 0, sn = 0;
-            bk::tp_sliced_f32_rows(sl, s, r0, sn);
-            const float* o32 = bk::tp_sliced_slice_f32(sl, s, sync, st);
-            PfStreamRead sr[2];
-            slice_reads(r0, sn, sr, false);
-            pf_stream_step(stream_row_ptr(streams, r0, E, bf16_streams), o32, nullptr, write, retain, max_forget, sr,
-                           n_reads, eps, sn, E, bf16_streams, st);
-        }
-        bk::tp_sliced_end_f32(sl, sync, st);
-        return false;
     } else {
         auto prod_wrap = [&](int r0, int sn) {
             produce(r0, sn);
@@ -823,8 +700,8 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
             bf16_to_f32_bulk(s16, tmp_f32 + (size_t) r0 * E, (int64_t) sn * E, st);
             PfStreamRead sr[2];
             slice_reads(r0, sn, sr, false);
-            pf_stream_step(stream_row_ptr(streams, r0, E, bf16_streams), tmp_f32 + (size_t) r0 * E, nullptr, write,
-                           retain, max_forget, sr, n_reads, eps, sn, E, bf16_streams, st);
+            stream_step_pf(stream_row_ptr(streams, r0, E), tmp_f32 + (size_t) r0 * E, nullptr, write, retain,
+                           max_forget, sr, n_reads, eps, sn, E, st);
         }
         bk::tp_sliced_end(sl, sync, st);
         between();

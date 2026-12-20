@@ -261,7 +261,6 @@ private:
         Drafts ds;
         std::map<uint64_t, core::CapturedGraph> graphs;
         std::map<uint64_t, core::CapturedGraph> settle_graphs;
-        std::map<uint64_t, core::CapturedGraph> div_graphs;
     };
     bool init_tp2(std::string& err);
     void destroy_tp2();
@@ -288,7 +287,6 @@ private:
     // session_tp2_draft.cpp: draft-in-verify (D5), the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
-    bool div_run_tp2(int rows, int64_t keys, std::string& err);   // a sampled window's, after its draw
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
@@ -344,7 +342,7 @@ private:
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP's caches hold the positions before it; h_last_ is the row before it
-    // Draft-in-verify (TP=2, BASALT_M5_TP_NO_DIV=1 turns it off): a verify window whose MTP cache holds every position
+    // Draft-in-verify (TP=2, greedy windows): a verify window whose MTP cache holds every position
     // before it runs its rows' MTP step (tap[i], pick[i]) at its positions, so its settle needs no MTP history and the
     // drafter's first step for the accepted row (the first whose pick is not the next row's token) is already made.
     int64_t mtp_exact_ = -1;                 // one-shot, set by draft_begin_tp2: the next window at it with mtp_anchor_
@@ -357,8 +355,6 @@ private:
     float div_prob_ = 0.f;
     int32_t* div_d_[2] = {};                 // device [4] per rank: the accepted row, its draft, its probability (bits)
     int32_t* div_h_ = nullptr;               // pinned [4]: rank 0's
-    std::map<uint64_t, core::CapturedGraph> div_graphs_;
-    std::set<uint64_t> div_nocapture_;
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

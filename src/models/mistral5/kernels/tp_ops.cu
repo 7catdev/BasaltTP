@@ -22,8 +22,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -144,14 +142,6 @@ __device__ __forceinline__ float4 masked_vec(const Slots& s, const float* e, con
         }
     }
     return acc;
-}
-
-__device__ __forceinline__ void prefetch_l2_slice(const void* ptr, size_t bytes, int tid, int nthreads, int blk, int nblks) {
-    const size_t cap = bytes < (4ull << 20) ? bytes : (4ull << 20);
-    const size_t stride = (size_t) nblks * (size_t) nthreads * 128;
-    const uint8_t* p = static_cast<const uint8_t*>(ptr);
-    for (size_t off = ((size_t) blk * (size_t) nthreads + (size_t) tid) * 128; off < cap; off += stride)
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + off));
 }
 
 // Thread 0 of each block: our pushes are out, the peer's are in (the multi-block form: the last block to arrive publishes
@@ -278,12 +268,8 @@ template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
 tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
                          const float* norm, float eps, float* out, const unsigned long long* ring_tab,
-                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa, const void* pf_ptr,
-                         size_t pf_bytes, const uint8_t* skip_z, const uint8_t* skip_nz) {
+                         const float* host_rows, MoeBell* bell, const uint32_t* seq, SyncArgs sa) {
     bk::pdl_wait();
-    // gated off (the latent rode the attention's exchange, or rides the merge after it): no epoch on either rank, as
-    // both read the same byte
-    if ((skip_z && *skip_z == 0) || (skip_nz && *skip_nz != 0)) return;
     __shared__ uint64_t s_ep;
     __shared__ uint32_t s_host_ok;
     const int tid = threadIdx.x;
@@ -322,8 +308,6 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     if (tid == 0)
         exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
-    else if (tid >= 32 && pf_ptr)
-        prefetch_l2_slice(pf_ptr, pf_bytes, tid - 32, kRowThreads - 32, blockIdx.x, gridDim.x);
     __syncthreads();
 
     float ss = 0.f;
@@ -682,12 +666,10 @@ void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const
     check("latent_masked_sum");
 }
 
-namespace {
-// tp_latent_merge_allreduce_norm, gated on a device byte: skipped when *skip_z == 0 or *skip_nz != 0.
-void latent_merge(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int rows, int k,
-                  int width, const float* norm, float eps, float* out, const unsigned long long* ring_tab,
-                  const float* host_rows, MoeBell* bell, const uint32_t* seq, const TpSync& sync, void* stream,
-                  const void* pf_ptr, size_t pf_bytes, const uint8_t* skip_z, const uint8_t* skip_nz) {
+void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                    int rows, int k, int width, const float* norm, float eps, float* out,
+                                    const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
     if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
     need_sync(sync, "tp_latent_merge_allreduce_norm");
@@ -697,8 +679,6 @@ void latent_merge(const float* e, const float* w, const int32_t* ids, const uint
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
-        if (skip_z || skip_nz)
-            throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: a gated latent needs the fused path");
         if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
@@ -710,7 +690,7 @@ void latent_merge(const float* e, const float* w, const int32_t* ids, const uint
     const bool merge = bell != nullptr && ring_tab != nullptr && host_rows != nullptr && seq != nullptr;
     auto launch = [&](auto fn, const unsigned long long* rt, const float* hr, MoeBell* bl, const uint32_t* sq) {
         bk::launch_pdl(fn, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask, k, width, norm, eps, out, rt, hr,
-                       bl, sq, sa, pf_ptr, pf_bytes, skip_z, skip_nz);
+                       bl, sq, sa);
     };
     if (merge) {
         if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, true>, ring_tab, host_rows, bell, seq);
@@ -722,16 +702,6 @@ void latent_merge(const float* e, const float* w, const int32_t* ids, const uint
         else launch(tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
     }
     check("tp_latent_merge_allreduce_norm");
-}
-}  // namespace
-
-void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
-                                    int rows, int k, int width, const float* norm, float eps, float* out,
-                                    const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
-                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream,
-                                    const void* pf_ptr, size_t pf_bytes, const uint8_t* skip_if_zero) {
-    latent_merge(e, w, ids, own_mask, rows, k, width, norm, eps, out, ring_tab, host_rows, bell, seq, sync, stream,
-                 pf_ptr, pf_bytes, skip_if_zero, nullptr);
 }
 
 void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
@@ -766,48 +736,32 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 }
 
 // The decode stream step's wire (0 fp32, 1 bf16, 2 fp8): set >= 0 pins it (the parity test's A/B), -1 unpins it, and -2
-// reads it for a link: the pin, else BASALT_M5_TP_DEC_AR (fp32 | bf16 | fp8, read once), else bf16 over P2P and fp32
-// over host memory. The pin and the environment are read on the host at launch, so a captured graph keeps its wire.
+// reads it for a link: the pin, else bf16 over P2P and fp32 over host memory. The pin is read on the host at launch, so
+// a captured graph keeps its wire.
 int tp_dec_ar_wire_mode(int set, bool p2p);   // also declared by tp_ops_test_wire.inc
 int tp_dec_ar_wire_mode(int set, bool p2p) {
     static std::atomic<int> pin{-1};
-    static const int env = [] {
-        const char* e = std::getenv("BASALT_M5_TP_DEC_AR");
-        if (!e || !*e) return -1;
-        if (!std::strcmp(e, "fp32")) return (int) kWireF32;
-        if (!std::strcmp(e, "bf16")) return (int) kWireBF16;
-        if (!std::strcmp(e, "fp8")) return (int) kWireFP8;
-        throw std::runtime_error(std::string("mistral5: BASALT_M5_TP_DEC_AR must be fp32, bf16 or fp8, not ") + e);
-    }();
     if (set >= -1) {
         pin.store(set > kWireFP8 ? -1 : set, std::memory_order_relaxed);
         return set;
     }
     if (const int p = pin.load(std::memory_order_relaxed); p >= 0) return p;
-    if (env >= 0) return env;
     return p2p ? kWireBF16 : kWireF32;
 }
 
 namespace {
-// The decode stream step's launch: a block a row, over the link and the wire (kLat: the latent rides along, a.lat).
-template <bool kLat>
+// The decode stream step's launch: a block a row, over the link and the wire.
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, int wire, cudaStream_t cs) {
     const bool multi = rows > 1, u2 = a.update2 != nullptr;
     const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
     auto go = [&](auto wc) {
         constexpr int w = decltype(wc)::value;
-        if constexpr (kLat) {   // no update2
-            if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false, true>, g, b, 0, cs, a, sa);
-            else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false, true>, g, b, 0, cs, a, sa);
-            else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false, true>, g, b, 0, cs, a, sa);
-        } else {
-            if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-            else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-            else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-            else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-            else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-            else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
-        }
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
+        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
+        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
     };
     switch (wire) {
     case kWireBF16: go(std::integral_constant<int, kWireBF16>{}); break;
@@ -819,8 +773,7 @@ void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p,
 
 void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
                        const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                       int width, const basalt::kernels::TpSync& sync, void* stream, const void* pf_ptr,
-                       size_t pf_bytes) {
+                       int width, const basalt::kernels::TpSync& sync, void* stream) {
     if (rows <= 0 || width <= 0) return;
     if (n_reads < 0 || n_reads > 2 || !write || !retain || !update)
         throw std::runtime_error("mistral5 tp_ar_stream_step: bad arguments");
@@ -841,49 +794,11 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
-    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}, pf_ptr, pf_bytes, {}};
+    TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     const bool p2p = sync.link == TpLink::P2P;
-    launch_ar_step<false>(a, sync_args(sync), rows, p2p, tp_dec_ar_wire_mode(-2, p2p), cs);
+    launch_ar_step(a, sync_args(sync), rows, p2p, tp_dec_ar_wire_mode(-2, p2p), cs);
     check("tp_ar_stream_step");
-}
-
-void tp_ar_attn_moe_stream_step(float* streams, const float* update, const float* write, const float* retain,
-                                float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
-                                int width, const float* ex_rows, const float* rw, const int32_t* ids,
-                                const uint8_t* own_mask, int k, int lat_width, const float* lat_norm, float* lat_out,
-                                const uint8_t* layer_has_cpu, const basalt::kernels::TpSync& sync, void* stream) {
-    if (rows <= 0 || width <= 0) return;
-    if (n_reads < 0 || n_reads > 2 || !write || !retain || !update || k < 1 || k > kSlotsMax || lat_width <= 0)
-        throw std::runtime_error("mistral5 tp_ar_attn_moe_stream_step: bad arguments");
-    need_sync(sync, "tp_ar_attn_moe_stream_step");
-    bool al = aligned16(streams) && aligned16(update) && aligned16(ex_rows) && aligned16(lat_norm) && aligned16(lat_out);
-    bool bf16 = false;
-    for (int j = 0; j < n_reads; ++j) {
-        al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
-        bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out == nullptr;
-    }
-    if (!al) throw std::runtime_error("mistral5 tp_ar_attn_moe_stream_step: 16-byte alignment required");
-    // the slot: [rows x the wire's row | 16-byte pad | rows x lat_width FP32]
-    const bool p2p = sync.link == TpLink::P2P;
-    const int wire = tp_dec_ar_wire_mode(-2, p2p);
-    const int64_t row_b = wire == kWireF32 ? 4ll * width : wire == kWireBF16 ? 2ll * width : width + width / 32;
-    const int64_t off = ((int64_t) rows * row_b + 15) & ~15ll;
-    const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap && (lat_width & 3) == 0 &&
-                      lat_width <= width && lat_width <= 1024 &&
-                      off + (int64_t) rows * lat_width * 4 <= (int64_t) sync.max_f32_elems * 4;
-    if (!fast) {   // two exchanges: the update's, then the latent's unless the merge after it takes the latent
-        tp_ar_stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, sync,
-                          stream);
-        latent_merge(ex_rows, rw, ids, own_mask, rows, k, lat_width, lat_norm, eps, lat_out, nullptr, nullptr, nullptr,
-                     nullptr, sync, stream, nullptr, 0, nullptr, layer_has_cpu);
-        return;
-    }
-    TpStepArgs a{streams, update, nullptr, write, retain, max_forget, eps, width, n_reads, {}, nullptr, 0, {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    a.lat = LatArgs{ex_rows, rw, ids, own_mask, layer_has_cpu, lat_norm, lat_out, k, lat_width, (int) off};
-    launch_ar_step<true>(a, sync_args(sync), rows, p2p, wire, (cudaStream_t) stream);
-    check("tp_ar_attn_moe_stream_step");
 }
 
 void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const float* rec_ab, int64_t ab_layer_stride,

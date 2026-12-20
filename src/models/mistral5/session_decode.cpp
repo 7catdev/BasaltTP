@@ -9,7 +9,6 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -57,17 +56,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
             // holding every position before it; greedy picks run its MTP rows in the window's graph. Drawn picks would run
             // them in a graph of their own after draw(), its first draft screened before draft_ctx takes the anchor: on
-            // sampled conv/prose that cost draft length (2.01 -> 1.80) and ~6-10 tok/s, so greedy windows only unless
-            // BASALT_M5_TP_DIV_SAMPLED=1.
-            static const bool no_div = [] { const char* e = std::getenv("BASALT_M5_TP_NO_DIV"); return e && e[0] == '1'; }();
-            static const bool div_sampled = [] {
-                const char* e = std::getenv("BASALT_M5_TP_DIV_SAMPLED");
-                return e && e[0] == '1';
-            }();
-            const bool div = !no_div && (keep_mode == 1 || div_sampled) && div_fits(n) && r.tokens && t0 == 0 && last &&
+            // sampled text that cost draft length and decode speed, so greedy windows only.
+            const bool div = keep_mode == 1 && div_fits(n) && r.tokens && t0 == 0 && last &&
                              head == n && mtp_exact_ == r.pos && mtp_anchor_ == r.tokens[0] && mtp_next_ == r.pos - 1;
             mtp_exact_ = -1;
-            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits, div && keep_mode == 1))
+            if (!forward_tp2(r.tokens + t0, n, r.pos + t0, head, keep_mode, err, exact_logits, div))
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = head;
@@ -87,7 +80,6 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 p = pick_h_;
             } else {
                 p = draw(r, t0, head, stream_, err);
-                if (p && div && !div_run_tp2(n, keys_of(r.pos + n - 1), err)) return {model::Status::Error, "mistral5: " + err};
             }
             if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};

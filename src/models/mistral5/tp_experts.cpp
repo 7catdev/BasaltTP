@@ -23,7 +23,6 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -39,7 +38,7 @@ constexpr int kAdmitUses = 2;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
 constexpr int kClaimsPerRow = 128;
-constexpr int kDefaultPromoteCap = 1024;   // uncapped default (override via BASALT_M5_TP_PROMOTE_CAP for A/B)
+constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
 constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a prompt borrows at a time
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
@@ -59,11 +58,9 @@ cudaError_t record(cudaEvent_t ev, cudaStream_t st) {
     cudaStreamIsCapturing(st, &cs);
     return cudaEventRecordWithFlags(ev, st, cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
 }
-// Asymmetric 9/16 (56.25%) hotness skew toward GPU 1: GPU 0 also serves CPU doorbell, logits gather, sampling, and
-// host sync (+210-237 us/cycle measured on symmetric 50/50). Set BASALT_M5_TP_SYM_SNAKE=1 for symmetric A/B.
+// Asymmetric 9/16 hotness skew toward GPU 1: GPU 0 also serves the CPU doorbell, the logits gather, sampling and the
+// host sync.
 int snake(int rr) {
-    static const bool sym = [] { const char* e = std::getenv("BASALT_M5_TP_SYM_SNAKE"); return e && e[0] == '1'; }();
-    if (sym) return (rr % 4 == 0 || rr % 4 == 3) ? 1 : 0;
     static constexpr uint16_t kMask = 0x55ADu;   // 9 bits set -> GPU 1 at {0,2,3,5,7,8,10,12,14}, GPU 0 at {1,4,6,9,11,13,15}
     return (kMask >> (rr & 15)) & 1;
 }
@@ -352,12 +349,8 @@ struct TpExpertStore::Impl {
             for (uint16_t& u : looks) u >>= 1;
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
-        static const int win_cap = [] {
-            if (const char* e = std::getenv("BASALT_M5_TP_PROMOTE_CAP"); e && e[0]) return std::max(0, std::atoi(e));
-            return kDefaultPromoteCap;
-        }();
         int claims = 0;
-        const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), win_cap);
+        const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), kPromoteCap);
         const int per_card = std::max(1, (cap + 1) / 2);
         std::vector<int> uniq, cand;
         for (int l = 0; l < NM; ++l) {

@@ -15,12 +15,7 @@
 //     - Double-buffered hybrid producer (TMA bulk_copy PackedPre + cp.async.cg V).
 //     - Holds FP32 S[16][128] in registers across 8 consumer warps (exact match to mma.m16n8k16 A-layout, 0 shuffles).
 //     - Bank-conflict-free Ut[16][56] and w_all[4][8][16][24], software-pipelined S update, float2 output stores.
-//     - Default kSplitS=false (1.58 ms at R=16384 H=12 N=3 vs 1.79 ms kSplitS=true; CPU FP64 out rel=3.37e-3, st rel=4.00e-3).
-//       BASALT_M5_GDP_SCAN_TC=2 selects kSplitS=true; =0 falls back to gdp_scan_prompt_tp2.
-//     - Note: Single-CTA fused A-in-B (48/24 CTAs) and SlimPre (re-reading Q/K in Stage B) were benchmarked on RTX 5070 Ti:
-//       * Fused A-in-B: 5.12-5.60 ms (producer 14993 cyc/chunk vs consumer 2271 cyc/chunk: 3.2x slower).
-//       * SlimPre:      1.91-1.99 ms (Stage A 0.57 ms, Stage B 1.33 ms due to 4x Q/K L2/LSU amplification).
-//       * PackedPre:    1.58 ms      (Stage A 0.76 ms @ 97.4% peak BW, Stage B 0.82 ms; fastest & passes all parity!).
+//     - S enters the MMAs as one BF16 term (its rounding residual is not split off).
 //     - SM120 invariant: fence.proxy.async.shared::cta + __syncwarp() before every mbar_arrive(empty).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -31,7 +26,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -416,7 +410,6 @@ struct StageBSmem {
     alignas(16) StageBWork wk;              // 28928 B
 };                                          // Total: 77632 B (75.8 KiB <= 101376 B SM120 limit)
 
-template <bool kSplitS>
 __global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
 gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv,
                            const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
@@ -512,21 +505,11 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
         }
 
         // 1. SQ^T + all 3 SK^T blocks from FP32 S[16][16] (zero shuffles) -> single reduction barrier.
-        uint32_t s_hi[4], s_lo[4];
+        uint32_t s_hi[4];
         s_hi[0] = pack_bf16x2(s0[0], s0[1]);
         s_hi[1] = pack_bf16x2(s0[2], s0[3]);
         s_hi[2] = pack_bf16x2(s1[0], s1[1]);
         s_hi[3] = pack_bf16x2(s1[2], s1[3]);
-        if constexpr (kSplitS) {
-            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_hi[0]));
-            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_hi[1]));
-            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_hi[2]));
-            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_hi[3]));
-            s_lo[0] = pack_bf16x2(s0[0] - f0.x, s0[1] - f0.y);
-            s_lo[1] = pack_bf16x2(s0[2] - f1.x, s0[3] - f1.y);
-            s_lo[2] = pack_bf16x2(s1[0] - f2.x, s1[1] - f2.y);
-            s_lo[3] = pack_bf16x2(s1[2] - f3.x, s1[3] - f3.y);
-        }
         auto store_wall = [&](int slot, const float d0[4], const float d1[4]) {
             *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g][2 * t]) = __floats2bfloat162_rn(d0[0], d0[1]);
             *reinterpret_cast<__nv_bfloat162*>(&wk.w_all[slot][wl][g + 8][2 * t]) = __floats2bfloat162_rn(d0[2], d0[3]);
@@ -540,7 +523,6 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
                 float d0[4] = {0.f, 0.f, 0.f, 0.f}, d1[4] = {0.f, 0.f, 0.f, 0.f};
                 ldsm_x2(b0, mat + (r_off + br) * kGdpK + swz_bf16(r_off + br, bc));
                 ldsm_x2(b1, mat + (r_off + br + 8) * kGdpK + swz_bf16(r_off + br + 8, bc));
-                if constexpr (kSplitS) { mma_bf16(d0, s_lo, b0); mma_bf16(d1, s_lo, b1); }
                 mma_bf16(d0, s_hi, b0);
                 mma_bf16(d1, s_hi, b1);
                 store_wall(slot, d0, d1);
@@ -674,17 +656,12 @@ PackedPre* get_workspace(int dev, size_t need_chunks) {
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
     if (rows <= 0 || s.heads <= 0) return;
-    static const int mode = []() -> int {
-        const char* e = std::getenv("BASALT_M5_GDP_SCAN_TC");
-        if (!e || !*e) return 1;
-        return std::atoi(e);
-    }();
     const bool aligned = ((ld_ab & 3) == 0) && (ld_ab >= (int64_t) s.heads * (1 + s.n + s.rec_n())) &&
                          ((reinterpret_cast<uintptr_t>(conv) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(ab) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state_out) & 15) == 0);
-    if (mode == 0 || rows < 64 || s.n != kTcN || !state || !state_out || !aligned) {
+    if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned) {
         gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
         return;
     }
@@ -709,8 +686,7 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kSmemB = sizeof(StageBSmem);
     static_assert(kSmemB <= 101376, "StageBSmem exceeds SM120 dynamic SMEM limit");
-    static std::atomic<int> set_smem[64][2];
-    const int mi = (mode == 2) ? 1 : 0; // mode 1 (default): kSplitS=false; mode 2: kSplitS=true
+    static std::atomic<int> set_smem[64];
     const int64_t conv_cols = s.conv_cols();
     const int64_t out_cols = s.out_cols();
 
@@ -729,22 +705,17 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                        ab_s, ld_ab, sn, s.heads, n_chunks, ws);
         check_tc("gdp_scan_tc_stage_a");
 
-        auto go = [&](auto kernel) {
-            const bool cached = dev >= 0 && dev < 64;
-            if (!cached || (int) kSmemB > set_smem[dev][mi].load(std::memory_order_acquire)) {
-                if (const cudaError_t e =
-                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
-                    e != cudaSuccess)
-                    throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") +
-                                             cudaGetErrorString(e));
-                if (cached) set_smem[dev][mi].store((int) kSmemB, std::memory_order_release);
-            }
-            const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
-            bk::launch_pdl(kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in, state_out, sn,
-                           s.heads, n_chunks, out_s);
-        };
-        if (mi == 1) go(gdp_scan_tc_stage_b_kernel<true>);
-        else go(gdp_scan_tc_stage_b_kernel<false>);
+        const bool cached = dev >= 0 && dev < 64;
+        if (!cached || (int) kSmemB > set_smem[dev].load(std::memory_order_acquire)) {
+            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
+                e != cudaSuccess)
+                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
+            if (cached) set_smem[dev].store((int) kSmemB, std::memory_order_release);
+        }
+        const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
+        bk::launch_pdl(gdp_scan_tc_stage_b_kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in,
+                       state_out, sn, s.heads, n_chunks, out_s);
         check_tc("gdp_scan_tc_stage_b");
     }
 }

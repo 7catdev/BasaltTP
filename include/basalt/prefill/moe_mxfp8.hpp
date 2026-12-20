@@ -20,15 +20,6 @@ size_t act_bytes(int64_t rows, int64_t cols);
 /// Where the scale plane of those planes starts: the codes rounded up to 16 bytes.
 inline size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
-/// Bytes of MXFP4 activation planes for `tokens` rows of `cols` values (cols a multiple of 64):
-/// E2M1 nibble pairs [tokens][cols / 2] (block-32 layout matching block_mxfp4: value j low nibble of byte j,
-/// value j + 16 high nibble of byte j), then UE8M0 block scales [tokens][cols / 32].
-size_t act_bytes_fp4(int64_t tokens, int64_t cols);
-/// Where the scale plane of MXFP4 activation planes starts: the codes rounded up to 16 bytes.
-inline size_t scale_off_fp4(int64_t tokens, int64_t cols) {
-    return ((size_t) tokens * (size_t) (cols >> 1) + 15) & ~(size_t) 15;
-}
-
 /// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024).
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1) / kBlockTokens + n; }
@@ -39,8 +30,6 @@ inline int64_t max_blocks_w4(int64_t rows, int n) { return (rows + kBlockTokensW
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
-/// Quantizes `tokens` FP32 rows (`ld` floats apart) into MXFP4 activation planes (block-32 E2M1 pairs + UE8M0 scales).
-void quantize_tokens_fp4(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* dst, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
@@ -87,9 +76,6 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
-    /// With w_mxfp4: activations are MXFP4 planes (act_bytes_fp4 / quantize_tokens_fp4, w_cols a multiple of 64),
-    /// dispatched to the SM120 mxf4nvf4 2X m16n8k64 W4A4 kernel.
-    bool act_fp4 = false;
     /// With w_mxfp4: the matrix in the column-major layout of kernels::cpu::mxfp4_permute_down_colmajor (groups of 32
     /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
     /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.

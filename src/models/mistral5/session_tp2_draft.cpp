@@ -173,59 +173,6 @@ bool Session::div_fits(int rows) const {
     return m_.mtp(0) != nullptr && rows >= 1 && rows <= kRows && w <= 4096 && rows * w <= m_.tp_dec(0).max_f32_elems;
 }
 
-// A sampled window's MTP rows (its picks are drawn after its graph): both ranks' graph of div_rows_tp2 by (keys, rows).
-bool Session::div_run_tp2(int rows, int64_t keys, std::string& err) {
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) rows;
-    bool direct = div_nocapture_.count(key) != 0;
-    if (!direct && !(div_graphs_.count(key) && r1_.div_graphs.count(key))) {
-        if (div_graphs_.size() >= 8) {
-            div_graphs_.clear();
-            m_.tp_worker().run([&] { r1_.div_graphs.clear(); });
-        }
-        auto do_cap = [&](int rank, core::CapturedGraph& gr, std::string& er) -> bool {
-            const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-            try {
-                const bk::PdlScope pdl(true, true);
-                if (!gr.begin(st, er)) return false;
-                div_rows_tp2(rank, rank == 0 ? w_ : r1_.w, rows, keys);
-                return gr.end(st, er);
-            } catch (const std::exception& e) { er = e.what(); return false; }
-        };
-        core::CapturedGraph gr0, gr1;
-        bool cap0 = false, cap1 = false;
-        std::string e0, e1;
-        m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
-        if (cap0 && cap1) {
-            div_graphs_.emplace(key, std::move(gr0));
-            m_.tp_worker().run([&] { r1_.div_graphs.emplace(key, std::move(gr1)); });
-        } else {
-            (void) cudaGetLastError();
-            m_.tp_worker().run([&] { (void) cudaGetLastError(); });
-            div_nocapture_.insert(key);
-            direct = true;
-        }
-    }
-    bool ok0 = false, ok1 = false;
-    std::string e0, e1;
-    auto run_rank = [&](int rank, std::string& er) -> bool {
-        const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-        if (!m_.tp_gate().arrive(rank)) { er = "TP=2 draft-in-verify gate aborted"; return false; }
-        try {
-            const bk::PdlScope pdl(true, true);
-            if (!direct) { if (!(rank == 0 ? div_graphs_ : r1_.div_graphs).at(key).launch(st, er)) { m_.tp_abort_all(); return false; } }
-            else div_rows_tp2(rank, rank == 0 ? w_ : r1_.w, rows, keys);
-        } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
-        return cudaGetLastError() == cudaSuccess;
-    };
-    m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
-    if (!ok0 || !ok1) {
-        std::string re; (void) m_.tp_recover_all(2000, re);
-        err = "TP=2 draft-in-verify: " + (!ok0 ? e0 : e1);
-        return false;
-    }
-    return true;
-}
-
 model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) { div_ready_ = false; return r; }
     // draft-in-verify: the window settled at pos made the first draft from the anchor's row (same inputs, same bits), so

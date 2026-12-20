@@ -12,7 +12,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -493,22 +492,9 @@ void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
         gdp_scan_prompt(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
         return;
     }
-    static const int env_warps = []() -> int {
-        const char* e = std::getenv("BASALT_M5_GDP_SCAN_WARPS");
-        if (!e || !*e) return 0;
-        const int v = std::atoi(e);
-        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 0;
-    }();
-    int bw = env_warps;
-    if (bw == 0) {
-        // Measured on 2x RTX 5070 Ti (sm_120, 70 SMs): keep <= 1 CTA/SM with 1 consumer warp/SMSP.
-        // At heads=12, rows=14856, n=3: bw=4/l=8 (48 CTAs) = 2.11 ms vs bw=8/l=16 = 2.85 ms vs baseline 3.48 ms.
-        bw = (s.heads * (kGdpV / 8) <= 70) ? 2 : 4;
-    }
+    // At most one CTA an SM with one consumer warp an SMSP: two warps a block when the heads' blocks fit 70 SMs.
     const cudaStream_t st = (cudaStream_t) stream;
-    if (bw == 1) launch_gdp_scan_tp2<1, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
-    else if (bw == 2) launch_gdp_scan_tp2<2, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
-    else if (bw == 8) launch_gdp_scan_tp2<8, 16>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
+    if (s.heads * (kGdpV / 8) <= 70) launch_gdp_scan_tp2<2, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
     else launch_gdp_scan_tp2<4, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
     check("gdp_scan_prompt_tp2");
 }
@@ -527,11 +513,7 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
         pr[j] = {reads[j], nullptr};
         any_q = any_q || (reads[j].out_q != nullptr);
     }
-    static const bool use_v4 = [] {
-        const char* e = std::getenv("BASALT_M5_TP_FP8_SCALAR");
-        return !(e && e[0] == '1');
-    }();
-    if (use_v4 && !any_q && width <= 4096 && (width % 128) == 0) {
+    if (!any_q && width <= 4096 && (width % 128) == 0) {
         stream_step_fp8_halves_pf(streams, lo_codes, lo_scales, hi_codes, hi_scales, write, retain, max_forget, pr,
                                   n_reads, eps, rows, width, stream);
         return;
