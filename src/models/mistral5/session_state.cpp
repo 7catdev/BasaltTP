@@ -110,6 +110,7 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
     if (prompt_->began()) return 0;
+    const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex) return 0;
@@ -126,8 +127,9 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
                 if (!ok[1]) cudaGetLastError();
             });
         if (!ok[0] || !ok[1]) return 0;
-        const uint64_t grow0 = positions > backed_ ? pk_.growth(positions) : 0;
-        const uint64_t grow1 = positions > backed_ ? r1_.pk.growth(positions) : 0;
+        // Held reservoir floor pages serve growth without allocating new device VRAM.
+        const uint64_t grow0 = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool(0).reservoir.free_bytes()) : 0;
+        const uint64_t grow1 = positions > backed_ ? net_grow(r1_.pk.growth(positions), m_.kv_pool(1).reservoir.free_bytes()) : 0;
         const uint64_t after0 = fr[0] > grow0 ? fr[0] - grow0 : 0;
         const uint64_t after1 = fr[1] > grow1 ? fr[1] - grow1 : 0;
         if (const uint64_t closed = ex->closed_wanted(after0, after1); closed > 0) return closed;
@@ -148,7 +150,7 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    const uint64_t grow = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool().reservoir.free_bytes()) : 0;
     const uint64_t after = free_b > grow ? free_b - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
     if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
@@ -173,6 +175,19 @@ void Session::kv_room_take() {
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex || ex->closed_wanted(0, 0) == 0) return;
+        size_t fr[2] = {}, tot[2] = {};
+        bool ok[2] = {};
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
+                if (!ok[0]) cudaGetLastError();
+            },
+            [&] {
+                ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
+                if (!ok[1]) cudaGetLastError();
+            });
+        if (!ok[0] || !ok[1] || (fr[0] <= ex->free_floor() && fr[1] <= ex->free_floor())) return;
         m_.tp_worker().run_pair(
             [&] { const core::OnDevice on(m_.device(0)); cudaDeviceSynchronize(); },
             [&] { cudaDeviceSynchronize(); });
@@ -193,9 +208,23 @@ void Session::kv_room_take() {
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
     const core::OnDevice on(m_.device());
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    if (free_b <= t->free_floor()) return;
     cudaDeviceSynchronize();
-    std::string e;
-    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    const int64_t before = t->slots();
+    std::string r;
+    if (!t->reclaim(r, true))
+        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
+    t->grow();
+    if (t->slots() != before) {
+        std::string e;
+        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    }
 }
 
 std::string Session::kv_pool_line() const {
@@ -203,9 +232,10 @@ std::string Session::kv_pool_line() const {
     if (m_.tp2()) {
         const core::KvPool& p0 = m_.kv_pool(0).pool;
         const core::KvPool& p1 = m_.kv_pool(1).pool;
-        std::snprintf(line, sizeof line, "KV pool %.0f/%.0f of %.0f MiB free, this slot backs %.0f MiB/card",
-                      (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0, (double) p0.budget() / 1048576.0,
-                      (double) pk_.backing() / 1048576.0);
+        std::snprintf(line, sizeof line, "KV pool %.0f/%.0f of %.0f/%.0f MiB free, this slot backs %.0f/%.0f MiB",
+                      (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0,
+                      (double) p0.budget() / 1048576.0, (double) p1.budget() / 1048576.0,
+                      (double) pk_.backing() / 1048576.0, (double) r1_.pk.backing() / 1048576.0);
         return line;
     }
     const core::KvPool& p = m_.kv_pool().pool;

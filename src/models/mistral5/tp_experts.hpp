@@ -37,7 +37,7 @@ class TpWorker;
 ///      * `own_mask(1, l)`  : uint8_t[NE], 1 if on R1, 0 otherwise -> Rank 1 latent combine
 ///      * host `on_gpu`     : exact match with `ring_tab_r0` -> Rank 0 CPU doorbell thread
 ///  - Dynamic LRU promotions across both cards (matching ExpertTier's kAdmitUses=2, kVictimHalfLife=256,
-///    kAdmitMargin=2), with per-rank copy streams & events (`done_ev[1][l]` created & waited on dev1 via TpWorker).
+///    kAdmitMargin=2), with per-rank copy streams & 4-layer group events (`done_ev[1][l/4]` created & waited on dev1 via TpWorker).
 ///  - Symmetric segmented `lend` / `lend_all` / `reclaim` / `shrink` / `grow` for prefill, KV growth, and SLEEP/WAKE.
 class TpExpertStore {
 public:
@@ -105,7 +105,7 @@ public:
     /// 2b. Recorded on Rank 0 side stream: copies choices to d_log for deferred LRU promotion.
     void log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t side0);
 
-    /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l] off critical path.
+    /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l/4] on 4-layer group boundaries.
     void mark_done(int rank, int l, cudaStream_t side);
     void mark_done_r1(int l, cudaStream_t st1) { mark_done(1, l, st1); }
 
@@ -123,7 +123,7 @@ public:
 
     /// 5. Called ONLY AFTER BOTH ranks' windows have been launched (`run_pair` joined):
     ///    Processes prior window's kept choices (LRU promote to R0 or R1) and issues H2D copies behind
-    ///    done_ev[0][l] on dev0 and done_ev[1][l] on dev1 (via `worker`).
+    ///    done_ev[0][l/4] on dev0 and done_ev[1][l/4] on dev1 (via `worker`).
     void issue_copies(TpWorker& worker);
 
     /// 5b. Called right after `draft_begin_tp2` launches the MTP draft chain (while both GPUs execute layer 28):

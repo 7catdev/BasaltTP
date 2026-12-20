@@ -220,8 +220,11 @@ void moe_plan_warm(int n_expert) {
     if (n_expert <= 256 || n_expert > 512) return;
     // The shared-memory limit belongs to the card the kernel runs on: each card sets its own, once (setting it again
     // is harmless, so two threads racing on one card need no lock).
-    int dev = 0;
-    cudaGetDevice(&dev);
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        dev = -1;
+    }
     static std::atomic<uint64_t> set_on{0};
     const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
     if (bit != 0 && (set_on.load(std::memory_order_acquire) & bit)) return;

@@ -779,9 +779,13 @@ int main(int argc, char** argv) {
     edge_scale_case();
     // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
     native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
-    // The mixer output and the two down projections. K=4096 switches row tiles after four columns.
-    native_case(make_matrix(46, 3072, 1536, 15), 9, false, 0x88ee3991b5bb9a72ULL);
+    // The mixer output and the down projections. K=1536 uses 16 warps (frozen hash) when 192 blocks fit in 3*sms;
+    // K=4096 and TP=2 K=6144 switch from 8-row to 16-row tiles past four columns.
+    cudaDeviceProp prop{};
+    const bool k1536_16w = cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.multiProcessorCount >= 64;
+    native_case(make_matrix(46, 3072, 1536, 15), 9, false, k1536_16w ? 0x88ee3991b5bb9a72ULL : 0ULL);
     native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
+    native_case(make_matrix(46, 3072, 6144, 22), 9, false);
     native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
