@@ -11,6 +11,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -660,8 +661,17 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+    const mx::DenseOut d{m.w, m.rows, y, m.rows};
+    if (m.paired && mx::dense_paired_fits(m.K, d)) {
+        mx::dense_paired(d, m.K, xq_, rows, false, st);
+        return;
+    }
+    if (!m.paired && mx::dense_fits(m.K, &d, 1)) {
+        mx::dense(&d, 1, m.K, xq_, rows, false, st);
+        return;
+    }
+    plan_rows(rows, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
     p.ld_dst = m.rows;
@@ -669,13 +679,27 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
-    mx::Product u = one(up, xq_, rows);
-    u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
-    u.relu2_rows = rows;
-    u.relu2_cap = m_.geo().clamp;
-    mx::run(u, st);
+    if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
+        mx::dense_relu2_mxfp8(up.w, up.rows, up.K, xq_, rows, m_.geo().clamp, eb_.xq_h, st);
+    } else {
+        plan_rows(rows, st);
+        mx::Product u = one(up, xq_, rows);
+        u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
+        u.relu2_rows = rows;
+        u.relu2_cap = m_.geo().clamp;
+        mx::run(u, st);
+    }
+    const mx::DenseOut dd{down.w, down.rows, y, down.rows};
+    if (down.paired && mx::dense_paired_fits(down.K, dd)) {
+        mx::dense_paired(dd, down.K, eb_.xq_h, rows, false, st);
+        return;
+    }
+    if (!down.paired && mx::dense_fits(down.K, &dd, 1)) {
+        mx::dense(&dd, 1, down.K, eb_.xq_h, rows, false, st);
+        return;
+    }
+    plan_rows(rows, st);
     mx::Product d = one(down, eb_.xq_h, rows);
     d.dst = y;
     d.ld_dst = down.rows;

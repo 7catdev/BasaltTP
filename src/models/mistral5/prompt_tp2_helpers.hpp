@@ -283,6 +283,10 @@ inline mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int 
 
 inline void mx8_pf_act(TpRankPf& p, const Mx8& m, const void* act, int rows, float* y, cudaStream_t st) {
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
+    if (m.paired && mx::dense_paired_fits(m.K, d)) {
+        mx::dense_paired(d, m.K, act, rows, false, st);
+        return;
+    }
     if (!m.paired && mx::dense_fits(m.K, &d, 1)) {
         mx::dense(&d, 1, m.K, act, rows, false, st);
         return;
@@ -324,6 +328,10 @@ inline void mlp_pf_act(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, con
         mx::run(u, st);
     }
     const mx::DenseOut dd{down.w, down.rows, y, down.rows};
+    if (down.paired && mx::dense_paired_fits(down.K, dd)) {
+        mx::dense_paired(dd, down.K, p.eb.xq_h, rows, false, st);
+        return;
+    }
     if (!down.paired && mx::dense_fits(down.K, &dd, 1)) {
         mx::dense(&dd, 1, down.K, p.eb.xq_h, rows, false, st);
         return;

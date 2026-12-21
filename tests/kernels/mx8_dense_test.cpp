@@ -599,6 +599,168 @@ int run_relu2_tests(bool bench_full) {
     }
     return fails;
 }
+
+std::vector<uint8_t> pack_pairs_host(const std::vector<uint8_t>& src, int64_t rows, int64_t K) {
+    const int64_t nkt = K / 128, nb = K / 32, stride = nkt * 132;
+    std::vector<uint8_t> dst(src.size(), 0);
+    for (int64_t row = 0; row < rows; row += 16) {
+        uint8_t* tile = dst.data() + (size_t) row * stride;
+        for (int64_t u = 0; u < nb; ++u) {
+            for (int lane = 0; lane < 32; ++lane) {
+                const int g = lane % 8, t = lane / 8;
+                const uint8_t* a = src.data() + (size_t) (row + g) * stride + (size_t) (u >> 2) * 132;
+                const uint8_t* b = a + (size_t) 8 * stride;
+                if (t == 0) {
+                    const uint16_t sc = (uint16_t) (a[u & 3] | (b[u & 3] << 8));
+                    std::memcpy(tile + (size_t) 512 * nb + (size_t) (8 * u + g) * 2, &sc, 2);
+                }
+                uint32_t* word = reinterpret_cast<uint32_t*>(tile + (size_t) 512 * u) + lane;
+                for (int j = 0; j < 2; ++j) {
+                    const int k = 4 + 32 * (u & 3) + 4 * t + 16 * j;
+                    const uint8_t* ap = a + k;
+                    const uint8_t* bp = b + k;
+                    const uint32_t w0 = (uint32_t) ap[0] | ((uint32_t) ap[1] << 8) | ((uint32_t) bp[0] << 16) |
+                                        ((uint32_t) bp[1] << 24);
+                    const uint32_t w1 = (uint32_t) ap[2] | ((uint32_t) ap[3] << 8) | ((uint32_t) bp[2] << 16) |
+                                        ((uint32_t) bp[3] << 24);
+                    word[64 * j] = w0;
+                    word[64 * j + 32] = w1;
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+int run_paired_tests(bool bench_full) {
+    int fails = 0;
+    std::mt19937 rng(0x50a12u);
+    struct PShape {
+        const char* name;
+        int64_t N, K;
+    };
+    const std::vector<PShape> shapes = {
+        {"tp2 sh_down", 3072, 2048},
+        {"tp2 mlp.dn", 3072, 6144},
+        {"1gpu sh_dn", 3072, 4096},
+        {"tp2 K768", 3072, 768},
+    };
+    const std::vector<int64_t> parity_m = {1, 17, 192, 1857};
+    const std::vector<int64_t> bench_m = bench_full ? std::vector<int64_t>{2048, 14856, 16384}
+                                                    : std::vector<int64_t>{2048, 14856};
+    const int64_t max_m = 16384;
+    std::printf("\n| paired shape |   N  |   K  |   M   | moe_pairs us | TMA_pairs us | speedup |\n"
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for (const PShape& s : shapes) {
+        const size_t wbytes = (size_t) s.N * (size_t) (s.K / 128) * 132;
+        std::vector<uint8_t> hw(wbytes);
+        fill_blocks(hw, rng);
+        const std::vector<uint8_t> hwp = pack_pairs_host(hw, s.N, s.K);
+        std::vector<uint16_t> hx((size_t) max_m * (size_t) s.K);
+        fill_x(hx, rng);
+        uint8_t *dw = nullptr, *dwp = nullptr;
+        uint16_t* dx = nullptr;
+        void* d_act = nullptr;
+        float *y_ref = nullptr, *y_got = nullptr;
+        int32_t* d_bounds = nullptr;
+        ck(cudaMalloc(&dw, wbytes), "p dw");
+        ck(cudaMalloc(&dwp, wbytes), "p dwp");
+        ck(cudaMalloc(&dx, hx.size() * 2), "p dx");
+        ck(cudaMalloc(&d_act, mx::act_bytes(max_m, s.K)), "p act");
+        ck(cudaMalloc(&y_ref, (size_t) max_m * (size_t) s.N * 4), "p yref");
+        ck(cudaMalloc(&y_got, (size_t) max_m * (size_t) s.N * 4), "p ygot");
+        ck(cudaMalloc(&d_bounds, 16), "p bounds");
+        ck(cudaMemcpy(dw, hw.data(), wbytes, cudaMemcpyHostToDevice), "p h2d w");
+        ck(cudaMemcpy(dwp, hwp.data(), wbytes, cudaMemcpyHostToDevice), "p h2d wp");
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "p h2d x");
+
+        auto run_moe_pairs = [&](int64_t T) {
+            mx::Product pr;
+            pr.base = dwp;
+            pr.w_rows = s.N;
+            pr.w_cols = s.K;
+            pr.n = 1;
+            pr.pairs = true;
+            pr.act = d_act;
+            pr.act_rows = T;
+            pr.bounds = d_bounds;
+            pr.blk_off = d_bounds + 2;
+            pr.blocks = mx::max_blocks(T, 1);
+            pr.dst = y_ref;
+            pr.ld_dst = s.N;
+            mx::run(pr, nullptr);
+        };
+        if (!bench_full) {
+            for (int64_t T : parity_m) {
+                const int32_t hb[2] = {0, (int32_t) T};
+                ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "p b");
+                mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+                mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr);
+                ck(cudaMemset(y_ref, 0xA5, (size_t) T * (size_t) s.N * 4), "p clr0");
+                ck(cudaMemset(y_got, 0x5A, (size_t) T * (size_t) s.N * 4), "p clr1");
+                run_moe_pairs(T);
+                const mx::DenseOut out{dwp, s.N, y_got, s.N};
+                mx::dense_paired(out, s.K, d_act, T, false, nullptr);
+                ck(cudaDeviceSynchronize(), "p sync");
+                std::vector<uint32_t> a((size_t) T * (size_t) s.N), b((size_t) T * (size_t) s.N);
+                ck(cudaMemcpy(a.data(), y_ref, a.size() * 4, cudaMemcpyDeviceToHost), "p d2h a");
+                ck(cudaMemcpy(b.data(), y_got, b.size() * 4, cudaMemcpyDeviceToHost), "p d2h b");
+                int64_t bad = 0;
+                for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+                fails += bad != 0;
+                std::printf("paired %-11s T=%5lld FP32 vs moe_pairs: %lld/%zu diff %s\n", s.name, (long long) T,
+                            (long long) bad, a.size(), bad == 0 ? "OK" : "FAIL");
+                // Also verify bit-exact equality against unpaired dense() when K % 512 == 0.
+                if (s.K % 512 == 0 && T == 1857) {
+                    const mx::DenseOut uout{dw, s.N, y_ref, s.N};
+                    mx::dense(&uout, 1, s.K, d_act, T, false, nullptr);
+                    ck(cudaDeviceSynchronize(), "p sync u");
+                    ck(cudaMemcpy(a.data(), y_ref, a.size() * 4, cudaMemcpyDeviceToHost), "p d2h u");
+                    int64_t ubad = 0;
+                    for (size_t i = 0; i < a.size(); ++i) ubad += a[i] != b[i];
+                    fails += ubad != 0;
+                    std::printf("paired %-11s T=%5lld FP32 vs unpaired:  %lld/%zu diff %s\n", s.name, (long long) T,
+                                (long long) ubad, a.size(), ubad == 0 ? "OK" : "FAIL");
+                }
+            }
+        }
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        ck(cudaEventCreate(&e0), "pe0");
+        ck(cudaEventCreate(&e1), "pe1");
+        const int reps = bench_full ? 20 : 10;
+        for (int64_t T : bench_m) {
+            const int32_t hb[2] = {0, (int32_t) T};
+            ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "pb");
+            mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+            mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr);
+            const auto time_us = [&](auto&& f) {
+                for (int i = 0; i < 3; ++i) f();
+                ck(cudaEventRecord(e0), "pr0");
+                for (int i = 0; i < reps; ++i) f();
+                ck(cudaEventRecord(e1), "pr1");
+                ck(cudaEventSynchronize(e1), "ps");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "pel");
+                return 1000.0 * ms / reps;
+            };
+            const double us_old = time_us([&] { run_moe_pairs(T); });
+            const mx::DenseOut out{dwp, s.N, y_got, s.N};
+            const double us_new = time_us([&] { mx::dense_paired(out, s.K, d_act, T, false, nullptr); });
+            std::printf("| %-12s | %4lld | %4lld | %5lld | %12.1f | %12.1f | %6.2fx |\n", s.name, (long long) s.N,
+                        (long long) s.K, (long long) T, us_old, us_new, us_old / us_new);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(dw);
+        cudaFree(dwp);
+        cudaFree(dx);
+        cudaFree(d_act);
+        cudaFree(y_ref);
+        cudaFree(y_got);
+        cudaFree(d_bounds);
+    }
+    return fails;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -608,7 +770,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
-    const int fails = run(bench_full) + run_relu2_tests(bench_full);
+    const int fails = run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

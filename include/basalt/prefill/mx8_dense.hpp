@@ -34,6 +34,14 @@ void dense(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t t
 /// kDenseMaxOut outputs. The caller sends any other product elsewhere.
 bool dense_fits(int64_t cols, const DenseOut* outs, int n);
 
+/// Whether `dense_paired` takes a paired-layout MXFP8 weight (packed by native_mxfp8_pairs): cols a multiple of 128,
+/// whole 128-row tiles, 16-byte-aligned weight, output aligned with an even pitch >= rows.
+bool dense_paired_fits(int64_t cols, const DenseOut& out);
+
+/// Single-weight dense product against a paired-layout MXFP8 matrix (native_mxfp8_pairs), matching moe_mxfp8::run
+/// with pairs = true (and unpaired `dense`) bit for bit over TMA tiles of 192 tokens x 128 weight rows x 128 K.
+void dense_paired(const DenseOut& out, int64_t cols, const void* act, int64_t tokens, bool bf16, void* stream);
+
 /// Whether `dense_relu2_mxfp8` takes a product of this shape: cols a multiple of 512, rows a multiple of 128, and
 /// 16-byte-aligned `w` and `out_mxfp8`.
 bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8);
