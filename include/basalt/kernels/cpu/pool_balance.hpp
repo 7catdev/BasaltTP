@@ -123,4 +123,46 @@ inline std::vector<std::vector<int>> plan_l3_worker_groups(int n_workers, int ho
     return plan;
 }
 
+/// SMT-aware L3 group balancing (for n_workers exceeding physical cores, e.g. 14/16/18 on 12c/24t dual-CCD Zen 4/5):
+/// keeps every worker pinned inside one L3 cache group (including SMT siblings) instead of falling back to unpinned.
+inline std::vector<std::vector<int>> plan_l3_smt_worker_groups(int n_workers, int host_cpu,
+                                                               const std::vector<std::vector<int>>& l3_groups) {
+    if (n_workers <= 1 || l3_groups.size() < 2) return {};
+    std::vector<std::vector<int>> active;
+    size_t host_g = 0;
+    bool found_host_g = false;
+    int total_lps = 0;
+    for (const auto& g : l3_groups) {
+        if (g.size() < 2) return {};
+        const int pgrp = g.front() / 64;
+        for (int c : g)
+            if (c / 64 != pgrp) return {};
+        if (!found_host_g && std::find(g.begin(), g.end(), host_cpu) != g.end()) {
+            host_g = active.size();
+            found_host_g = true;
+        }
+        total_lps += (int) g.size();
+        active.push_back(g);
+    }
+    if (active.size() < 2 || n_workers > total_lps) return {};
+    std::vector<int> quota(active.size(), 0);
+    for (size_t gi = 0; gi < active.size(); ++gi)
+        quota[gi] = std::max(1, (int) active[gi].size() - (gi == host_g ? 1 : 0));
+    std::vector<int> assigned(active.size(), 0);
+    std::vector<std::vector<int>> plan((size_t) n_workers);
+    for (int i = 0; i < n_workers; ++i) {
+        size_t best = 0;
+        bool have = false;
+        for (size_t gi = 0; gi < active.size(); ++gi) {
+            if (!have) { best = gi; have = true; continue; }
+            const int64_t lhs = (int64_t) (assigned[gi] + 1) * quota[best];
+            const int64_t rhs = (int64_t) (assigned[best] + 1) * quota[gi];
+            if (lhs < rhs || (lhs == rhs && quota[gi] > quota[best])) best = gi;
+        }
+        ++assigned[best];
+        plan[(size_t) i] = active[best];
+    }
+    return plan;
+}
+
 }  // namespace basalt::kernels::cpu
