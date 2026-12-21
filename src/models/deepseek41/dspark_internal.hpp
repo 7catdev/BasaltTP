@@ -17,6 +17,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/bf16_vhead.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -57,6 +58,9 @@ struct W {
 
 struct Stage {
     W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+    unsigned long long* exl3_ptrs = nullptr;
+    kernels::Exl3ExpertDesc* exl3_descs = nullptr;
+    bool use_exl3 = false;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
@@ -106,7 +110,8 @@ struct DsparkDrafter::Impl {
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
-         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr, *exl3_scr = nullptr, *exl3_plan = nullptr;
+    bool use_exl3 = false;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;

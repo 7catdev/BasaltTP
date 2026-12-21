@@ -64,9 +64,14 @@ void DsparkDrafter::Impl::run_body() {
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
         const int32_t* live = l == kStages - 1 ? dlive : nullptr;
-        dspark_moe_group(ids, kT, kUsed, live, 0, moe_gws, st);
-        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, kT * kUsed, 10.f, moe_hq, st);
-        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, kT * kUsed, live != nullptr, moe_d, st);
+        if (s.use_exl3) {
+            kernels::exl3_mul1_expert_grouped_dev(kN, kFF, s.exl3_ptrs, s.exl3_descs, s.n_exp, ids, kT, kUsed, live, 0,
+                                                  exl3_plan, normed, exl3_scr, moe_d, st, 10.f);
+        } else {
+            dspark_moe_group(ids, kT, kUsed, live, 0, moe_gws, st);
+            dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, kT * kUsed, 10.f, moe_hq, st);
+            dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, kT * kUsed, live != nullptr, moe_d, st);
+        }
         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
             kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
         } else {
@@ -175,9 +180,14 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     after(st, br_st, ev_br[0]);
     const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;
     const int live_stride = l == kStages - 1 ? kT : 0;
-    dspark_moe_group(ids, rows, kUsed, live_ptr, live_stride, moe_gws, st);
-    dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, rows * kUsed, 10.f, moe_hq, st);
-    dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, rows * kUsed, live_ptr != nullptr, moe_d, st);
+    if (s.use_exl3) {
+        kernels::exl3_mul1_expert_grouped_dev(kN, kFF, s.exl3_ptrs, s.exl3_descs, s.n_exp, ids, rows, kUsed, live_ptr,
+                                              live_stride, exl3_plan, normed, exl3_scr, moe_d, st, 10.f);
+    } else {
+        dspark_moe_group(ids, rows, kUsed, live_ptr, live_stride, moe_gws, st);
+        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, rows * kUsed, 10.f, moe_hq, st);
+        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, rows * kUsed, live_ptr != nullptr, moe_d, st);
+    }
     if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
         kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
     } else {

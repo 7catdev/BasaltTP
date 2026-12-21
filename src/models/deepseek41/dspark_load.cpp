@@ -189,8 +189,56 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         }
         return upload_t(*t, bytes_of(*t), (void**) &p);
     };
+    // Optional opt-in EXL3 mul1 routed-expert sidecar (BASALT_DSPARK_EXL3=<path>, optional BASALT_DSPARK_EXL3_KEEP=<N>)
+    // generated from Mia's 1.50 bpw adaptive mtp-adaptive{0,1,2}.safetensors (keeps MXFP8 dense/BF16 native/bf16_vhead).
+    struct Exl3SidecarEntry {
+        uint64_t off, bytes;
+        uint32_t up_off, down_off, vec_off;
+        uint16_t gu_k2, d_k2;
+    };
+    const char* exl3_path = std::getenv("BASALT_DSPARK_EXL3");
+    use_exl3 = exl3_path != nullptr && exl3_path[0] != '\0';
+    int exl3_file = -1;
+    uint64_t exl3_data_off = 0;
+    std::vector<Exl3SidecarEntry> exl3_entries;
+    if (use_exl3) {
+        if (const char* kp_env = std::getenv("BASALT_DSPARK_EXL3_KEEP"); kp_env && kp_env[0]) {
+            const int raw = std::atoi(kp_env);
+            if (raw <= 0 || raw > kExperts || raw % 32 != 0) {
+                err = "dspark: BASALT_DSPARK_EXL3_KEEP must be 32, 64, 96, or 128";
+                std::fclose(ef);
+                return false;
+            }
+            keep_asked = raw;
+        }
+        FILE* ef = std::fopen(exl3_path, "rb");
+        if (!ef) {
+            err = std::string("dspark: cannot open BASALT_DSPARK_EXL3: ") + exl3_path;
+            return false;
+        }
+        struct { char magic[8]; uint32_t ver, ns, ne, nemb, nff, doff; } hdr{};
+        const bool hok = std::fread(&hdr, sizeof(hdr), 1, ef) == 1 &&
+                         std::memcmp(hdr.magic, "DSPXEXL3", 8) == 0 && hdr.ver == 1 &&
+                         hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF;
+        if (!hok) {
+            std::fclose(ef);
+            err = "dspark: invalid BASALT_DSPARK_EXL3 header";
+            return false;
+        }
+        exl3_data_off = hdr.doff;
+        exl3_entries.resize((size_t) kStages * kExperts);
+        const bool tok = std::fread(exl3_entries.data(), sizeof(Exl3SidecarEntry), exl3_entries.size(), ef) == exl3_entries.size();
+        std::fclose(ef);
+        if (!tok) {
+            err = "dspark: truncated BASALT_DSPARK_EXL3 table";
+            return false;
+        }
+        exl3_file = reads->file(exl3_path);
+    }
+
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+    if (use_exl3) kept_note += " [EXL3 1.50bpw]";
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -220,9 +268,46 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         bool ok = wt(b + "attn_q_a.weight", s.wq_a) && wt(b + "attn_q_b.weight", s.wq_b) &&
                   wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                   wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
-                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down);
+        if (ok && use_exl3) {
+            s.use_exl3 = true;
+            uint64_t tot_b = 0;
+            std::vector<uint64_t> rel(kp.size());
+            std::vector<kernels::Exl3ExpertDesc> hdesc(kp.size());
+            for (size_t i = 0; i < kp.size(); ++i) {
+                const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                tot_b = (tot_b + 255ull) & ~255ull;
+                rel[i] = tot_b;
+                tot_b += en.bytes;
+                hdesc[i].vec_off = en.vec_off;
+                hdesc[i].up_off = en.up_off;
+                hdesc[i].down_off = en.down_off;
+                hdesc[i].gu_n = en.gu_k2;
+                hdesc[i].d_n = en.d_k2;
+            }
+            void* arena = nullptr;
+            ok = alloc(&arena, (size_t) tot_b) && alloc((void**) &s.exl3_ptrs, kp.size() * sizeof(unsigned long long)) &&
+                 alloc((void**) &s.exl3_descs, kp.size() * sizeof(kernels::Exl3ExpertDesc));
+            if (ok) {
+                std::vector<unsigned long long> hptrs(kp.size());
+                for (size_t i = 0; i < kp.size(); ++i) {
+                    const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                    hptrs[i] = (unsigned long long) ((uint8_t*) arena + rel[i]);
+                    core::LoadItem it;
+                    it.file = exl3_file;
+                    it.off = exl3_data_off + en.off;
+                    it.bytes = en.bytes;
+                    it.dev = (uint8_t*) arena + rel[i];
+                    it.device = dev;
+                    reads->add(it);
+                }
+                ok = basalt::core::device_copy(s.exl3_ptrs, hptrs.data(), hptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) == cudaSuccess &&
+                     basalt::core::device_copy(s.exl3_descs, hdesc.data(), hdesc.size() * sizeof(kernels::Exl3ExpertDesc), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+        } else if (ok) {
+            ok = experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
+                 experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+        }
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -234,7 +319,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
         }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
+        if (!use_exl3 && (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4)) {
             err = "dspark: the routed experts are not MXFP4";
             return false;
         }
@@ -327,6 +412,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
+         (!use_exl3 || (alloc(&exl3_scr, kernels::exl3_expert_scratch_bytes((int64_t) cap_rows * kUsed, kN, kFF)) &&
+                        alloc(&exl3_plan, kernels::exl3_mul1_dev_plan_bytes((int64_t) cap_rows * kUsed)))) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&

@@ -77,6 +77,18 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f);
 
+/// Bytes of device workspace `exl3_mul1_expert_grouped_dev` needs for `cap_entries` routed pairs.
+size_t exl3_mul1_dev_plan_bytes(int64_t cap_entries);
+
+/// Device-planned, CUDA-graph-capturable multi-rate EXL3 mul1 grouped dispatch (e.g. DSpark EXL3 drafter).
+/// `expert_descs[i]` stores `vec_off, up_off, down_off, gu_n = gu_k2, d_n = d_k2` for expert `i in [0, n_experts)`.
+/// `live` (optional) matches `dspark_moe_group`: row `t = p / k_used` is active iff `loc < lim`.
+void exl3_mul1_expert_grouped_dev(int64_t n_embd, int64_t n_ff, const unsigned long long* expert_ptrs,
+                                  const Exl3ExpertDesc* expert_descs, int n_experts, const int32_t* ids,
+                                  int n_tokens, int k_used, const int32_t* live, int live_stride,
+                                  void* plan_ws, const float* x, void* scratch, float* out, void* stream,
+                                  float swiglu_limit = 0.f);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);

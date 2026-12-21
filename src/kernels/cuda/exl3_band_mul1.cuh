@@ -591,5 +591,126 @@ exl3_mul1_rows_v8_kernel(Mul1V8Args a) {
     }
 }
 
+struct Mul1DevArgs {
+    const unsigned long long* grp_ptr;
+    const int32_t* grp_start;
+    const int32_t* n_groups;
+    const int32_t* ent_dst;
+    const int32_t* ent_exp;
+    const Exl3ExpertDesc* descs;
+    ActRef x;
+    float* out;
+    long long cap;
+    int n_mat, n_in, n_out, is_down;
+};
+
+// Device-side expert grouping (supports arbitrary pairs <= 256; matches dspark_moe_group live semantics).
+__global__ void __launch_bounds__(32)
+exl3_mul1_dev_plan_kernel(const unsigned long long* __restrict__ expert_ptrs, int n_experts,
+                          const int32_t* __restrict__ ids, int pairs, int k_used,
+                          const int32_t* __restrict__ live, int live_stride,
+                          unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start,
+                          int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst,
+                          int32_t* __restrict__ ent_tok, int32_t* __restrict__ ent_exp) {
+    if (threadIdx.x != 0) return;
+    int ng = 0, ne = 0;
+    int32_t grp_id[256];
+    for (int p = 0; p < pairs; ++p) {
+        bool is_live = true;
+        if (live) {
+            const int t = p / k_used;
+            const int lim = live_stride > 0 ? live[t / live_stride] : *live;
+            const int loc = live_stride > 0 ? (t % live_stride) : t;
+            is_live = loc < lim;
+        }
+        const int ex = is_live ? ids[p] : -1;
+        if (ex < 0 || ex >= n_experts) {
+            ent_exp[p] = -1;
+            continue;
+        }
+        ent_exp[p] = ex;
+        bool seen = false;
+        for (int g = 0; g < ng; ++g)
+            if (grp_id[g] == ex) { seen = true; break; }
+        if (!seen) {
+            grp_id[ng] = ex;
+            grp_ptr[ng] = expert_ptrs[ex];
+            ++ng;
+        }
+    }
+    for (int g = 0; g < ng; ++g) {
+        grp_start[g] = ne;
+        const int ex = grp_id[g];
+        for (int p = 0; p < pairs; ++p) {
+            if (ent_exp[p] == ex) {
+                ent_dst[ne] = p;
+                ent_tok[ne] = p / k_used;
+                ++ne;
+            }
+        }
+    }
+    grp_start[ng] = ne;
+    *n_groups = ng;
+}
+
+template<int NWARP>
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 8 ? 3 : 4)
+exl3_mul1_bands_v8_dev_kernel(Mul1DevArgs a) {
+    __shared__ float part[2][NWARP][8][16];
+    alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];
+    const int pbands = a.n_out / 32, m = (int) blockIdx.x / pbands, pb = (int) blockIdx.x % pbands, kt_n = a.n_in / 16;
+    const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
+                    a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
+    float* om = a.out + (size_t) m * a.cap * a.n_out;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = a.n_in / kHad;
+    const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
+    const uint64_t pol = l2_evict_first_policy();
+    pdl_launch_dependents();
+    pdl_wait();
+    const int ng = *a.n_groups;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_exp[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const Exl3ExpertDesc& ds = a.descs[ex];
+        const int k2 = (int) (a.is_down ? ds.d_n : ds.gu_n);
+        const size_t band_w = (size_t) kt_n * (size_t) (4 * k2);
+        const size_t moff = a.is_down ? (size_t) ds.down_off : (size_t) m * (size_t) ds.up_off;
+        const uint32_t* tiles0 = (const uint32_t*) (a.grp_ptr[g] + moff) + (size_t) (2 * pb) * band_w;
+        const uint32_t* tiles1 = tiles0 + band_w;
+        const bool more_groups = g + (int) gridDim.y < ng;
+        for (int e = e0; e < e1; e += 8) {
+            const int nc = min(8, e1 - e);
+            if (nc <= 4) {
+                switch (k2) {
+                    case 2: mul1_pair_cpasync_narrow_v2<2>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 3: mul1_pair_cpasync_narrow_v2<3>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 4: mul1_pair_cpasync_narrow_v2<4>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 5: mul1_pair_cpasync_narrow_v2<5>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    default: mul1_pair_cpasync_dyn2_v2<true>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                }
+            } else {
+                switch (k2) {
+                    case 2: mul1_pair_cpasync_wide_v2<2>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 3: mul1_pair_cpasync_wide_v2<3>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 4: mul1_pair_cpasync_wide_v2<4>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    case 5: mul1_pair_cpasync_wide_v2<5>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                    default: mul1_pair_cpasync_dyn2_v2<false>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false, pol); break;
+                }
+            }
+            __syncthreads();
+            for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
+                const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
+                float v = part[s2][0][c][o16];
+#pragma unroll
+                for (int w = 1; w < NWARP; ++w) v += part[s2][w][c][o16];
+                om[(size_t) (e + c) * a.n_out + 32 * pb + o] = v;
+            }
+            if (e + 8 < e1 || more_groups) __syncthreads();
+        }
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels
