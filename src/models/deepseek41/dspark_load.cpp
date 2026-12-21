@@ -206,7 +206,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             const int raw = std::atoi(kp_env);
             if (raw <= 0 || raw > kExperts || raw % 32 != 0) {
                 err = "dspark: BASALT_DSPARK_EXL3_KEEP must be 32, 64, 96, or 128";
-                std::fclose(ef);
                 return false;
             }
             keep_asked = raw;
