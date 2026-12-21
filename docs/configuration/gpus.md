@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -97,7 +97,11 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
-- Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused.
+- Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
+  layers, weights and cells.
+- Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch
+  window's pairs for the second cards go from card to card, with no host step, when every second card can reach the main card in
+  both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
@@ -139,7 +143,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
-| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each | refused | 2 cards |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | 2 cards |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
@@ -154,12 +158,18 @@ order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on
 sizes. Pool mode has no `gpu-share` setting.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
-outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
-less busy replica when the preferred replica is full and the other has room.
+outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among
+replicas with room it prefers one that is reading no prompt: an engine reads one prompt at a time, so a request sent to a
+reading replica waits for that read even with free slots. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix, unless that
+replica is reading a prompt and another with room is not. Both preferences use a
+less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
+When every replica is full, a request waits in the server's queue without a replica and takes the first slot that frees:
+on its preferred replica when that one has room, else on the replica that freed it.
 
-With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
-with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to a replica with
+room, one reading no prompt first, then the one with the fewest outstanding requests. If those are equal, the longest
+shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
@@ -260,7 +270,9 @@ model's experts or caches.
   chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
   starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
+  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
+  With the in-engine image encoder or in reproducible mode the second chain is not built.
+  The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
   Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
@@ -277,7 +289,7 @@ model's experts or caches.
 ## Tensor mode
 
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
-expert's rows and half the drafter on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
+expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
 
 - **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
@@ -291,18 +303,28 @@ expert's rows and half the drafter on each, summed across the cards after each h
   (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
-- **Drafting:** DFlash 2 drafts on both cards, `--drafter mtp` on the first; greedy output is the same with drafting on or off.
-  `--drafter dmtp` is refused.
+- **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
+  same with drafting on or off. `--drafter dmtp` is refused.
 - **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
   the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
   overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
   does not hold the cards' SMs.
-- **A failed sum:** a sum that waits past the timeout for the other card fails its window or prompt read (its requests
+- **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
   get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
   within 5 s of the failure or reports a CUDA error.
 - **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
   BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
   product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
+
+Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
+the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
+and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral5.md#two-cards)).
+
+- **Needs:** two sm_120 cards, one slot (`max-running 1`), no `vision`, no `kv-pool`; with the drafter, the subset draft
+  vocabulary.
+- **Link:** as above: P2P with peer access both ways, else pinned host memory; `--diag-tensor-link host|p2p` picks one.
+- **Room:** each card holds its half of the dense weights, its KV cells and window buffers; the experts fill what is left
+  above `vram-reserve-mib` on each card. `--gpu-plan` prints each card's part ([precision](../precision/mistral5.md#tensor-mode)).
 
 ## Two 16 GB cards
 

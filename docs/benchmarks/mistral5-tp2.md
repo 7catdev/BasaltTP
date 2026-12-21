@@ -1,8 +1,8 @@
 # Mistral 5 TP=2 (`m5-tp2`) Engineering & Benchmark Log
 
-- **Branch**: `m5-tp2-v012-turbo` (`v0.1.2-mistral5-tp2` release candidate)
-- **Final Code Commit**: `6d500ed60` (`v0.1.2-mistral5-tp2`: Spec=32 + lossless forecasters + Packs A–G1 + Opus 5.5 `xhigh` audit fixes + 3D TMA `dense_paired`)
-- **Hardware**: 2× NVIDIA GeForce RTX 5070 Ti (16,303 MiB each, `sm_120`, 70 SMs, PCIe 5.0 ×8 PHB P2P: 28.9 GB/s H2D, 28.14 GB/s/dir P2P), AMD Ryzen 9 9900X (12C/24T, AVX-512), 123 GiB DDR5
+- **Branch / Tag**: `main` (`v0.1.3-mistral5-tp2`, rebased onto upstream Basalt **v0.10.0** `4ecfb1a273`)
+- **Final Code Commit**: `d932a2f31` (9 clean upstream-ready commits: 5 single-GPU/shared kernel commits `pr/mistral5-kernels` `eb3c153a3` + 4 TP=2 commits `pr/mistral5-tp2` `d932a2f31`, with all Opus 5.5 `xhigh` PR audit fixes applied)
+- **Hardware**: 2× NVIDIA GeForce RTX 5070 Ti (16,303 MiB each, `sm_120`, 70 SMs, `330 W`, PCIe 5.0 ×8 PHB P2P: 28.9 GB/s H2D, 28.14 GB/s/dir P2P), AMD Ryzen 9 9900X (12C/24T, AVX-512), 123 GiB DDR5
 - **Model**: `models/Mistral-5-Nano-Preview-MXFP4.basalt` (55.15 GiB)
 
 ---
@@ -12,19 +12,19 @@
 Command:
 ```bash
 ./bin/basalt-bench --model models/Mistral-5-Nano-Preview-MXFP4.basalt \
-  -t conv,struct,prose -p 16384,65536 -r 2 --seed 1 -- \
-  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 4
+  --gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --spec 4 --seed 1 \
+  -r 2 -t conv,struct,prose -p 16384
 ```
 
-| Test | Peer Baseline (`m5-final-tuned`) | RTX 5090 Reference* | `v0.1.1` (`0bff0f016`, `--spec 8`) | **`v0.1.2` Portable (`6d500ed60`, `--spec 4`, `-r 2`)** | `v0.1.2` `znver5+LTO` (`-r 2`) | vs Peer | vs RTX 5090 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`pp16384`** | 10,047 | 11,620 | 19,071 ± 138 | **`19,107 ± 17` tok/s** (`19,573` cold) | **`19,144 ± 0`** | **+90.2%** (`1.90×`) | **+64.4%** |
-| **`pp65536`** | 9,884 | 11,956 | 20,677 ± 56 | **`20,825 ± 21` tok/s** (`20,847` cold) | **`20,840 ± 62`** (`20,884` pk) | **+110.7%** (`2.11×`) | **+74.2%** |
-| **`tg conv`** | 194.8 | 283 | 345 ± 3 | **`349 ± 2` tok/s** (`351.1` pk) | `339 ± 0` (`8.05 ms/win`) | **+79.2%** (`1.79×`) | **+23.3%** |
-| **`tg struct`** | 341.4 | 447 | 587 ± 10 | **`1,607 ± 2` tok/s** (`1,608.1` pk) | `1,555 ± 8` | **+370.7%** (`4.71×`) | **+259.5%** (`3.60×`) |
-| **`tg prose`** | 180.3 | 268 | 339 ± 6 | **`343 ± 0` tok/s** (`343.6` pk) | `343 ± 5` (`346.5` pk) | **+90.2%** (`1.90×`) | **+28.0%** |
+| Test | 1× 5070 Ti (`origin/main`) | 1× 5070 Ti (`v0.1.3`, ABBA) | Peer Baseline | RTX 5090 Reference* | **`v0.1.3` TP=2 P2P (`d932a2f31`, `-r 2`)** | `v0.1.3` TP=2 Host (`-r 1`) | vs Peer | vs RTX 5090 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`pp16384`** | 8,791 | **8,880** (`+1.0%`) | 10,047 | 11,620 | **`18,489 ± 49` tok/s** (`19,194` `--spec 0`) | `7,774` | **+84.0%** (`1.84×`) | **+59.1%** |
+| **`pp65536`** | 8,763 | **9,090** (`+3.7%`) | 9,884 | 11,956 | **`20,862` tok/s** (`19,465` wall) | — | **+111.1%** (`2.11×`) | **+74.5%** |
+| **`tg conv`** | 117.5 | **153.9** (`+31.0%`) | 194.8 | 283 | **`339 ± 0` tok/s** (`254` `--spec 0`) | `320` | **+74.0%** (`1.74×`) | **+19.8%** |
+| **`tg struct`** | 392.8 | **637.8** (`+62.4%`) | 341.4 | 447 | **`1,570 ± 28` tok/s** (`259` `--spec 0`) | `1,409` | **+359.9%** (`4.60×`) | **+251.2%** (`3.51×`) |
+| **`tg prose`** | 125.2 | **166.7** (`+33.1%`) | 180.3 | 268 | **`327 ± 0` tok/s** (`258` `--spec 0`) | `328` | **+81.4%** (`1.81×`) | **+22.0%** |
 
-*\*Upstream single-card RTX 5090 (400 W) reference from `docs/models/mistral5.md` (`--kv int8 --spec 4`). Warm `T=32` code-edit burst on `v0.1.2` TP=2 hits **`2,120.3 tok/s`** (`15.09 ms/win`). Single-GPU (`--gpu 0 --kv int8 --max-context 65536 --spec 4 --seed 1`, `-r 2`) on `6d500ed60`: `pp16384 = 8,142 ± 362` (`8,398` pk), `tg conv = 126 ± 1`, `tg struct = 428 ± 14` (`437.5` pk), `tg prose = 136 ± 0`.*
+*\*Upstream single-card RTX 5090 (400 W) reference from `docs/models/mistral5.md` (`--kv int8 --spec 4`). 1-GPU ABBA (`A1, B1, B2, A2`, identical `2,929` GPU / `11,919` RAM expert placement, matched `-DBASALT_MODELS=mistral5`): `tg conv` `126.3 / 155.4 / 152.4 / 108.6`, `tg struct` `367.3 / 622.3 / 653.3 / 418.3`, `tg prose` `118.0 / 169.3 / 164.0 / 132.3`, `pp16384` `8,765 / 8,869 / 8,890 / 8,817`.*
 
 ---
 
@@ -44,6 +44,9 @@ Reference: `ref_mistral5_nano_assistant.safetensors` (`--gpu 0,1 --gpu-mode tens
 | **`v0.1.2` (`6d500ed60`) — 21-conv smoke (`--spec 4`)** | **26,133** | **`0.004743 ± 0.000382`** | **`97.42%`** | **`1.0041`** | **`-0.000071` BETTER than `v0.1.1`, beats 5090 `0.00601`** |
 | **`v0.1.2` (`6d500ed60`) — 7 long convs (live tier, `--spec 4`)** | **12,530** | **`0.009651 ± 0.000406`** | **`96.75%`** | **`1.0093`** | **Matches `v0.1.0` live (`0.009674`), beats 5090 `0.0100`** |
 | **Wave 5 Final (`e48e585e0`) — 7 long convs (post-21-conv live tier)** | **12,530** | **`0.009674 ± 0.000451`** | **`96.78%`** | **`1.0091`** | Paired `top1 +0.10%` vs Wave 5C |
+| **`v0.1.3` (`d932a2f31`) — FULL 417 convs (`--kv fp8 --spec 0`, 34K)** | **491,059** | **`0.006056 ± 0.000162`** | **`97.29 ± 0.06%`** | **`1.005346`** | **Within `0.2σ` of upstream 1× 5090 (`0.00601 ± 0.00016`)** |
+| **`v0.1.3` (`d932a2f31`) — 21-conv smoke TP=2 (`--kv int8 --spec 0`)** | **26,133** | **`0.004800 ± 0.000390`** | **`97.44 ± 0.23%`** | **`1.003986`** | Beats 1-GPU `--kv int8` (`0.004842`) |
+| **`v0.1.3` (`d932a2f31`) — 21-conv smoke 1-GPU (`--kv fp8 --spec 0`)** | **26,133** | **`0.005252 ± 0.000405`** | **`97.35 ± 0.20%`** | **`1.004729`** | Better & `1.41×` faster (`92 s` vs `130 s`) than stock `main` (`0.005370`) |
 | *Rejected* W4A4 `W_up` (`mxf4nvf4 2X`) — 7 long convs | 12,530 | `0.017332 ± 0.000574` | `95.54%` | `1.0180` | `+0.008143` (`20.7σ` regression) -> **REJECTED & deleted** |
 
 ---
@@ -59,7 +62,8 @@ Reference: `ref_mistral5_nano_assistant.safetensors` (`--gpu 0,1 --gpu-mode tens
 | Wave 4A–4D + Audit | `49c5918f` | 326 ± 0 | 560 ± 7 | 325 ± 9 | 16,677 ± 344 | 16,520 ± 36 | TMA `mx8_dense`, col-major ReLU² sparse `W_down` (`mxfp4_down_sparse.cuh` + `Product::colmajor_w4`), BF16 decode AR wire, split `mx_vhead` + `tp_allmax_f32` global cutoff sync, `Q8_0+BF16` sliced P2P AR, `gdp_scan_tc`, `step_pf_v4`, 8-warp stable `moe_sort` |
 | **Wave 5A–5F (`v0.1.0`)** | `e48e585e0` | 322 ± 10 (`333.2` pk) | 555 ± 16 (`574.1` pk) | 319 ± 8 (`324.8` pk) | 18,409 ± 32 | 20,112 ± 87 | Sequence-parallel 3-stream prefill residual (`prompt_tp2_sp.hpp`), SM120 TC `sdsa_attend_rows` (4-CTA `h8_sel`), 1-pass sampled-threshold `idx_topk`, `mx8_dense::dense_relu2_mxfp8`, `PackedPre` `gdp_scan_tc`, striped block-128 LM head, greedy-only DIV, fused `native_mxfp8_mmvq_relu2_q8_1` |
 | `v0.1.1-mistral5-tp2` | `0bff0f016` | 345 ± 3 (`347.1` pk) | 587 ± 10 (`595.9` pk) | 339 ± 6 (`343.2` pk) | 19,071 ± 138 | 20,677 ± 56 (`21,069` cold) | Selective upstream cherry-picks (`K=1536/3072/6144` single-wave MXFP8 MMVQ, KV reclaim & reporting, aligned 16B MXFP4 prefill loads, trimmed SDSA final waves, router per-lane weights, 3-stripe `moe_ring`, atomic `moe_plan` bitmask, tekken tokenizer, grammar/serve fixes), side-stream overlapped latent AR + `lat_up` via `tp_lat` & fused MTP FFN AR+norm+Q8, priority-preserving captured graphs, fused `W_down` scatter-add + `-660 MiB/card` SP arena diet + 4× packed SDSA indexer gather, vectorized `colmajor_w4` `cm_store`, pipelined per-slice SP exchange waits, Opus 5.5 audit fixes (`tp_sp_sync_elems` sizing), and live-serving `mx_vhead` + `DIV` fix (`+12–18 tok/s` unseeded `basalt serve`) |
-| **`v0.1.2-mistral5-tp2`** | **`6d500ed60`** | **349 ± 2** (`351.1` pk) | **1,607 ± 2** (`1,608.1` pk; `2,120.3` T=32 burst) | **343 ± 0** (`343.6` pk) | **19,107 ± 17** (`19,573` cold) | **20,825 ± 21** (`20,847` cold) | Widened 32-row verify window + lossless record/numeric/edit/rejoin suffix forecasters (`--spec 4`), 3D+2D TMA `mx8_dense::dense_paired` (1.32–1.38× on 40 paired `sh_down`/`mlp.down` GEMMs for TP=2 and 1-GPU), paired-head SM120 FP8 Tensor Core SDSA indexer panels (`idx_panels`/`idx_panel_scores`), sparse paired MXFP8 `pair_down` + single-pass `full32` GEMV, `prmt.b32` E2M1 unpack + half-warp `up+ReLU²+mask`, fused `moe_plan_q8`, hybrid bit-exact `router_select_latent` (16/32 rows), `rms_norm_pair`/`rms_norm_sum`, widened 32-row `mmvf_xs`, `DraftPolicy` hysteresis, compact exact sampler (`try_sample_compact`), AVX-512 `decode_pair` + `YieldSpin`, opt-in `release-znver5-lto` preset, and Opus 5.5 `xhigh` audit fixes (`aa0c281fb`) |
+| `v0.1.2-mistral5-tp2` | `6d500ed60` | 349 ± 2 (`351.1` pk) | 1,607 ± 2 (`1,608.1` pk; `2,120.3` T=32 burst) | 343 ± 0 (`343.6` pk) | 19,107 ± 17 (`19,573` cold) | 20,825 ± 21 (`20,847` cold) | Widened 32-row verify window + lossless record/numeric/edit/rejoin suffix forecasters (`--spec 4`), 3D+2D TMA `mx8_dense::dense_paired`, paired-head SM120 FP8 Tensor Core SDSA indexer panels, sparse paired MXFP8 `pair_down` + single-pass `full32` GEMV, `prmt.b32` E2M1 unpack + half-warp `up+ReLU²+mask`, fused `moe_plan_q8`, `router_select_latent`, compact sampler (`try_sample_compact`), AVX-512 `decode_pair`, Opus 5.5 audit fixes |
+| **`v0.1.3-mistral5-tp2`** | **`d932a2f31`** | **339 ± 0** (`320` host; `154` 1-GPU +31%) | **1,570 ± 28** (`1,409` host; `638` 1-GPU +62%) | **327 ± 0** (`328` host; `167` 1-GPU +33%) | **18,489 ± 49** (`19,194` `--spec 0`) | **20,862** (`19,465` wall) | Clean rebase onto upstream Basalt **v0.10.0** (`4ecfb1a273`), lifted model-agnostic TP=2 collectives (`qwen4exp` + `mistral5`), exact `--gpu-plan` TP=2 dry run, full 417-conv official quality suite (`0.006056 ± 0.000162`, `0.2σ` of 1-GPU), and Opus 5.5 PR audit fixes (`tp_recover_or_exit`, paired MXFP8 guards, dead `gdp_scan_tc` allocator removal, doorbell TP-abort early exit, shared `pack.hpp` policy constants) |
 
 ---
 
@@ -74,19 +78,20 @@ Reference: `ref_mistral5_nano_assistant.safetensors` (`--gpu 0,1 --gpu-mode tens
 
 ---
 
-## Verification Gate Results (`v0.1.2`, Commit `6d500ed60`)
+## Verification Gate Results (`v0.1.3`, Basalt v0.10.0 Base `d932a2f31`)
 
-1. **Opus 5.5 `xhigh` Adversarial Audit (`0bff0f016..bc3a881a1`)**:
-   - Findings: **0 CRITICAL, 1 HIGH, 3 MEDIUM, 7 LOW, 6 NIT** — all resolved (`aa0c281fb`):
-     - **H1**: Exact-shape TP=2 graph warm set (`rows`, `head`, `vhead`, `div`, SDSA key regimes) populated only on successful capture.
-     - **M1**: `qwen4exp` gated at `kQwenHeadKeepMaxT = 16` so `TpSync::kHeadMaxT = 32` leaves `qwen4exp` behaviorally unchanged.
-     - **M2**: Dropped unreachable Pack G2 midpoint-checkpoint dead code (~700 net lines removed) while keeping active Pack G1 compact sampler.
-     - **M3**: Added FP64 `KL(softmax_ref || softmax_tp)` and `top-8` overlap to `mistral5_tp2_parity` for `pp16384` (keeping `cosine >= 0.985` strict on `conv`/`struct`/`prose`).
-     - **L1–L7**: Fixed duplicate `capture_ms_` addition, added bounded LRU cap (`16`) on per-bucket TP=2 graphs, fixed narrow `moe_plan_q8` invalid-ID mask + test UB, replaced hardcoded TP=2 `off_card_expert_share()` with real residency + `wide_verify_cap()`, reused accept-time `row_forecast` at begin time, clarified `DraftPolicy` hysteresis constant, and removed dead CPU-pool APIs (`split_for_driver`, `plan_l3_driver_groups`, `idle_finish`).
-2. **Clean `-DWERROR=ON -DBUILD_TESTING=ON` Build & All 14 Test Suites**:
-   - Portable Release build (`0` warnings) + opt-in `znver5+LTO` `qwen4exp;mistral5` build (`529/529`, `0` warnings).
-   - All 14 suites PASS (0 failures): `mistral5_tp_ops_test` (`1,443/0`), `mistral5_prefill_tp2_ops_test`, `mistral5_sdsa_parity`, `mx8_dense_test` (`0` bit diffs across all paired 3D TMA shapes, `1.32–1.38×`), `moe_mxfp8_test`, `mmvq_mx_parity`, `bf16_gemv_parity`, `native_expert_parity --gateless --down-sparse`, `sampler_parity`, `pool_shared_test`, `mxfp4_cpu_rows_test`, `program_header_tests` (`5/5`), `spec_tests` (`3/3`), `tokenizer_test`, `serve/tests/test_pass_counts.py` (`5/5`).
-   - All 7 CI static checkers pass: `check_pdl_order.py` (`116/116` audited), `check_isa_isolation.py` (`0` AVX-512 leaks on portable build), `check_model_layering.py`, `check_cu_includes.sh`, `check_stderr_logging.sh`, `check_platform_boundary.sh`, `tools/flags/gen.py --check`.
-3. **Full-Model TP=2 Parity & Live `basalt serve` Smoke Test**:
-   - `./build/mistral5_tp2_parity`: **15/15 ALL PASSED** (`one-token cos=0.9999364`, `frozen conv/struct/prose kl=0.00000 top8=8/8`, `frozen pp16384 top1=1 top8=7/8 kl=0.12387 greedy=16/16`, all 5 `spec8` & `s32` checks `32/32` exact).
-   - Live OpenAI API smoke test via `basalt serve` (`qwen4-35b-a3b` 753K, `mistral-5-nano` 262K, `mistral-5-nano-1m` 1M, `--spec 4`, lazy mode): verified clean lazy load (`12.8 s`), `100%` cold draft acceptance, exact response, and clean shutdown.
+1. **Opus 5.5 `xhigh` Adversarial PR Audit (`origin/main..d932a2f31`)**:
+   - Findings: **0 CRITICAL**, all HIGH/MEDIUM findings resolved:
+     - `tp_recover_or_exit`: recovers all 4 TP sync pairs without short-circuiting and calls `hard_exit(1)` on unrecoverable timeouts (matching `qwen4exp`).
+     - Full 417-conversation official quality suite scored (`0.006056 ± 0.000162`, `0.2σ` of 1-GPU) plus 1-GPU `--kv fp8` CPU sparse-down comparison (`0.005252` vs `0.005370`, `1.41×` faster).
+     - Shared `kLayerSlotWeights` & admission constants in `pack.hpp`.
+     - Explicit `dense_paired_fits` / `rows <= 32` / OOM guards on paired MXFP8 weights.
+     - Removed dead `cudaMalloc` allocator in `gdp_scan_tc_tp2`, dead FP8 decode wire, `tp_latent_combine_allreduce_norm`, `mark_done_r1`, and `merge_r0`.
+     - Guarded `ensure_full_logits_tp2` against post-settle reads and made `doorbell_spin_tp` exit early on TP sync abort.
+2. **Clean `-DBASALT_MODELS=all -DWERROR=ON -DBUILD_TESTING=ON` Build & All Parity Suites**:
+   - All 11 models (759 targets) compile and link cleanly with `0` warnings.
+   - All unit & GPU parity suites PASS (0 failures): `mistral5_tp_ops_test` (`1,299/0`), `mistral5_prefill_tp2_ops_test` (`257/0`), `tp_allreduce_parity`, `mx_vhead_parity`, `mistral5_sdsa_parity` (+ `--panels`), `mx8_dense_test`, `moe_mxfp8_test`, `mmvq_mx_parity` (all 4 paired `K` sizes + bit-exact fused ReLU²), `bf16_gemv_parity`, `native_expert_parity --gateless --down-sparse`, `sampler_parity`, `mxfp4_cpu_rows_test`, `qwen4exp_tp_prompt_coord_test`, `mistral5_vision_test`, `mistral5_kv_ensure_test`, `mistral5_peer_exchange_parity`, `mistral5_kernels_parity`.
+   - All 8 CI static checkers pass: `check_file_lines.py`, `check_pdl_order.py` (`118/118` audited), `check_isa_isolation.py` (`0` AVX-512 leaks), `check_model_layering.py`, `check_cu_includes.sh`, `check_stderr_logging.sh`, `check_platform_boundary.sh`, `tools/flags/gen.py --check`.
+3. **Full-Model TP=2 Parity & Dry-Run Plan**:
+   - `./build/mistral5_tp2_parity`: **15/15 ALL PASSED** (`one-token cos=0.999954`, `frozen conv/struct/prose kl=0.00000 top8=8/8`, `frozen/live pp16384 cos=0.9932/0.9943`, all 5 `spec4` & 32-row verify checks `32/32` exact).
+   - `--gpu-plan` TP=2 dry run matches live startup to the exact expert (`3,588` GPU 0 / `3,616` GPU 1 / `7,644` host).

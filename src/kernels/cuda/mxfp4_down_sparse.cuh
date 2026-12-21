@@ -31,7 +31,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kSpWarps = 8;       // eight warps, three blocks an SM (64 registers): measured best against 16 x 2 and 32 x 1
+constexpr int kSpWarps = 8;       // eight warps, three blocks an SM (64 registers)
 constexpr int kSpMinBlocks = 3;
 constexpr int kSpQ8 = 36;         // sizeof(block_q8_1): ds (half2), then 32 codes
 constexpr int kSpMaxRows = 256;   // the most grid rows (entries walked side by side) a call launches
@@ -255,8 +255,7 @@ __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colma
     }
 }
 
-// The rows a block takes at this n_embd: 128 where it divides, else 64 (0: neither). 256 rows a block (fewer blocks,
-// twice the bytes a lane) measured slower at one entry a group and no faster with more.
+// The rows a block takes at this n_embd: 128 where it divides, else 64 (0: neither).
 inline int sp_ch(int64_t n_embd) {
     return n_embd % 128 == 0 ? 2 : (n_embd % 64 == 0 ? 1 : 0);
 }

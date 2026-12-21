@@ -19,25 +19,23 @@ namespace basalt::models::mistral5 {
 
 class TpWorker;
 
-/// Dual-GPU TP=2 routed-expert store + CPU cold-tail doorbell.
+/// Dual-GPU TP=2 routed-expert store and CPU cold-tail doorbell.
 ///
 /// Owns:
-///  - A shared pinned host RAM tier holding all routed experts (46.22 GiB for Mistral 5, accessible by GPU 0, GPU 1,
-///    and the shared CPU pool).
+///  - A shared pinned host RAM tier holding all routed experts (accessible by both cards and the shared CPU pool).
 ///  - Two segmented core::ExpertCache arenas (`cache_[0]` on dev0, `cache_[1]` on dev1, 128 MiB segments) holding
-///    disjoint hot experts across both cards (snake hotness assignment for the 28 main MoE layers, and 256/256
-///    disjoint 100% resident placement for the MTP layer when enabled). MTP slots sit at the tail of each arena so
-///    prefill `lend()` reclaims unused MTP VRAM first before trimming main-layer depth slots.
-///  - A single authoritative ownership table `owner_[l * n_expert + e]` in `{0=R0, 1=R1, 2=CPU}` that atomically
-///    generates:
+///    disjoint hot experts across both cards (snake hotness assignment for the main MoE layers, and a disjoint full
+///    split for the MTP layer when enabled). MTP slots sit at the tail of each arena so prefill `lend()` reclaims
+///    unused MTP VRAM first before trimming main-layer depth slots.
+///  - A single authoritative ownership table `owner_[l * n_expert + e]` in `{0=R0, 1=R1, 2=CPU}` that generates:
 ///      * `tab(0, l)`       : Rank 0 VRAM blob addresses (0 if on R1 or CPU) -> Rank 0 `moe_plan`
 ///      * `tab(1, l)`       : Rank 1 VRAM blob addresses (0 if on R0 or CPU) -> Rank 1 `moe_plan`
-///      * `ring_tab_r0(l)`  : non-zero if on R0 OR R1, 0 iff on CPU -> Rank 0 `moe_ring` / `moe_merge`
-///      * `own_mask(0, l)`  : uint8_t[NE], 1 if on R0 OR CPU, 0 if on R1 -> Rank 0 latent combine
+///      * `ring_tab_r0(l)`  : non-zero if on R0 or R1, 0 iff on CPU -> Rank 0 `moe_ring`
+///      * `own_mask(0, l)`  : uint8_t[NE], 1 if on R0 or CPU, 0 if on R1 -> Rank 0 latent combine
 ///      * `own_mask(1, l)`  : uint8_t[NE], 1 if on R1, 0 otherwise -> Rank 1 latent combine
 ///      * host `on_gpu`     : exact match with `ring_tab_r0` -> Rank 0 CPU doorbell thread
-///  - Dynamic LRU promotions across both cards (matching ExpertTier's kAdmitUses=2, kVictimHalfLife=256,
-///    kAdmitMargin=2), with per-rank copy streams & 4-layer group events (`done_ev[1][l/4]` created & waited on dev1 via TpWorker).
+///  - Dynamic LRU promotions across both cards using the shared admission constants in `pack.hpp`, with per-rank copy
+///    streams and 4-layer group events (`done_ev[1][l/4]` created and waited on dev1 via TpWorker).
 ///  - Symmetric segmented `lend` / `lend_all` / `reclaim` / `shrink` / `grow` for prefill, KV growth, and SLEEP/WAKE.
 class TpExpertStore {
 public:
@@ -107,7 +105,6 @@ public:
 
     /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l/4] on 4-layer group boundaries.
     void mark_done(int rank, int l, cudaStream_t side);
-    void mark_done_r1(int l, cudaStream_t st1) { mark_done(1, l, st1); }
 
     /// 3b. Doorbell device pointers for fused tp_latent_merge_allreduce_norm on Rank 0.
     struct DoorbellR0 {
@@ -116,10 +113,6 @@ public:
         const uint32_t* seq = nullptr;
     };
     DoorbellR0 doorbell_r0() const;
-
-    /// Legacy separate merge (retained for callers outside fused latent AR).
-    void merge_r0(int l, int rows, const int32_t* ids, float* out, cudaStream_t st0,
-                  const void* warm = nullptr, size_t warm_bytes = 0);
 
     /// 5. Called ONLY AFTER BOTH ranks' windows have been launched (`run_pair` joined):
     ///    Processes prior window's kept choices (LRU promote to R0 or R1) and issues H2D copies behind
@@ -150,7 +143,7 @@ public:
     /// Status / reporting / invariants.
     uint64_t closed_wanted(uint64_t free0, uint64_t free1) const;
     uint64_t generation() const;              ///< bumped on every placement change (promote/lend/reclaim)
-    bool sparse_down() const;                 ///< true when RAM W_down is col-major permuted (#3406)
+    bool sparse_down() const;                 ///< true when RAM W_down is col-major permuted
     size_t down_off() const;                  ///< byte offset of W_down inside an expert blob
     bool off_card() const;
     bool frozen() const;
@@ -169,5 +162,22 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// The cache slots a card holds: `counts[r][l]` of main layer l on card r and `mtp_n[r]` of the drafter's layer, from
+/// each card's room in slots (`avail`). The split TpExpertStore makes at the start, shared with the dry run.
+struct TpSlotSplit {
+    std::vector<int64_t> counts[2];
+    int64_t mtp_n[2] = {0, 0};
+    int64_t short_of[2] = {-1, -1};   ///< a fixed count a layer card r could not hold: what it holds instead, else -1
+};
+/// `fixed` >= 0: that many slots a layer split between the cards (--expert-cache, --diag-tier-vram); `weights` (one per
+/// main layer, or empty) spread each card's room across the layers.
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
+                           const std::vector<float>& weights);
+/// The per-layer slot weights for `n_layers` routed layers (with or without the drafter's), empty for another count.
+std::vector<float> tp_layer_slot_weights(int n_layers);
+/// What a card keeps free beside its cache slots: the reserve (`floor`), the RAM tier's page tables, the placement
+/// tables and the window's choice log.
+uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t ram_total, int n_layers, int n_expert, int pairs);
 
 }  // namespace basalt::models::mistral5

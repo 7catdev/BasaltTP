@@ -1,7 +1,52 @@
 // src/models/mistral5/tp_experts.cpp - Dual-GPU TP=2 routed-expert store public lifecycle & tier methods.
 #include "models/mistral5/tp_experts_impl.hpp"
 
+#include <iterator>
+
 namespace basalt::models::mistral5 {
+
+std::vector<float> tp_layer_slot_weights(int n_layers) {
+    const int n = (int) std::size(kLayerSlotWeights);
+    if (n_layers != n && n_layers != n - 1) return {};
+    return std::vector<float>(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + n_layers);
+}
+
+uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t ram_total, int n_layers, int n_expert, int pairs) {
+    return floor + core::pin_mapping_bytes(ram_total) + (uint64_t) n_layers * (uint64_t) n_expert * 10 +
+           (uint64_t) n_layers * (uint64_t) pairs * 4;
+}
+
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
+                           const std::vector<float>& weights) {
+    TpSlotSplit sp;
+    const int64_t NE = n_expert;
+    // the drafter's layer: every expert, half on each card (in proportion to what they hold when they hold less)
+    if (mtp && avail[0] + avail[1] > 0) {
+        const int64_t all = std::min<int64_t>(NE, avail[0] + avail[1]), half = NE / 2;
+        int64_t* m = sp.mtp_n;
+        m[0] = avail[0] >= half && avail[1] >= NE - half ? half : std::min(avail[0], all * avail[0] / (avail[0] + avail[1]));
+        m[1] = std::min(avail[1], all - m[0]);
+        m[0] = std::min(avail[0], all - m[1]);
+    }
+    // the main layers: each card's room spread by the layer weights (a fixed count a layer split 50/50 when asked)
+    std::vector<float> wts;
+    if ((int) weights.size() >= n_moe) wts.assign(weights.begin(), weights.begin() + n_moe);
+    const int64_t nm = std::max(n_moe, 1);
+    for (int r = 0; r < 2; ++r) {
+        const int64_t room = std::max<int64_t>(0, avail[r] - sp.mtp_n[r]);
+        int64_t per = fixed >= 0 ? (r == 0 ? (fixed + 1) / 2 : fixed / 2) : room / nm;
+        if (fixed >= 0 && per * nm > room) {
+            sp.short_of[r] = room / nm;
+            per = room / nm;
+        }
+        per = std::min<int64_t>(per, NE);
+        sp.counts[r] = (wts.empty() || fixed >= 0) ? std::vector<int64_t>((size_t) n_moe, per)
+                                                   : core::policy::layer_slots(per, wts, std::min<int64_t>(per, top_k), NE);
+    }
+    for (size_t l = 0; l < (size_t) n_moe; ++l)   // NE experts a layer across both cards at most
+        while (sp.counts[0][l] + sp.counts[1][l] > NE) --sp.counts[sp.counts[0][l] > sp.counts[1][l] ? 0 : 1][l];
+    return sp;
+}
 
 TpExpertStore::TpExpertStore() : impl_(std::make_unique<Impl>()) {}
 TpExpertStore::~TpExpertStore() = default;
@@ -83,7 +128,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
         unpinned += !p.pinned[l];
     }
     if (unpinned)
-        basalt::log::warn("basalt mistral5", "TP=2 experts: %d of %d RAM layers not pinned (never promoted)", unpinned, p.NL);
+        basalt::log::warn("basalt mistral5", "tensor-mode experts: %d of %d RAM layers not pinned (never promoted)", unpinned, p.NL);
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
     if (!p.alloc_tables(worker, err)) return false;
@@ -111,7 +156,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.server = std::thread([&p] { p.serve(); });
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
-    basalt::log::info("basalt mistral5", "TP=2 experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
+    basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
                       "(%d pool workers, RAM tier %.1f GiB)", (long long) n[0], p.dev[0], (long long) n[1], p.dev[1],
                       (long long) n[2], p.pool->workers(), (double) p.ram_total / 1073741824.0);
     return true;
@@ -155,12 +200,6 @@ void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
 }
 
 TpExpertStore::DoorbellR0 TpExpertStore::doorbell_r0() const { return {impl_->out_dev, impl_->bell_dev, impl_->seq}; }
-
-void TpExpertStore::merge_r0(int l, int rows, const int32_t* ids, float* out, cudaStream_t st0, const void* warm, size_t warm_bytes) {
-    Impl& p = *impl_;
-    moe_merge(ids, rows, p.k, ring_tab_r0(l), p.out_dev, out, p.width, p.bell_dev, p.seq, st0, warm, warm_bytes);
-    mark_done(0, l, st0);
-}
 
 void TpExpertStore::issue_copies(TpWorker& worker) { impl_->learn(); impl_->issue(worker); }
 
@@ -294,7 +333,7 @@ void TpExpertStore::shrink(TpWorker& worker) { lend_all(worker); }
 void TpExpertStore::grow(TpWorker& worker) {
     if (closed_wanted(0, 0) > 0) {
         if (std::string e; !reclaim(worker, e, true))
-            basalt::log::error("basalt mistral5", "TP=2 experts: %s", e.c_str());
+            basalt::log::error("basalt mistral5", "tensor-mode experts: %s", e.c_str());
     }
 }
 
@@ -321,7 +360,7 @@ uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
 bool TpExpertStore::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);
     if (impl_->error.empty()) return false;
-    err = "mistral5: TP=2 experts: " + impl_->error;
+    err = "mistral5: tensor-mode experts: " + impl_->error;
     return true;
 }
 int64_t TpExpertStore::gpu_slots(int rank) const { return rank < 0 ? gpu_slots(0) + gpu_slots(1) : impl_->cache[rank & 1].valid() ? impl_->cache[rank & 1].slots() : 0; }

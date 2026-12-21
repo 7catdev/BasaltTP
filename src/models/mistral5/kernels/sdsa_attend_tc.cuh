@@ -25,7 +25,7 @@ static_assert(kTcD == 256, "sdsa_attend_tc assumes head_dim == 256");
 __device__ __forceinline__ uint32_t tc_smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void tc_cp_async16(void* dst, const void* src, int src_bytes) {
-    // .cg (bypass L1, cache in L2) beats .ca on sm_120 L2 gather workloads (4.0-4.4 vs 3.3 TB/s pure gather; -17..-25 us/call).
+    // Cache in L2 (.cg) rather than L1 (.ca) for non-contiguous gather loads.
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(tc_smem_u32(dst)), "l"(src), "r"(src_bytes));
 }
 __device__ __forceinline__ void tc_cp_async4(void* dst, const void* src, int src_bytes) {
@@ -348,7 +348,6 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         __syncthreads();   // sm.s ready; all warps done reading sm.k (V[t0] still in flight)
 
         // Half-warp parallel online softmax (16 thr/head, 2 keys/lane): overlaps V[t0] cp.async.
-        // Beats full-warp 32 thr/head on MAX_H==8 by ~0.06 ms (float2 loads, uint16_t stores, 4 shfl steps).
         {
             const int sm_h = tid >> 4;
             const int sm_kp = (tid & 15) * 2;

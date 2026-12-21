@@ -1,6 +1,6 @@
 // src/models/mistral5/kernels/tp_ops_test_d3.inc - tp_ops_test.cpp's checks of the up projection with its clamped
 // ReLU^2 q8_1 epilogue (native_mxfp8_mmvq_relu2_q8_1) against native_mxfp8_mmvq + relu2_q8_1: the same q8_1 bytes. With
-// BASALT_BENCH_AR=1 (or --bench-ar), a graph of kD3Calls of each, separate and fused. Included by tp_ops_test.cpp inside
+// `--bench-ar` runs a graph of kD3Calls of each, separate and fused. Included by tp_ops_test.cpp inside
 // its anonymous namespace.
 
 // MXFP8 rows: 4 UE8M0 scales (2^-9 .. 2^-6) then 128 E4M3 codes (no NaN) a 128 values.
@@ -249,7 +249,7 @@ void test_mx_pair_and_full32(cudaStream_t st) {
 
 void bench_d3(cudaStream_t st0) {
     Rng g{0xbd3u};
-    std::printf("bench D3 relu2 (us a call, a graph of %d, best of 5): mmvq + relu2_q8_1 | fused\n", kD3Calls);
+    std::printf("bench relu2 (us a call, a graph of %d, best of 5): mmvq + relu2_q8_1 | fused\n", kD3Calls);
     for (int n_out : {2048, 6144}) {
         DBuf<uint8_t> dw(0, (size_t) n_out * 24 * 132), dx(0, (size_t) 16 * 3072 / 32 * 36), q(0, (size_t) 16 * n_out / 32 * 36);
         DBuf<float> dy(0, (size_t) 16 * n_out);

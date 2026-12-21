@@ -1,10 +1,11 @@
-// src/models/mistral5/tp2_parity.cpp - End-to-end 1-GPU vs 2-GPU TP=2 parity gate for Mistral 5:
+// src/models/mistral5/tp2_parity.cpp - End-to-end 1-GPU vs --gpu-mode tensor parity check for Mistral 5.
 // Verifies:
-//   1) Single-token exact arithmetic parity (1-GPU vs TP=2: cosine >= 0.9999, top1=1)
-//   2) Frozen-tier 1-GPU vs TP=2 logit + greedy parity across conv, struct, prose, pp16384,
-//      plus 100% exact greedy identity for TP=2 --spec 8 vs --spec 0 (verify-window equivalence)
-//   3) Live production (unfrozen dynamic promotion) TP=2 stability at --max-context 65536 --kv int8 --spec 8,
-//      including Audit H4 lazy logit re-gather (keep_d=1 -> copy_logits + row_logprobs) and CUDA graph replay.
+//   1) Single-token parity (1 GPU vs tensor mode: cosine >= 0.9999, top1 match).
+//   2) Frozen-tier 1 GPU vs tensor mode logit and greedy parity across conv, struct, prose and pp16384, plus exact
+//      greedy identity for --spec 4 against --spec 0 (verify-window equivalence, full and split 32-row windows).
+//   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
+//      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
+// Usage: mistral5_tp2_parity <model.basalt> [--quick]. Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -141,7 +142,7 @@ bool run_fixture_plain(bm::ModelSession& sess, int64_t n_vocab, const std::strin
         pr.pos = 0;
         bm::Result r = sess.prefill_chunk(pr);
         if (!r.ok()) {
-            std::fprintf(stderr, "[%s] prefill_chunk failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s] prefill_chunk failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
     }
@@ -160,20 +161,20 @@ bool run_fixture_plain(bm::ModelSession& sess, int64_t n_vocab, const std::strin
         dr.n_tokens = 1;
         dr.pos = pos;
         dr.next_token = &next;
-        // On step 1 with check_lazy_regather, pass sampling = nullptr to also test Phase 3 Audit H1 (null -> greedy).
+        // On step 1 with check_lazy_regather, pass sampling = nullptr to also test the null -> greedy fallback.
         dr.sampling = (check_lazy_regather && step == 1) ? nullptr : &sp;
         if (step == 0) dr.logits = out.logits0.data();
         bm::Result r = sess.decode_window(dr);
         if (!r.ok()) {
-            std::fprintf(stderr, "[%s] decode step %d failed: %s\n", name.c_str(), step, r.message.c_str());
+            std::printf("[%s] decode step %d failed: %s\n", name.c_str(), step, r.message.c_str());
             return false;
         }
-        // On step 1 (greedy fast path keep_d=1 in TP=2), verify Audit H4 lazy re-gather + Phase 3 H1 resample_row.
+        // On step 1 (greedy fast path, draft-only logits kept), verify the lazy full-logit re-gather and resample_row.
         if (check_lazy_regather && step == 1) {
             std::vector<float> lazy_logits((size_t) n_vocab, 0.0f);
             bm::Result cr = sess.copy_logits(0, lazy_logits.data());
             if (!cr.ok()) {
-                std::fprintf(stderr, "[%s] lazy copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
+                std::printf("[%s] lazy copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
                 return false;
             }
             out.logits1 = lazy_logits;
@@ -186,19 +187,19 @@ bool run_fixture_plain(bm::ModelSession& sess, int64_t n_vocab, const std::strin
                 }
             }
             if (best_id != next) {
-                std::fprintf(stderr, "[%s] lazy copy_logits argmax %d != greedy pick %d\n", name.c_str(), best_id, next);
+                std::printf("[%s] lazy copy_logits argmax %d != greedy pick %d\n", name.c_str(), best_id, next);
                 return false;
             }
             float lp[bk::kLogprobStride] = {};
             bm::Result lr = sess.row_logprobs(0, 1, &next, 0, lp);
             if (!lr.ok() || !std::isfinite(lp[0])) {
-                std::fprintf(stderr, "[%s] lazy row_logprobs failed: %s\n", name.c_str(), lr.message.c_str());
+                std::printf("[%s] lazy row_logprobs failed: %s\n", name.c_str(), lr.message.c_str());
                 return false;
             }
             int32_t resampled = -1;
             bm::Result rr = sess.resample_row(0, nullptr, 0, resampled);
             if (!rr.ok() || resampled != next) {
-                std::fprintf(stderr, "[%s] resample_row(null sampling) got %d != greedy %d (%s)\n",
+                std::printf("[%s] resample_row(null sampling) got %d != greedy %d (%s)\n",
                              name.c_str(), resampled, next, rr.message.c_str());
                 return false;
             }
@@ -222,7 +223,7 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
         pr.n_tokens = (int) pf_n;
         pr.pos = 0;
         if (bm::Result r = sess.prefill_chunk(pr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec] prefill failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec] prefill failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
     }
@@ -243,7 +244,7 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
         dr.next_token = &first;
         dr.sampling = &sp;
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec] step 0 failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec] step 0 failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         out_tokens.push_back(first);
@@ -255,14 +256,14 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
     while ((int) out_tokens.size() < n_gen) {
         const int want_d = std::min(max_drafts, n_gen - (int) out_tokens.size());
         if (bm::Result r = sess.draft_begin(anchor, pos, want_d); !r.ok()) {
-            std::fprintf(stderr, "[%s spec] draft_begin failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec] draft_begin failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         int32_t d_ids[m5::kMaxDrafts] = {};
         float d_conf[m5::kMaxDrafts] = {};
         int got_d = 0;
         if (bm::Result r = sess.draft_end(d_ids, d_conf, want_d, got_d, {}); !r.ok()) {
-            std::fprintf(stderr, "[%s spec] draft_end failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec] draft_end failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         std::vector<int32_t> win;
@@ -276,13 +277,13 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
         dr.row_tokens = row_toks.data();
         dr.sampling = &sp;
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec] verify window failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec] verify window failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         if (verify_logits0 && verify_logits0->empty() && n_vocab > 0) {
             verify_logits0->assign((size_t) n_vocab, 0.0f);
             if (bm::Result cr = sess.copy_logits(0, verify_logits0->data()); !cr.ok()) {
-                std::fprintf(stderr, "[%s spec] verify copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
+                std::printf("[%s spec] verify copy_logits failed: %s\n", name.c_str(), cr.message.c_str());
                 return false;
             }
         }
@@ -324,7 +325,7 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
         pr.n_tokens = (int) pf_n;
         pr.pos = 0;
         if (bm::Result r = sess.prefill_chunk(pr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec32] prefill failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec32] prefill failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         return true;
@@ -334,65 +335,65 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
     sp.temperature = 0.0f;
     sp.seed = 1;
 
-    // (A) Full 32-row verify window + lazy regather/logprobs/resample on row 31 (tests pick_ + kRows / + 2*kRows).
+    // (A) Full 32-row verify window + lazy regather/logprobs/resample on row 31 (pick and logit offsets at capacity).
     if (!prefill_fresh()) return false;
-    std::vector<int32_t> win(m5::kRows, 1), row_toks(m5::kRows, -1);
+    std::vector<int32_t> win(m5::kSoloRows, 1), row_toks(m5::kSoloRows, -1);
     win[0] = prompt.back();
-    for (int i = 1; i < m5::kRows && i - 1 < n_gen; ++i) win[(size_t) i] = ref_tokens[(size_t) (i - 1)];
+    for (int i = 1; i < m5::kSoloRows && i - 1 < n_gen; ++i) win[(size_t) i] = ref_tokens[(size_t) (i - 1)];
     {
         bm::DecodeRequest dr;
         dr.tokens = win.data();
-        dr.n_tokens = m5::kRows;
+        dr.n_tokens = m5::kSoloRows;
         dr.pos = pf_n;
         dr.row_tokens = row_toks.data();
         dr.sampling = &sp;
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec32 full] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec32 full] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
-        const int last = m5::kRows - 1;
+        const int last = m5::kSoloRows - 1;
         std::vector<float> l31((size_t) n_vocab, 0.0f);
         if (bm::Result r = sess.copy_logits(last, l31.data()); !r.ok()) {
-            std::fprintf(stderr, "[%s spec32 full] copy_logits(31) failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec32 full] copy_logits(31) failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         int best_id = 0;
         for (int64_t v = 1; v < n_vocab; ++v)
             if (l31[(size_t) v] > l31[(size_t) best_id]) best_id = (int) v;
         if (best_id != row_toks[(size_t) last]) {
-            std::fprintf(stderr, "[%s spec32 full] row 31 argmax %d != pick %d\n", name.c_str(), best_id, row_toks[(size_t) last]);
+            std::printf("[%s spec32 full] row 31 argmax %d != pick %d\n", name.c_str(), best_id, row_toks[(size_t) last]);
             return false;
         }
         float lp[bk::kLogprobStride] = {};
         if (bm::Result r = sess.row_logprobs(last, 1, &row_toks[(size_t) last], 0, lp); !r.ok() || !std::isfinite(lp[0])) {
-            std::fprintf(stderr, "[%s spec32 full] row_logprobs(31) failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec32 full] row_logprobs(31) failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         int32_t resampled = -1;
         if (bm::Result r = sess.resample_row(last, nullptr, nullptr, resampled); !r.ok() || resampled != row_toks[(size_t) last]) {
-            std::fprintf(stderr, "[%s spec32 full] resample_row(31) got %d != %d\n", name.c_str(), resampled, row_toks[(size_t) last]);
+            std::printf("[%s spec32 full] resample_row(31) got %d != %d\n", name.c_str(), resampled, row_toks[(size_t) last]);
             return false;
         }
-        out_full.assign(row_toks.begin(), row_toks.begin() + std::min(n_gen, m5::kRows));
+        out_full.assign(row_toks.begin(), row_toks.begin() + std::min(n_gen, m5::kSoloRows));
     }
 
     // (B) Partial-match 32-row window settling at kept = 19 (> 16), followed by a second window verifying the rest.
     if (!prefill_fresh()) return false;
     const int cut = std::min(19, std::max(1, n_gen - 1));
-    win.assign(m5::kRows, 1);
+    win.assign(m5::kSoloRows, 1);
     win[0] = prompt.back();
     for (int i = 1; i < cut; ++i) win[(size_t) i] = ref_tokens[(size_t) (i - 1)];
     win[(size_t) cut] = (ref_tokens[(size_t) (cut - 1)] + 1) % (int) n_vocab;   // force mismatch at draft cut - 1
-    row_toks.assign(m5::kRows, -1);
+    row_toks.assign(m5::kSoloRows, -1);
     {
         bm::DecodeRequest dr;
         dr.tokens = win.data();
-        dr.n_tokens = m5::kRows;
+        dr.n_tokens = m5::kSoloRows;
         dr.pos = pf_n;
         dr.row_tokens = row_toks.data();
         dr.sampling = &sp;
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec32 part1] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
+            std::printf("[%s spec32 part1] decode_window(32) failed: %s\n", name.c_str(), r.message.c_str());
             return false;
         }
         out_part.insert(out_part.end(), row_toks.begin(), row_toks.begin() + cut);
@@ -409,7 +410,7 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
         dr.row_tokens = rt2.data();
         dr.sampling = &sp;
         if (bm::Result r = sess.decode_window(dr); !r.ok()) {
-            std::fprintf(stderr, "[%s spec32 part2] decode_window(%d) failed: %s\n", name.c_str(), rem, r.message.c_str());
+            std::printf("[%s spec32 part2] decode_window(%d) failed: %s\n", name.c_str(), rem, r.message.c_str());
             return false;
         }
         out_part.insert(out_part.end(), rt2.begin(), rt2.end());
@@ -452,8 +453,7 @@ int main(int argc, char** argv) {
         return kSkipCode;
     }
 
-    std::string model_path = "/home/cow/basalt/models/Mistral-5-Nano-Preview-MXFP4.basalt";
-    if (const char* env = std::getenv("BASALT_M5_MODEL"); env && env[0]) model_path = env;
+    std::string model_path;
     bool quick = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
         else model_path = arg;
     }
     uint64_t msize = 0;
-    if (!basalt::platform::file_size(model_path, msize)) {
+    if (model_path.empty() || !basalt::platform::file_size(model_path, msize)) {
         std::printf("mistral5_tp2_parity: SKIP (model not found at %s)\n", model_path.c_str());
         return kSkipCode;
     }
@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> prose_ids = read_ids(bench_dir + "/prose.ids");
     std::vector<int32_t> pf_src = read_ids(bench_dir + "/prefill.ids");
     if (conv_ids.empty() || struct_ids.empty() || prose_ids.empty() || pf_src.empty()) {
-        std::fprintf(stderr, "mistral5_tp2_parity: missing fixtures in %s\n", bench_dir.c_str());
+        std::printf("mistral5_tp2_parity: missing fixtures in %s\n", bench_dir.c_str());
         return 1;
     }
     std::vector<int32_t> pp16k;
@@ -506,9 +506,9 @@ int main(int argc, char** argv) {
     std::printf("=== mistral5_tp2_parity: Pass 1 (1-GPU reference) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, false, 8, true), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, false, 4, true), st);
         if (!r.ok()) {
-            std::fprintf(stderr, "1-GPU start failed: %s\n", r.message.c_str());
+            std::printf("1-GPU start failed: %s\n", r.message.c_str());
             return 1;
         }
         n_vocab = st.model->desc().n_vocab;
@@ -522,41 +522,41 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Pass 2: 2-GPU TP=2 frozen tier (deterministic parity + spec8 vs plain identity) ----
-    std::printf("=== mistral5_tp2_parity: Pass 2 (2-GPU TP=2 frozen-tier parity) ===\n");
+    // ---- Pass 2: tensor mode, frozen tier (deterministic parity + spec4 vs plain identity) ----
+    std::printf("=== mistral5_tp2_parity: Pass 2 (tensor mode, frozen-tier parity) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 8, true), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, true), st);
         if (!r.ok()) {
-            std::fprintf(stderr, "TP=2 frozen start failed: %s\n", r.message.c_str());
+            std::printf("tensor frozen start failed: %s\n", r.message.c_str());
             return 1;
         }
         bm::ModelSession& sess = *st.sessions.front();
         if (!run_fixture_plain(sess, n_vocab, "one", one_tok, 1, false, tp_one) ||
             !run_fixture_plain(sess, n_vocab, "conv", conv_ids, n_gen_short, true, tp_frozen[0]) ||
-            !run_fixture_spec(sess, "conv", conv_ids, n_gen_short, 8, spec_conv) ||
+            !run_fixture_spec(sess, "conv", conv_ids, n_gen_short, 4, spec_conv) ||
             !run_fixture_plain(sess, n_vocab, "struct", struct_ids, n_gen_short, true, tp_frozen[1]) ||
-            !run_fixture_spec(sess, "struct", struct_ids, n_gen_short, 8, spec_struct) ||
+            !run_fixture_spec(sess, "struct", struct_ids, n_gen_short, 4, spec_struct) ||
             !run_fixture_spec32(sess, n_vocab, "struct", struct_ids, tp_frozen[1].tokens, spec32_full, spec32_part) ||
             !run_fixture_plain(sess, n_vocab, "prose", prose_ids, n_gen_short, true, tp_frozen[2]) ||
-            !run_fixture_spec(sess, "prose", prose_ids, n_gen_short, 8, spec_prose) ||
+            !run_fixture_spec(sess, "prose", prose_ids, n_gen_short, 4, spec_prose) ||
             !run_fixture_plain(sess, n_vocab, "pp16384", pp16k, n_gen_pp, true, tp_frozen[3])) {
             return 1;
         }
     }
 
-    // ---- Pass 3: 2-GPU TP=2 live dynamic promotion (production config at 64K context) ----
-    std::printf("=== mistral5_tp2_parity: Pass 3 (2-GPU TP=2 live dynamic promotion) ===\n");
+    // ---- Pass 3: tensor mode, live dynamic promotion (64K context) ----
+    std::printf("=== mistral5_tp2_parity: Pass 3 (tensor mode, live dynamic promotion) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 8, false), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, false), st);
         if (!r.ok()) {
-            std::fprintf(stderr, "TP=2 live start failed: %s\n", r.message.c_str());
+            std::printf("tensor live start failed: %s\n", r.message.c_str());
             return 1;
         }
         bm::ModelSession& sess = *st.sessions.front();
         if (!run_fixture_plain(sess, n_vocab, "live:conv", conv_ids, n_gen_short, true, tp_live[0]) ||
-            !run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 8, live_spec_conv, &live_spec_logits1, n_vocab) ||
+            !run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 4, live_spec_conv, &live_spec_logits1, n_vocab) ||
             !run_fixture_plain(sess, n_vocab, "live:struct", struct_ids, n_gen_short, true, tp_live[1]) ||
             !run_fixture_plain(sess, n_vocab, "live:prose", prose_ids, n_gen_short, true, tp_live[2]) ||
             !run_fixture_plain(sess, n_vocab, "live:pp16384", pp16k, n_gen_pp, true, tp_live[3])) {
@@ -576,8 +576,8 @@ int main(int argc, char** argv) {
     }
 
     // Across multi-token 512-expert top-10 prompts, K-split / fused-AR 1-ULP rounding and 1-GPU vs 2-GPU expert
-    // residency differences can occasionally flip a boundary router slot or near-tied logit (Audit H8 & Phase 3 M4).
-    // Exact arithmetic parity is gated tightly on one-token (cos >= 0.9999, max_abs <= 0.25) and spec8/s32 vs plain
+    // residency differences can occasionally flip a boundary router slot or near-tied logit.
+    // Exact arithmetic parity is gated tightly on one-token (cos >= 0.9999, max_abs <= 0.25) and spec4/s32 vs plain
     // (100% exact). Short prompts gate cosine >= 0.985 + top1 == 1; pp16384 gates distribution parity on logits0
     // (top1, top8 overlap, KL(softmax_ref || softmax_tp)) so negative-tail logit noise cannot mask real regressions.
     const char* names[4] = {"conv", "struct", "prose", "pp16384"};
@@ -608,7 +608,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < plain.size(); ++i)
             if (plain[i] == spec[i]) ++m;
         const bool pass = (m == (int) plain.size());
-        std::printf("  spec8  %-7s: %d/%zu -> %s\n", nm, m, plain.size(), pass ? "PASS" : "FAIL");
+        std::printf("  spec4  %-7s: %d/%zu -> %s\n", nm, m, plain.size(), pass ? "PASS" : "FAIL");
         if (!pass) {
             for (size_t i = 0; i < plain.size(); ++i)
                 if (plain[i] != spec[i]) {
@@ -624,14 +624,14 @@ int main(int argc, char** argv) {
     check_spec("s32:ful", tp_frozen[1].tokens, spec32_full);
     check_spec("s32:prt", tp_frozen[1].tokens, spec32_part);
     // On a live promoting tier, dynamic CPU (q8_0) -> GPU (q8_1) promotions between runs can shift logits by ~0.02 and
-    // flip a near-tied greedy step; verify the live spec8 verify-window logits directly against live plain step 1.
+    // flip a near-tied greedy step; verify the live spec4 verify-window logits directly against live plain step 1.
     {
         FixtureResult a{"live_plain1", tp_live[0].logits1, {}, {tp_live[0].tokens[1]}};
         FixtureResult b{"live_spec1", live_spec_logits1, {}, {live_spec_conv[1]}};
         const ParityStats s = compare_fixture(a, b);
         const bool pass = s.nan_count == 0 && s.cosine >= 0.995 && s.max_abs <= 1.0 && s.top1_match == 1 &&
                           (int) live_spec_conv.size() == n_gen_short;
-        std::printf("  spec8  live:cv: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
+        std::printf("  spec4  live:cv: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
                     s.cosine, s.max_abs, s.top1_match, live_spec_conv.size(), n_gen_short, pass ? "PASS" : "FAIL");
         if (!pass) all_ok = false;
     }

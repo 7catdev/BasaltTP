@@ -545,6 +545,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
+    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;

@@ -132,12 +132,6 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
-    /// Gateless MXFP4 (ReLU2) experts on an AVX-512 CPU, every expert in pinned RAM on one card: attach() permutes the RAM
-    /// W_down rows into the column-major layout (kernels::cpu::mxfp4_permute_down_colmajor) so the CPU pool skips the
-    /// zero columns of h, and every copy of a RAM expert to the card is un-permuted there (unpermute_mxfp4_down_*_gpu).
-    /// Opt-in: a model sets it only when everything else that copies the RAM experts to a card (its prompt staging)
-    /// un-permutes them too (ExpertTier::sparse_down() says whether it took). False: the RAM experts are left as read.
-    bool sparse_down = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -152,6 +146,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
+    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available.
+    bool sparse_down = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -237,6 +234,8 @@ public:
     /// Once the experts have landed: the RAM tier pinned, the main card's copies seeded, and the slots beside the base arena
     /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
     bool attach(std::string& err);
+    /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
+    bool sparse_down() const { return sparse_down_; }
 
     /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
     /// borrows slots inside that total and gives the same number back.
@@ -254,14 +253,24 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
-    bool lend(uint64_t bytes);
+    /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
+    /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
+    /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
+    /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
+    /// The caller may read it until those bytes are used for scratch or the loan ends.
+    const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
+    uint64_t lent_bytes() const { return lent_bytes_; }
+    uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);
@@ -348,10 +357,10 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
-    /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
+    /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
-    /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
+    /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.
     const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
@@ -399,9 +408,6 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
-    /// True when the RAM experts' W_down are column-major (ExpertTierSpec::sparse_down took): a copy of one to a card
-    /// needs unpermute_mxfp4_down_*_gpu over its fmt(layer).down_off bytes on.
-    bool sparse_down() const { return sparse_down_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -508,6 +514,9 @@ private:
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e);
+    bool place_with_reloc(int layer, int e, bool allow_base);
+    bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
+    bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
@@ -576,6 +585,7 @@ private:
     int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots per layer in the base arena (their mean, with layer_weights)
+    int64_t base_layer_cap_ = 0;            ///< optional cap on weighted base slots so base_n(l) + ext_n_ <= n_expert_
     std::vector<int64_t> base_lo_;          ///< [layer] its first base arena slot; [n_layers] the arena's size
     /// The base arena's layout for `per_layer` slots a layer on average: the layers' shares (set_base), each layer's, all.
     void set_base(int64_t per_layer);
@@ -594,7 +604,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
@@ -603,6 +613,8 @@ private:
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
+    std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
+    uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
@@ -616,6 +628,13 @@ private:
         int32_t slot = -1;
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    struct D2dPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t src_slot = -1;
+        int32_t dst_slot = -1;
+    };
+    std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
     bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
     bool bulk_submit_failed_ = false;
@@ -701,8 +720,6 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
-    uint8_t* sparse_down_copy_scratch_ = nullptr;    ///< one W_down, for copies on copy_stream_
-    uint8_t* sparse_down_fetch_scratch_ = nullptr;   ///< one W_down, for copies on fetch_stream_
     void init_sparse_down();
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
@@ -741,31 +758,5 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
     }
     return used;
 }
-
-// ---- the column-major MXFP4 W_down (kernels::cpu::mxfp4_permute_down_colmajor) back to block_mxfp4 rows on a card ----
-// A W_down is [n_out][n_in] (n_out = the expert's n_embd rows, a multiple of 64; n_in = its n_ff, a multiple of 32). Each
-// call launches on `stream` on the current device (any card: no per-device state, nothing synchronous, so a CUDA graph
-// can capture it) and returns the launch's error, cudaErrorInvalidValue for a shape the layout does not take.
-
-/// Bytes of one MXFP4 W_down [n_out][n_in]: n_out * (n_in / 32) * 17.
-size_t mxfp4_down_bytes(int64_t n_out, int64_t n_in);
-/// dst_rowmajor = the row-major form of src_colmajor (both on the card, not overlapping).
-cudaError_t unpermute_mxfp4_down_gpu(const uint8_t* src_colmajor, uint8_t* dst_rowmajor, int n_embd, int n_ff,
-                                     cudaStream_t stream);
-/// In place through `scratch_dev` (mxfp4_down_bytes of card memory).
-cudaError_t unpermute_mxfp4_down_inplace_gpu(uint8_t* down_dev, uint8_t* scratch_dev, int n_embd, int n_ff,
-                                             cudaStream_t stream);
-/// In place, the scratch taken from the stream's memory pool (cudaMallocAsync) and given back behind the launch.
-cudaError_t unpermute_mxfp4_down_inplace_gpu(void* down_dev, int64_t n_out, int64_t n_in, cudaStream_t stream);
-/// In place for `n_experts` W_down at down_base + i * slot_stride (>= mxfp4_down_bytes apart), `scratch_slots` of them at
-/// a time through `scratch_dev` (scratch_slots * mxfp4_down_bytes): per batch, one kernel over all their tiles and one
-/// strided copy back, so n_experts <= scratch_slots is two launches whatever the count.
-cudaError_t unpermute_mxfp4_down_batch_inplace_gpu(uint8_t* down_base, size_t slot_stride, int n_experts,
-                                                   uint8_t* scratch_dev, int scratch_slots, int n_embd, int n_ff,
-                                                   cudaStream_t stream);
-/// The batch above with its scratch from the stream's memory pool, min(count, max_slots) W_down of it (max_slots 0: 32),
-/// given back behind the copies.
-cudaError_t unpermute_mxfp4_down_strided_inplace_gpu(void* base, int count, size_t stride_bytes, int64_t n_out,
-                                                     int64_t n_in, cudaStream_t stream, int max_slots = 0);
 
 }  // namespace basalt::core

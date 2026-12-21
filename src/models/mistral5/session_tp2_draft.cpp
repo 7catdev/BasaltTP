@@ -37,7 +37,7 @@ bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged
     sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
-        err = std::string("TP=2 mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);
+        err = std::string("tensor-mode mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);
         return false;
     }
     return true;
@@ -66,8 +66,9 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::native_quantize_q8_1(ds.cat, w.xq, (int) mt.eh.K, 1, st);
         bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
 
-        // the experts' and the mixer's norms of the one row in one launch (w.xa is free once mtp_concat has read it)
-        bk::rms_norm_pair(ds.x, mt.moe.norm, mt.attn_norm, E, eps, w.xr, w.xa, st);
+        // the experts' and the mixer's norms of the one row (w.xa is free once mtp_concat has read it)
+        bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
+        bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
         bk::RouterArgs ra;
         ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
         ra.gate = bk::RouterGate::Sigmoid;
@@ -85,7 +86,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false);
         cudaStreamWaitEvent(st, join_ev, 0);
 
-        // Single 1-CTA fused P2P all-reduce for BOTH sdsa.out (3072) AND moe_latent (768)!
+        // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
         tp_mtp_sdsa_moe_ar(ds.x, w.upd, ds.res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
                            mt.moe.lat_norm, eps, w.latn, sync, st);
 
@@ -93,11 +94,11 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         shared_expert_tp2(rank, w, mt.moe, w.xf, 1, w.upd, false);
         const int half_lt = LT / 2;
         bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, 1, st);
-        // Fused P2P all-reduce (sh_down + lat_up) + residual add + RMSNorm + Q8_1 quantization in 1 launch!
+        // Fused all-reduce (sh_down + lat_up), residual add, RMSNorm, and Q8_1 quantization.
         tp_mtp_ffn_ar_norm(w.upd, w.routed, ds.res, mt.norm, eps, 1, E, w.hn, w.xq, sync, st);
 
-        // Both GPUs screen 50% of the subset draft vocab in parallel, then reduce the 16-byte partial over P2P
-        // into identical (token_id, prob) on both ranks (cuts mx_screen_score_kernel time in half!).
+        // Each card screens its half of the subset draft vocabulary, then reduces the 16-byte partial into identical
+        // (token_id, prob) on both ranks.
         float* lp = ds.lp + (size_t) j * bk::kLogprobStride;
         bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
                                    partial, st);
@@ -182,7 +183,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - (dv ? 0 : 1) + j);
     ds_.io_h[kMaxDrafts] = dv ? div_tok_ : anchor;
     if (dv) ds_.io_h[kMaxDrafts + 1] = div_tok_, ds_.lp_h[0] = div_prob_;
-    // Audit C3: all dynamic spare rows live on Rank 1; draft_ctx_tp2 enqueues updates on stream_[1] before launch.
+    // All dynamic spare rows live on Rank 1; draft_ctx_tp2 enqueues updates on stream_[1] before launch.
     m_.draft_ctx(nullptr, 0, anchor, stream_);
 
     const int64_t keys = keys_of(pos + n - 2);
@@ -231,7 +232,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                    (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {
             (void) cudaGetLastError(); m_.tp_worker().run([&] { (void) cudaGetLastError(); });
             ds_nocapture_.insert(key); mode = Mode::Direct;
-        } else return {model::Status::Error, "mistral5: TP=2 drafter capture: " + (!cap0 ? e0 : e1)};
+        } else return {model::Status::Error, "mistral5: tensor-mode drafter capture: " + (!cap0 ? e0 : e1)};
     }
     if (steps > 0 && mode == Mode::Direct) window_cold_ = true;
 
@@ -242,7 +243,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         Drafts& ds = rank == 0 ? ds_ : r1_.ds;
         cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
         if (!dv) cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
-        if (!m_.tp_gate().arrive(rank)) { er = "TP=2 drafter gate aborted"; return false; }
+        if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode drafter gate aborted"; return false; }
         try {
             const bk::PdlScope pdl(true, true);
             if (mode == Mode::Replay) { if (!ds.graphs.at(key).launch(st, er)) { m_.tp_abort_all(); return false; } }
@@ -252,8 +253,8 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     };
     if (steps > 0) m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
     if (steps > 0 && (!ok0 || !ok1)) {
-        std::string re; (void) m_.tp_recover_all(2000, re);
-        return {model::Status::Error, "mistral5: TP=2 drafter: " + (!ok0 ? e0 : e1)};
+        m_.tp_recover_or_exit(2000);
+        return {model::Status::Error, "mistral5: tensor-mode drafter: " + (!ok0 ? e0 : e1)};
     }
     const int d0 = dv ? 1 : 0;   // the first draft's slot when draft-in-verify made it
     if (steps > 0) {
@@ -263,10 +264,10 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                         cudaMemcpyDeviceToHost, stream_);
     }
     ds_.pending = n;
-    // Overlap main-layer (0..27) expert table rebuild + copy-stream H2D completely behind the 450 us draft chain!
+    // Overlap main-layer expert table rebuild and copy-stream H2D behind the draft chain.
     if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err)) {
         ds_.pending = 0;
-        std::string re; (void) m_.tp_recover_all(2000, re);
+        m_.tp_recover_or_exit(2000);
         return {model::Status::Error, "mistral5: " + err};
     }
     return {};
@@ -280,10 +281,11 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
     m_.tp_worker().run_pair([&] { s0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
                             [&] { s1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
     if (!s0 || !s1 || m_.tp_timed_out_any()) {
-        std::string re; (void) m_.tp_recover_all(2000, re); ds_.pending = 0;
-        return {model::Status::Error, "mistral5: TP=2 drafter failed" + (re.empty() ? "" : ": " + re)};
+        ds_.pending = 0;
+        m_.tp_recover_or_exit(2000);
+        return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
     }
-    if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: TP=2 drafter: " + err}; }
+    if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: tensor-mode drafter: " + err}; }
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) ids[i] = ds_.io_h[kMaxDrafts + 1 + i], conf[i] = ds_.lp_h[(size_t) i * bk::kLogprobStride];
     ds_.pending = 0;

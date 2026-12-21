@@ -266,6 +266,25 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
 // ---- tp_latent_combine_allreduce_norm -------------------------------------------------------------------------------
 
 // A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
+// Wait on host doorbell while also exiting early on a TP pair abort.
+__device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
+                                                 const uint32_t* tp_abort, int abort_every) {
+    int until_abort = abort_every;
+    for (;;) {
+        if (--until_abort == 0) {
+            if ((bell_abort && bk::doorbell_load_relaxed(bell_abort)) ||
+                (tp_abort && bk::doorbell_load_relaxed(tp_abort)))
+                return false;
+            until_abort = abort_every;
+        }
+        if (bk::doorbell_load_relaxed(flag) == want) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            return true;
+        }
+        spin_pause();
+    }
+}
+
 template <bool kMulti, bool kP2P, bool kMerge>
 __global__ void __launch_bounds__(kRowThreads)
 tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int k, int width,
@@ -291,7 +310,7 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     const bool row_cpu = load_slots<kMerge>(s, w, ids, own_mask, ring_tab, r, k);
     if constexpr (kMerge) {
         if (row_cpu) {
-            if (tid == 0) s_host_ok = bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+            if (tid == 0) s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, 8);
             __syncthreads();
         }
     }
@@ -650,6 +669,44 @@ void tp_mtp_sdsa_piece(const float* x_in, const float* sdsa_partial, float* res_
 
 }  // namespace
 
+__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
+    bk::pdl_wait();
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = a[i] + b[i];
+}
+
+__global__ void split_peer_ids_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ on_peer,
+                                      int32_t* __restrict__ ids_main, int32_t* __restrict__ ids_peer, int n) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    const bool p = e >= 0 && on_peer[e] != 0;
+    ids_main[i] = p ? -1 : e;
+    ids_peer[i] = p ? e : -1;
+}
+
+__global__ void __launch_bounds__(kRowThreads) latent_peer_sum_kernel(
+    const float* __restrict__ e, const float* __restrict__ w, const int32_t* __restrict__ ids_peer,
+    int k, int width, float* __restrict__ out) {
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    float wj[kSlotsMax];
+    int32_t idj[kSlotsMax];
+#pragma unroll
+    for (int j = 0; j < kSlotsMax; ++j) {
+        const bool ok = j < k;
+        idj[j] = ok ? ids_peer[(size_t) r * k + j] : -1;
+        wj[j] = (ok && idj[j] >= 0) ? w[(size_t) r * k + j] : 0.f;
+    }
+    for (int i = threadIdx.x; i < width; i += kRowThreads) {
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kSlotsMax; ++j)
+            if (j < k && idj[j] >= 0) v += wj[j] * e[((size_t) r * k + j) * width + i];
+        o[i] = v;
+    }
+}
+
 void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t row_bytes, const int32_t* ids,
                      int64_t n_rows, uint8_t* dst, void* stream, bool striped_128) {
     if (n_rows <= 0 || row_bytes <= 0) return;
@@ -684,7 +741,7 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
         if (bell != nullptr) moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
         latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
         bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
-        bk::rms_norm_rows(out, norm, out, rows, width, eps, stream);
+        bk::rms_norm_rows(out, norm, rows, width, eps, out, stream);
         check("tp_latent_merge_allreduce_norm");
         return;
     }
@@ -704,13 +761,6 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
         else launch(tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
     }
     check("tp_latent_merge_allreduce_norm");
-}
-
-void tp_latent_combine_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
-                                      int rows, int k, int width, const float* norm, float eps, float* out,
-                                      const basalt::kernels::TpSync& sync, void* stream) {
-    tp_latent_merge_allreduce_norm(e, w, ids, own_mask, rows, k, width, norm, eps, out, nullptr, nullptr, nullptr,
-                                   nullptr, sync, stream);
 }
 
 void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n) {
@@ -737,23 +787,9 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
     check("tp_draft_screen_reduce");
 }
 
-// The decode stream step's wire (0 fp32, 1 bf16, 2 fp8): set >= 0 pins it (the parity test's A/B), -1 unpins it, and -2
-// reads it for a link: the pin, else bf16 over P2P and fp32 over host memory. The pin is read on the host at launch, so
-// a captured graph keeps its wire.
-int tp_dec_ar_wire_mode(int set, bool p2p);   // also declared by tp_ops_test_wire.inc
-int tp_dec_ar_wire_mode(int set, bool p2p) {
-    static std::atomic<int> pin{-1};
-    if (set >= -1) {
-        pin.store(set > kWireFP8 ? -1 : set, std::memory_order_relaxed);
-        return set;
-    }
-    if (const int p = pin.load(std::memory_order_relaxed); p >= 0) return p;
-    return p2p ? kWireBF16 : kWireF32;
-}
-
 namespace {
-// The decode stream step's launch: a block a row, over the link and the wire.
-void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, int wire, cudaStream_t cs) {
+// The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
     const bool multi = rows > 1, u2 = a.update2 != nullptr;
     const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
     auto go = [&](auto wc) {
@@ -765,11 +801,8 @@ void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p,
         else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
         else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
     };
-    switch (wire) {
-    case kWireBF16: go(std::integral_constant<int, kWireBF16>{}); break;
-    case kWireFP8: go(std::integral_constant<int, kWireFP8>{}); break;
-    default: go(std::integral_constant<int, kWireF32>{}); break;
-    }
+    if (p2p) go(std::integral_constant<int, kWireBF16>{});
+    else go(std::integral_constant<int, kWireF32>{});
 }
 }  // namespace
 
@@ -785,7 +818,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
     bool bf16 = false;   // the fused kernel writes FP32 reads only: a BF16 read takes stream_step after the all-reduce
     for (int j = 0; j < n_reads; ++j) {
         al = al && aligned16(reads[j].out) && aligned16(reads[j].norm);
-        bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out == nullptr;
+        bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out_mx != nullptr || reads[j].out == nullptr;
     }
     if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
     const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
@@ -798,8 +831,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
     }
     TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    const bool p2p = sync.link == TpLink::P2P;
-    launch_ar_step(a, sync_args(sync), rows, p2p, tp_dec_ar_wire_mode(-2, p2p), cs);
+    launch_ar_step(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
     check("tp_ar_stream_step");
 }
 
@@ -879,7 +911,8 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
     for (int off = 0; off < width_e; off += cap)
         tp_mtp_sdsa_piece(x_in + off, sdsa_partial + off, res_out + off, std::min(cap, width_e - off), sync, cs);
     if (width_l > 0)
-        tp_latent_combine_allreduce_norm(ex_rows, rw, ids, own_mask, 1, k, width_l, lat_norm, eps, lat_out, sync, stream);
+        tp_latent_merge_allreduce_norm(ex_rows, rw, ids, own_mask, 1, k, width_l, lat_norm, eps, lat_out, nullptr,
+                                       nullptr, nullptr, nullptr, sync, stream);
 }
 
 void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const float* norm, float eps, int rows,
@@ -932,6 +965,27 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
     bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
                    norm, width, rank, eps, out_bf16);
     check("rms_norm_bf16_halves_kshard");
+}
+
+void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bk::launch_pdl(add_kernel, dim3(elems_grid(n, 256)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
+    check("add");
+}
+
+void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n,
+                    void* stream) {
+    if (n <= 0) return;
+    split_peer_ids_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(ids, on_peer, ids_main, ids_peer, n);
+    check("split_peer_ids");
+}
+
+void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
+                     void* stream) {
+    if (rows <= 0) return;
+    if (k > kSlotsMax) throw std::runtime_error("mistral5 latent_peer_sum: more than 16 slots a row");
+    latent_peer_sum_kernel<<<rows, kRowThreads, 0, (cudaStream_t) stream>>>(e, w, ids_peer, k, width, out);
+    check("latent_peer_sum");
 }
 
 }  // namespace basalt::models::mistral5

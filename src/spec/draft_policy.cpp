@@ -50,8 +50,8 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool wide_verify)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), wide_verify_(wide_verify) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -115,7 +115,7 @@ double DraftPolicy::base_from(int t, bool lately) const {
     for (int u = 1; u <= kMaxT; ++u) {
         if (u == t || base_n_[u] <= 0 || (lately && !recent(u))) continue;
         if (u < t) { below = lo; lo = u; }
-        else if (hi == 0) hi = u;
+        else { hi = u; break; }
     }
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
@@ -190,23 +190,14 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     return p;
 }
 
-// One-window hysteresis on any timed three-draft chain (most == 4, including --spec 4 when max_t_ is wider for copied
-// drafts): tiny rate differences fall below measurement noise, so the last measured width keeps a small tie-break edge.
-// The same factor applies to the early-stop bound (may_verify); lookup comparisons and timing estimates stay unbiased.
-double DraftPolicy::neural_rate(int t, double expected, int most) const {
-    constexpr double kHysteresisFactor = 1.015;
-    const double rate = expected / cost_ms(t);
-    return wide_verify_ && timed_ && most == 4 && round_ >= 8 && seen_[t] == round_ ? rate * kHysteresisFactor : rate;
-}
-
 int DraftPolicy::window(const float* chance, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
-    double e = 1.0, all = 1.0, best = neural_rate(1, 1.0, most);
+    double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= most; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
-        const double r = neural_rate(t, e, most);
+        const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
     // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
@@ -224,12 +215,12 @@ int DraftPolicy::window(const float* chance, int n) const {
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     if (j < 0 || j + 2 > most) return false;
-    double e = 1.0, all = 1.0, best = neural_rate(1, 1.0, most);
+    double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= j + 1; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
-        const double r = neural_rate(t, e, most);
+        const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
     const double hi = best_rate();
@@ -237,7 +228,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     for (int t = j + 2; t <= most; ++t) {
         all *= t == j + 2 ? chance_rate(chance[j]) : hi;
         e += all;
-        if (neural_rate(t, e, most) > best) return true;
+        if (e / cost_ms(t) > best) return true;
     }
     return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
 }
@@ -280,6 +271,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {
+        if (!match) return;   // a series has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);

@@ -5,7 +5,7 @@
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
 // stream step's wires, the vocab-sharded head in contiguous and striped layouts and draft-in-verify's kernels
-// (tp_ops_test_wire.inc); `--bench-ar` (or BASALT_BENCH_AR=1) adds their latency.
+// (tp_ops_test_wire.inc); `--bench-ar` adds their latency.
 // Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue and the router fused with the
 // latent projection (tp_ops_test_d3.inc), stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -396,8 +396,9 @@ void test_latent_ar(Ranks& rk) {
         LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
         LatDev* d[2] = {&d0, &d1};
         auto op = [&](int r, cudaStream_t s) {
-            m5::tp_latent_combine_allreduce_norm(d[r]->e.p, d[r]->w.p, d[r]->ids.p, d[r]->mask.p, c.rows, c.k, c.width,
-                                                 d[r]->norm.p, kEps, d[r]->out.p, rk.sync[r], s);
+            m5::tp_latent_merge_allreduce_norm(d[r]->e.p, d[r]->w.p, d[r]->ids.p, d[r]->mask.p, c.rows, c.k, c.width,
+                                               d[r]->norm.p, kEps, d[r]->out.p, nullptr, nullptr, nullptr, nullptr,
+                                               rk.sync[r], s);
         };
         for (int r = 0; r < 2; ++r) d[r]->up(c, r);
         rk.run(op);
@@ -427,8 +428,9 @@ void test_latent_fallback(Ranks& small) {
     LatDev* d[2] = {&d0, &d1};
     for (int r = 0; r < 2; ++r) d[r]->up(c, r);
     small.run([&](int r, cudaStream_t s) {
-        m5::tp_latent_combine_allreduce_norm(d[r]->e.p, d[r]->w.p, d[r]->ids.p, d[r]->mask.p, c.rows, c.k, c.width,
-                                             d[r]->norm.p, kEps, d[r]->out.p, small.sync[r], s);
+        m5::tp_latent_merge_allreduce_norm(d[r]->e.p, d[r]->w.p, d[r]->ids.p, d[r]->mask.p, c.rows, c.k, c.width,
+                                           d[r]->norm.p, kEps, d[r]->out.p, nullptr, nullptr, nullptr, nullptr,
+                                           small.sync[r], s);
     });
     char what[160];
     std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s fallback (rows 4 > 2048-float inbox)", small.name());
@@ -807,15 +809,17 @@ void test_stream_bf16() {
         const auto f0 = o0.down(), f1 = o1.down(), s1 = ds.down();
         ds.up(s);
         CK(cudaMemset(o0.p, 0, u.size() * 4));
-        const m5::StreamRead both[2] = {{l0, dn0.p, o0.p, nullptr, b0.p}, {l1, dn1.p, nullptr, nullptr, b1.p}};   // read 1: BF16 alone
+        DBuf<uint8_t> mx0(0, (((size_t) rows * W + 15) & ~(size_t) 15) + (size_t) rows * (W / 32));
+        DBuf<uint8_t> mx1(0, (((size_t) rows * W + 15) & ~(size_t) 15) + (size_t) rows * (W / 32));
+        const m5::StreamRead both[2] = {{l0, dn0.p, nullptr, nullptr, mx0.p, b0.p},
+                                        {l1, dn1.p, nullptr, nullptr, mx1.p, b1.p}};
         m5::stream_step(ds.p, du.p, nullptr, wr, ret, 0.9f, both, 2, 1e-5f, rows, W, nullptr);
         CK(cudaDeviceSynchronize());
-        const auto g0 = o0.down();
         const auto h0 = b0.down(), h1 = b1.down();
         int bad = 0;
         for (size_t i = 0; i < f0.size(); ++i) bad += h0[i] != bf16_rne(f0[i]) || h1[i] != bf16_rne(f1[i]);
-        expect(same_bits(g0, f0) && same_bits(ds.down(), s1) && bad == 0,
-               "stream_step rows %d: out_bf16 the RNE of out (%d differ), out and the streams unchanged", rows, bad);
+        expect(same_bits(ds.down(), s1) && bad == 0,
+               "stream_step rows %d: out_bf16 the RNE of out (%d differ), streams unchanged", rows, bad);
     }
 }
 
@@ -899,8 +903,7 @@ int main(int argc, char** argv) {
             if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) CK(e);
             (void) cudaGetLastError();
         }
-    const char* bench_env = std::getenv("BASALT_BENCH_AR");
-    const bool bench_ar = (argc > 1 && std::strcmp(argv[1], "--bench-ar") == 0) || (bench_env && bench_env[0] == '1');
+    const bool bench_ar = (argc > 1 && std::strcmp(argv[1], "--bench-ar") == 0);
     const bk::PdlScope pdl(true);   // the decode chain's launches: programmatic dependents where the card has them
 
     test_gather(p2p);

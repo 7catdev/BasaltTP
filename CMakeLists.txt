@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.9.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -111,30 +111,6 @@ if(WIN32)
   endif()
 endif()
 
-# Optional host-CPU tuning and LTO (both off by default so portable builds stay generic x86-64/Arm64).
-set(BASALT_CPU_TUNE "" CACHE STRING "Opt-in host CPU -march/-mtune target (e.g. znver5 or native; empty = portable)")
-option(BASALT_LTO "Opt-in link-time optimization for host C/C++ targets" OFF)
-if(NOT MSVC)
-  if(BASALT_CPU_TUNE)
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=${BASALT_CPU_TUNE}>
-                        $<$<COMPILE_LANGUAGE:C,CXX>:-mtune=${BASALT_CPU_TUNE}>)
-    if(BASALT_CPU_TUNE MATCHES "^znver[45]$")
-      add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mprefer-vector-width=512>)
-    endif()
-    message(STATUS "basalt: opt-in host CPU tune '${BASALT_CPU_TUNE}'")
-  endif()
-  if(BASALT_LTO)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      set(_basalt_lto_flag "-flto=auto")
-    else()
-      set(_basalt_lto_flag "-flto")
-    endif()
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${_basalt_lto_flag}>)
-    add_link_options(${_basalt_lto_flag})
-    message(STATUS "basalt: opt-in host LTO enabled (${_basalt_lto_flag})")
-  endif()
-endif()
-
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cuda_host_flags.cmake)
 
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
@@ -177,12 +153,12 @@ if(MSVC)
   set(_isa_avx1_flags "/arch:AVX")
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
-  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
-  # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
-  # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+  # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
+  # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
+  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
+  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
-  set(_isa_avx1_flags "-mavx")
+  set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)

@@ -37,8 +37,10 @@ if(BUILD_TESTING)
     tests/program/program_header_suite_main.cpp
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
+    tests/program/park_mount_test.cpp
     tests/program/prompt_parts_test.cpp
     tests/program/batch_plan_test.cpp
+    tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE platform warnings)
@@ -47,12 +49,13 @@ if(BUILD_TESTING)
   add_executable(kernels_header_tests
     tests/kernels/kernels_header_suite_main.cpp
     tests/kernels/bf16_bits_test.cpp
-    tests/kernels/route_lossy_test.cpp)
+    tests/kernels/route_lossy_test.cpp
+    tests/kernels/sampler_rows_batchable_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
+add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
             src/kernels/cpu/q2_avx2_vnni.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
@@ -252,7 +255,7 @@ if(BUILD_TESTING)
   add_executable(mx8_dense_test tests/kernels/mx8_dense_test.cpp)
   target_link_libraries(mx8_dense_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mx8_dense_test COMMAND mx8_dense_test)
-  set_tests_properties(mx8_dense_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  set_tests_properties(mx8_dense_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4_mx8_prefill_parity tests/kernels/qwen4_mx8_prefill_parity.cpp)
   target_link_libraries(qwen4_mx8_prefill_parity PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4_mx8_prefill_parity COMMAND qwen4_mx8_prefill_parity)

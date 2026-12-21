@@ -8,20 +8,21 @@
 // that boundary, unswizzled, so a row's stage holds the block's scale word at 4 kt mod 16 and its codes 4 bytes on; the
 // B fragments are 4-byte reads at that offset (a 144-byte row pitch, 4 banks apart: the eight rows of a fragment hit
 // distinct banks). The weight rows' boxes are 12.5% wider than their codes, so two stages of 128 x 256 tiles do not fit
-// in the shared memory one CTA may opt into: the tile is 192 tokens x 128 rows (the activations a 128-byte-swizzled box of 128 x 192, ldmatrix); twelve
-// consumer warps, 6 (tokens) x 2 (rows), each 32 x 64. The activations' scale words (a word per 128 values of a token)
-// are read by the consumers a stage ahead into registers.
+// in the shared memory one CTA may opt into: the tile is 192 tokens x 128 rows (the activations a 128-byte-swizzled box
+// of 128 x 192, ldmatrix); twelve consumer warps, 6 (tokens) x 2 (rows), each 32 x 64. The activations' scale words (a
+// word per 128 values of a token) are read by the consumers a stage ahead into registers.
 //
 // The mma is moe_mxfp8's: kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32, the activations A (m16) and the weight
 // rows B (n8), byte KS of each 4-scale word for k32 step KS; an output's chain is K in order from zero, so its bits are
 // moe_mxfp8::run's. A weight scale byte 0xFF (NaN; the converter never writes one) is read as 0x00, 2^-127, as moe_mxfp8
 // reads it.
 //
-// The ldmatrix, mbarrier and TMA primitives and the quad transpose are fp8_tma/common.cuh's.
+// The ldmatrix, mbarrier and TMA primitives are fp8_tma/common.cuh's.
 #include "basalt/prefill/mx8_dense.hpp"
 
 #include "basalt/kernels/fp8_tma/common.cuh"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -52,7 +53,8 @@ struct Cfg {
     static constexpr int MT = WTOK / 16, MR = WROW / 8;          // a warp's mma tiles
     static constexpr int ACT = ST * BT * BK;
     static constexpr int SMEM = ACT + WGT + 2 * ST * 8;          // the stages, the ring's barriers
-    static_assert(SMEM <= 99 * 1024 && MR % 4 == 0 && WTOK % 16 == 0, "one CTA an SM; the BF16 runs store four row pairs at a time");
+    static_assert(SMEM <= 99 * 1024 && MR % 4 == 0 && WTOK % 16 == 0,
+                  "one CTA an SM; the BF16 runs store four row pairs at a time");
     static_assert(ACT % 1024 == 0 && (BR * BW) % 128 == 0, "the boxes land 128-byte aligned (the swizzled ones 1024)");
 };
 // 192 tokens, 12 consumer warps 6 x 2 at 32 x 64 (Cfg keeps the tile's derived sizes and their checks in one place)
@@ -78,7 +80,7 @@ struct Seg {
     int wide;           // the epilogue stores 16-byte runs
 };
 struct Args {
-    TmaDesc tm[1 + kDenseMaxOut];   // the activation codes, then each segment's weight codes
+    TmaDesc tm[1 + kDenseMaxOut];   // the activation codes, then each segment's weight codes (or paired code/scale maps)
     Seg seg[kDenseMaxOut];
     const uint8_t* a_scale;         // [tokens][cols / 32] UE8M0
     uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (when RELU2)
@@ -86,15 +88,23 @@ struct Args {
     int nseg, ntok, tok_tiles, row_tiles, group, k_tiles, tiles, bf16;   // k_tiles: blocks (128 K) a row
 };
 
-__device__ __forceinline__ float fast_tanh_r2(float x) {
-    float r;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
+// A quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q.
+__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+#pragma unroll
+    for (int x = 2; x >= 1; x >>= 1)
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a & x) continue;
+            const bool hi = (q & x) != 0;
+            const unsigned got = __shfl_xor_sync(ft::kFullWarpMask, hi ? w[a] : w[a | x], x);
+            if (hi) w[a] = got;
+            else w[a | x] = got;
+        }
 }
 
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
-__device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa, unsigned sfb,
-                                       unsigned short bid) {
+__device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
+                                       unsigned sfb, unsigned short bid) {
     constexpr unsigned short tid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -114,12 +124,12 @@ __device__ __forceinline__ void tma_load_3d(void* destination, const CUtensorMap
                  : "memory");
 }
 
-// The whole product for the tiles of CTA `cta` of `ctas` (tiles cta, cta + ctas, ...): the producer warp's copies, the consumers'
-// mma chains and stores. `raw`: the dynamic shared memory, 1024-byte aligned (the 128-byte swizzle's atoms).
+// The whole product for the tiles of CTA `cta` of `ctas` (tiles cta, cta + ctas, ...): the producer warp's copies, the
+// consumers' mma chains and stores. `raw`: the dynamic shared memory, 1024-byte aligned (the 128-byte swizzle's atoms).
 template <class C, bool RELU2 = false, bool PAIRS = false>
 __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, unsigned char* raw) {
-    static_assert(!(RELU2 && PAIRS), "paired layout is used only on down projections");
-    static_assert(!PAIRS || BR * BW >= 16384 + 512, "paired 8-tile codes (16384 B) + scales (512 B) fit one weight stage");
+    static_assert(!(RELU2 && PAIRS), "paired layout is used only on plain dense outputs");
+    static_assert(!PAIRS || BR * BW >= 16384 + 512, "paired 8-tile codes (16384 B) + scales (512 B) fit one stage");
     constexpr int BT = C::BT, WT = C::WT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
     constexpr int ACT = C::ACT;
     unsigned char* act = raw;
@@ -167,7 +177,8 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                     ft::tma_load_2d(wt + st * BR * BW + 16384, reinterpret_cast<const CUtensorMap*>(&p.tm[2]), kt * 64,
                                     row0 >> 4, full + st);
                 } else {
-                    ft::cta_mbarrier_arrive_expect_tx(full + st, BT * BK + BR * BW);   // a box past the tensor counts whole (zero filled)
+                    // a box past the tensor counts whole (zero filled)
+                    ft::cta_mbarrier_arrive_expect_tx(full + st, BT * BK + BR * BW);
                     ft::tma_load_2d(act + st * BT * BK, reinterpret_cast<const CUtensorMap*>(&p.tm[0]), kt * BK, tok0,
                                     full + st);
                     ft::tma_load_2d(wt + st * BR * BW, reinterpret_cast<const CUtensorMap*>(&p.tm[1 + si]),
@@ -263,7 +274,8 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                 for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                     for (int mr = 0; mr < MR; ++mr)
-                        mma_mx(acc[mt][mr], af[slot][mt], bf[slot][mr][0], bf[slot][mr][1], sfa[mt], sfb[mr], (unsigned short) ks);
+                        mma_mx(acc[mt][mr], af[slot][mt], bf[slot][mr][0], bf[slot][mr][1], sfa[mt], sfb[mr],
+                               (unsigned short) ks);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
             ft::cta_fence_reads_before_refill();
@@ -274,7 +286,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         const int rw = row0 + wrw * WROW;
         if constexpr (RELU2) {
             static_assert(WROW == 64 && MR == 8, "relu2 epilogue expects 64 rows (2 MXFP8 blocks) per warp");
-            const float cap = p.relu2_cap, inv_cap = 1.0f / cap;
+            const float cap = p.relu2_cap;
             const int64_t F = sg.rows;
             const int blk0 = rw >> 5;
             uint8_t* out_codes = static_cast<uint8_t*>(sg.dst);
@@ -293,22 +305,15 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                         for (int r = 0; r < 4; ++r)
 #pragma unroll
                             for (int e = 0; e < 2; ++e) {
-                                const float x = acc[mt][hb * 4 + r][2 * h + e];
-                                const float c = x > 0.0f ? cap * fast_tanh_r2(x * inv_cap) : 0.0f;
+                                // Match moe_mxfp8::run's relu2 expression bit for bit.
+                                const float c = fmaxf(cap * tanhf(acc[mt][hb * 4 + r][2 * h + e] / cap), 0.0f);
                                 v[2 * r + e] = c * c;
                                 amax = fmaxf(amax, v[2 * r + e]);
                             }
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                        uint8_t sb = 0u;
-                        float inv = 0.0f;
-                        if (amax > 0.0f) {
-                            const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-                            int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-                            e = max(-127, min(127, e));
-                            sb = (uint8_t) (e + 127);
-                            inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-                        }
+                        float inv;
+                        const uint8_t sb = block_scale(amax, inv);
                         sbs[hb] = sb;
                         unsigned pp[4];
 #pragma unroll
@@ -348,10 +353,11 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                             unsigned w[4];
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const __nv_bfloat162 v = __floats2bfloat162_rn(acc[mt][j + i][2 * h], acc[mt][j + i][2 * h + 1]);
+                                const __nv_bfloat162 v =
+                                    __floats2bfloat162_rn(acc[mt][j + i][2 * h], acc[mt][j + i][2 * h + 1]);
                                 w[i] = *reinterpret_cast<const unsigned*>(&v);
                             }
-                            ft::quad_transpose(w, q);
+                            quad_transpose(w, q);
                             const int r = rw + (j + q) * 8;
                             if (tk >= p.ntok || r >= sg.rows) continue;
                             *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
@@ -364,9 +370,10 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                             const float2 v0 = make_float2(acc[mt][j][2 * h], acc[mt][j][2 * h + 1]);
                             const float2 v1 = make_float2(acc[mt][j + 1][2 * h], acc[mt][j + 1][2 * h + 1]);
                             const float2 send = odd ? v0 : v1;
-                            const float2 got =
-                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
-                            const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                            const float2 got = make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1),
+                                                           __shfl_xor_sync(0xffffffffu, send.y, 1));
+                            const float4 o =
+                                odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
                             const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
                             if (tk >= p.ntok || r >= sg.rows) continue;
                             *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
@@ -484,16 +491,20 @@ bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
     if (n < 1 || n > kDenseMaxOut || cols <= 0 || cols % 512 != 0) return false;   // the row pitch a multiple of 16 bytes
     for (int i = 0; i < n; ++i) {
         const DenseOut& o = outs[i];
-        if (o.rows <= 0 || o.rows % 128 != 0 || ((uintptr_t) o.w & 15) != 0 || ((uintptr_t) o.dst & 7) != 0 || o.ld_dst % 2 != 0 ||
-            o.ld_dst < o.rows)
+        if (o.rows <= 0 || o.rows % 128 != 0 || ((uintptr_t) o.w & 15) != 0 || ((uintptr_t) o.dst & 7) != 0 ||
+            o.ld_dst % 2 != 0 || o.ld_dst < o.rows)
             return false;
     }
     return true;
 }
 
+bool dense_paired_shape_fits(int64_t cols, int64_t rows, const void* w) {
+    return cols > 0 && cols % 128 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0;
+}
+
 bool dense_paired_fits(int64_t cols, const DenseOut& o) {
-    return cols > 0 && cols % 128 == 0 && o.rows > 0 && o.rows % 128 == 0 && ((uintptr_t) o.w & 15) == 0 &&
-           ((uintptr_t) o.dst & 7) == 0 && o.ld_dst % 2 == 0 && o.ld_dst >= o.rows;
+    return dense_paired_shape_fits(cols, o.rows, o.w) && ((uintptr_t) o.dst & 7) == 0 && o.ld_dst % 2 == 0 &&
+           o.ld_dst >= o.rows;
 }
 
 bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8) {
@@ -522,7 +533,8 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
         // that is not whole 1024-byte units could move it, so the kernel is checked once here, not on every load
         cudaFuncAttributes fa{};
         if (cudaFuncGetAttributes(&fa, dense_kernel<C, RELU2, PAIRS>) != cudaSuccess || fa.sharedSizeBytes % 1024 != 0) {
-            basalt::log::error("basalt", "prefill mxfp8 dense: %zu bytes of static shared memory break the 1024-byte base",
+            basalt::log::error("basalt",
+                               "prefill mxfp8 dense: %zu bytes of static shared memory break the 1024-byte base",
                                fa.sharedSizeBytes);
             std::exit(1);
         }

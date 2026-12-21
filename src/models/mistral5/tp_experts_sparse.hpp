@@ -24,7 +24,7 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
                                size_t& down_off_out, size_t& down_bytes_out) {
     if (!kernels::cpu::cpu_avx512_ok() || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
         return false;
-    const size_t db = core::mxfp4_down_bytes(width, n_ff_exp);
+    const size_t db = (size_t) width * (size_t) (n_ff_exp / 32) * 17;   // one MXFP4 W_down [width][n_ff_exp]
     const size_t up_b = (size_t) n_ff_exp * (size_t) (width / 32) * 17;
     for (int l = 0; l < NL; ++l)
         if (blob_bytes[(size_t) l] != up_b + db) return false;
@@ -50,7 +50,7 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
     down_off_out = up_b;
     down_bytes_out = db;
     basalt::log::info("basalt mistral5",
-                      "TP=2 experts: unified col-major sparse W_down enabled (RAM + GPU decode + prefill, %d layers, %d threads)",
+                      "tensor-mode experts: unified col-major sparse W_down enabled (RAM + GPU decode + prefill, %d layers, %d threads)",
                       NL, n_thr);
     return true;
 }

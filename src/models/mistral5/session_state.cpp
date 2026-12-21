@@ -2,6 +2,7 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/tp_experts.hpp"
@@ -42,61 +43,64 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
     }
-    // the card short of room: the tier's grown slots close, then it lends part of its copies, then all of them; what the
-    // cells leave it takes back (a prompt's lend stays until the prompt ends)
+    // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
+    // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
+    // than refusing the conversation (what the cells leave, the tier takes back via restore_tier).
     core::ExpertTier* const tier = m_.tier();
-    bool lent = false;
-    for (int attempt = 0;; ++attempt) {
+    const bool has_homes = tier->main_card_homes() > 0;
+    KvEnsureState st;
+    for (;;) {
         bool short_pool = false;
         std::string e;
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor())) break;
+        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st);
+        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
-        if (tier->frozen() || attempt == 3) {
-            if (lent && !take_back(err)) return false;
+        const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
+        if (step == KvEnsureStep::DropPromptRoom) {
+            st.keep_prompt = false;
+            continue;
+        }
+        if (step == KvEnsureStep::Refuse) {
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
-            cudaMemGetInfo(&fr, &tot);
+            if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
             err = "the caches cannot grow to " + std::to_string(positions) + " positions (" + std::to_string(pk_.growth(positions) >> 20) +
                   " MiB, " + std::to_string(fr >> 20) + " MiB free): " + e +
                   "; a smaller --max-context leaves more for the expert tier";
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-        if (attempt == 0) {
+        if (step == KvEnsureStep::Shrink) {
             tier->shrink();
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions))) {
-            lent = true;
+            st.shrunk = true;
+            st.attempt = 1;
+        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
+            st.lent = true;
+            st.attempt = 2;
         } else {
             std::string r;
-            if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+            if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
             tier->lend_all();
-            lent = true;
-            attempt = 2;
+            st.lent = true;
+            st.attempt = 3;
         }
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !lent || take_back(err);
-}
-
-// The tier's copies back where the card has room for them (they refill), its tables rebuilt.
-bool Session::take_back(std::string& err) {
-    core::ExpertTier* const tier = m_.tier();
-    std::string r;
-    if (!tier->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    tier->grow();
-    return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -109,11 +113,11 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    if (prompt_->began()) return 0;
-    const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
+    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex) return 0;
+        const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
         size_t fr[2] = {}, tot[2] = {};
         bool ok[2] = {};
         m_.tp_worker().run_pair(
@@ -150,7 +154,7 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool().reservoir.free_bytes()) : 0;
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
     const uint64_t after = free_b > grow ? free_b - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
     if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
@@ -171,7 +175,7 @@ void Session::kv_trim(int64_t positions) {
 }
 
 void Session::kv_room_take() {
-    if (prompt_->began()) return;
+    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return;
     if (m_.tp2()) {
         TpExpertStore* const ex = m_.tp_experts();
         if (!ex || ex->closed_wanted(0, 0) == 0) return;
@@ -194,10 +198,10 @@ void Session::kv_room_take() {
         const uint64_t before = ex->gpu_bytes(-1);
         std::string r, e;
         if (!ex->reclaim(m_.tp_worker(), r, true)) {
-            basalt::log::warn("basalt mistral5", "TP=2 VRAM expert tier stays closed: %s", r.c_str());
+            basalt::log::warn("basalt mistral5", "the tensor pair's expert copies stay closed: %s", r.c_str());
         } else if (ex->gpu_bytes(-1) != before) {
             if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), e))
-                basalt::log::warn("basalt mistral5", "TP=2 expert tables after reclaim: %s", e.c_str());
+                basalt::log::warn("basalt mistral5", "the tensor pair's expert tables after a reclaim: %s", e.c_str());
             else
                 m_.tp_worker().run_pair(
                     [&] { const core::OnDevice on(m_.device(0)); cudaStreamSynchronize(stream_); },
@@ -208,24 +212,9 @@ void Session::kv_room_take() {
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
     const core::OnDevice on(m_.device());
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return;
-    }
-    if (free_b <= t->free_floor()) return;
     cudaDeviceSynchronize();
-    const int64_t before = t->slots();
-    std::string r;
-    if (!t->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    t->grow();
-    // Always refresh device tables after reclaim: reopen can preserve slot count while moving VAs.
-    if (t->slots() > 0 || before > 0) {
-        std::string e;
-        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
-    }
+    std::string e;
+    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {
@@ -245,6 +234,9 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+// The cells and the state are all on the main card (a peer card holds experts only; a tensor pair holds the same cells on
+// each card), so the INFO cards= line and basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's
+// cached conversation too, which basalt_kv_cache_used_tokens leaves out.
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
     return {{m_.device(), pk_.backing()}};
@@ -268,7 +260,7 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
-    return m_.tp2() ? (4 + 2 * one) : one;
+    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -299,7 +291,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
-        return {model::Status::Error, "mistral5: checkpoint is not a TP=2 running state"};
+        return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -338,18 +330,15 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (m_.tp2()) {
         bool ok1 = false;
         m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!ok1) return {model::Status::Error, "mistral5: rank 1 stream failed"};
+        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
+    // a tensor pair keeps the same cells on both cards
     if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
             if (core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-            if (m_.tp2()) {
-                bool ok1 = false;
-                m_.tp_worker().run([&] {
-                    ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-                });
-                if (!ok1) return false;
-            }
-            return true;
+            if (!m_.tp2()) return true;
+            bool ok1 = false;
+            m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+            return ok1;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
     return {};

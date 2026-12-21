@@ -95,24 +95,24 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 }
 #endif
 
+// Read-only loads can move before a grid dependency wait. Use coherent reads
+// of the activations when an independent weight prefetch precedes the wait.
+template <bool COHERENT, class T>
+__device__ __forceinline__ T mx_input(const T* p) {
+    if constexpr (COHERENT) return *p;
+    else return __ldg(p);
+}
+
 /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
 /// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
 /// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
 /// (written at row0 + i as before), each the bits it has in place.
-/// STAGE > 0 (MXFP8, non-gather): issues the first STAGE iterations of weight loads before pdl_wait() using plain
-/// __ldg (without L2::256B prefetch, avoiding L2 pressure on the overlapping producer kernel), then consumes them
-/// after pdl_wait() before entering the main loop at m = STAGE.
-// Read-only loads (__ldg) can hoist past pdl_wait() in fixed-width specializations.
-template <bool COHERENT, class T>
-__device__ __forceinline__ T mx_input(const T* p) {
-    if constexpr (COHERENT) return *p;
-    return __ldg(p);
-}
-
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, int STAGE = 0, bool PAIRS = false,
-          bool COHERENT = false>
-__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
+/// STAGE > 0 (MXFP8, non-gather, non-paired): stages the first STAGE iterations of read-only weight loads before
+/// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = STAGE.
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false,
+          int STAGE = 0, bool PAIRS = false>
+__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
                                               const int* __restrict__ gather = nullptr) {
@@ -146,15 +146,12 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
         x0[ct] = c0 < ncols ? x_base + (int64_t) c0 * x_col_words : nullptr;
         x1[ct] = c0 + 1 < ncols ? x_base + (int64_t) (c0 + 1) * x_col_words : nullptr;
     }
-
     struct StagedMx {
         uint32_t wa0, wa1, sa;
         uint32_t wb0, wb1, sb;
     };
     [[maybe_unused]] StagedMx st[kStage > 0 ? kStage : 1] = {};
     if constexpr (kStage > 0) {
-        // Stage the first kStage iterations of read-only weight loads before pdl_wait() using plain __ldg (without
-        // L2::256B prefetch) so HBM latency overlaps the preceding kernel without displacing its L2 working set.
 #pragma unroll
         for (int k = 0; k < kStage; ++k) {
             const int u = wp + WPB * k;
@@ -173,7 +170,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                 }
             }
         }
-        // Pin the staged weight loads before pdl_wait() so ptxas does not sink them past ACQBULK.
+        // Pin staged weight loads before pdl_wait() so they are not sunk past ACQBULK.
 #pragma unroll
         for (int k = 0; k < kStage; ++k) {
             if constexpr (RPB == 16) {
@@ -185,11 +182,9 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
         }
         pdl_wait();
     }
-
     float acc[CT][kChains][kQ] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int src0 = (g << 2) | (t >> 1), src1 = src0 | 2;
-
     if constexpr (kStage > 0) {
 #pragma unroll
         for (int m = 0; m < kStage; ++m) {
@@ -216,10 +211,12 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 if (ct > 0 && col0 + 8 * ct >= ncols) break;
-                const uint32_t q0 = xg[ct] ? mx_input<COHERENT>(xg[ct] + 9 * u + 1 + t) : 0u;
-                const uint32_t q1 = xg[ct] ? mx_input<COHERENT>(xg[ct] + 9 * u + 5 + t) : 0u;
-                const float d0 = x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
-                const float d1 = x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
+                const uint32_t q0 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 1 + t) : 0u;
+                const uint32_t q1 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 5 + t) : 0u;
+                const float d0 =
+                    x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
+                const float d1 =
+                    x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
                 float c[4];
                 uint32_t b00, b01, b10, b11;
                 mxmma::s8x4_half2(q0, b00, b01);
@@ -328,10 +325,12 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform: the column tiles past the call's columns
-            const uint32_t q0 = xg[ct] ? mx_input<COHERENT>(xg[ct] + 9 * u + 1 + t) : 0u;
-            const uint32_t q1 = xg[ct] ? mx_input<COHERENT>(xg[ct] + 9 * u + 5 + t) : 0u;
-            const float d0 = x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
-            const float d1 = x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
+            const uint32_t q0 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 1 + t) : 0u;
+            const uint32_t q1 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 5 + t) : 0u;
+            const float d0 =
+                x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
+            const float d1 =
+                x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
             float c[4];
             if constexpr (TY == 46) {
                 uint32_t b00, b01, b10, b11;
@@ -408,20 +407,28 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 
 /// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int STAGE = 0, int Width = 0, bool PAIRS = false>
-__global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int Width = 0, bool PAIRS = false>
+__global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* X,
                                                            float* __restrict__ Y, int n_in, int n_out, int ld_y,
                                                            int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
-    if constexpr (STAGE == 0) pdl_wait();
+    if constexpr (Width == 1536) {
+        // Each warp prefetches one short weight row while the producer finishes the activations.
+        static_assert(TY == 46 && WPB == RPB);
+        constexpr int bytes = (Width / 128) * kMxBlock;
+        const int row = (int) blockIdx.x * RPB + (threadIdx.x >> 5);
+        const int off = (threadIdx.x & 31) * 128;
+        if (off < bytes)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * bytes + off));
+    }
+    pdl_wait();
     if constexpr (Width) n_in = Width;
-    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     (void) n_out;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, STAGE, PAIRS, Width != 0>(W, X, Y, n_in, ncols, x_col_words,
-                                                                              (int64_t) ld_y, (int) blockIdx.x * RPB,
-                                                                              (int) blockIdx.y * 8 * CT,
-                                                                              (int) threadIdx.x, s_part);
+    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536), 0, PAIRS>(
+        W, X, Y, n_in, ncols, x_col_words, (int64_t) ld_y, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
+        (int) threadIdx.x, s_part);
 }
 
 /// 32 rows a block as two 16-row groups side by side (thread group h = threadIdx.x / (32 WPB) takes rows
@@ -430,7 +437,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
 /// c's block blockIdx.x at c * n_out / 32), a warp a column.
 template <int CT, int WPB, int STAGE>
 __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint8_t* __restrict__ W,
-                                                                      const uint32_t* __restrict__ X, uint8_t* q_out,
+                                                                      const uint32_t* X, uint8_t* q_out,
                                                                       int n_in, int n_out, int ncols, float cap) {
     constexpr int kG = 32 * WPB, kR = 32;
     __shared__ float s_part[2][8 * 16 * (WPB + 1)];
@@ -439,9 +446,9 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
     if constexpr (STAGE == 0) pdl_wait();
     const int tid = (int) threadIdx.x, h = tid / kG;
     const int row0 = (int) blockIdx.x * kR;
-    mx_mmvq_stage<46, CT, WPB, false, 16, false, STAGE>(W + (int64_t) (row0 + 16 * h) * row_bytes<46>(n_in), X,
-                                                        s_y + 16 * h, n_in, ncols, (int64_t) (n_in / 32) * 9, kR, 0, 0,
-                                                        tid - h * kG, s_part[h]);
+    mx_mmvq_stage<46, CT, WPB, false, 16, false, true, STAGE>(
+        W + (int64_t) (row0 + 16 * h) * row_bytes<46>(n_in), X, s_y + 16 * h, n_in, ncols,
+        (int64_t) (n_in / 32) * 9, kR, 0, 0, tid - h * kG, s_part[h]);
     __syncthreads();
     const int c = tid >> 5, lane = tid & 31;
     if (c < ncols)
@@ -449,39 +456,37 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
 }
 
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
-template <int TY, int CT, int WPB, int RPB = 16, int STAGE = 0>
+template <int TY, int CT, int WPB, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_pair_kernel(
     const uint8_t* __restrict__ W0, const uint8_t* __restrict__ W1, const uint32_t* __restrict__ X,
     float* __restrict__ Y0, float* __restrict__ Y1, int n_in, int n_out, int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
-    if constexpr (STAGE == 0) pdl_wait();
+    pdl_wait();
     const uint8_t* W = blockIdx.y == 0 ? W0 : W1;
     float* Y = blockIdx.y == 0 ? Y0 : Y1;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, false, RPB, false, STAGE>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
-                                                         (int) blockIdx.x * RPB, (int) blockIdx.z * 8 * CT,
-                                                         (int) threadIdx.x, s_part);
+    mx_mmvq_stage<TY, CT, WPB, false, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
+                                           (int) blockIdx.x * RPB, (int) blockIdx.z * 8 * CT, (int) threadIdx.x,
+                                           s_part);
 }
 
 /// Block-diagonal grouped variant: group blockIdx.y, rows [RPB * blockIdx.x, + RPB), columns [8 CT blockIdx.z, + 8 CT).
-template <int TY, int CT, int WPB = 8, int RPB = 16, int STAGE = 0>
+template <int TY, int CT, int WPB = 8, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_grouped_kernel(const uint8_t* __restrict__ W,
                                                                    const uint32_t* __restrict__ X,
                                                                    float* __restrict__ Y, int n_in, int n_out,
                                                                    int n_groups, int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
-    if constexpr (STAGE == 0) pdl_wait();
+    pdl_wait();
     const int grp = (int) blockIdx.y;
     const int64_t rb = row_bytes<TY>(n_in);
     const int64_t group_x_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, false, RPB, false, STAGE>(W + (int64_t) grp * n_out * rb,
-                                                         X + (int64_t) grp * group_x_words,
-                                                         Y + (int64_t) grp * n_out, n_in, ncols,
-                                                         (int64_t) n_groups * group_x_words,
-                                                         (int64_t) n_groups * n_out, (int) blockIdx.x * RPB,
-                                                         (int) blockIdx.z * 8 * CT, (int) threadIdx.x, s_part);
+    mx_mmvq_stage<TY, CT, WPB, false, RPB>(W + (int64_t) grp * n_out * rb, X + (int64_t) grp * group_x_words,
+                                           Y + (int64_t) grp * n_out, n_in, ncols, (int64_t) n_groups * group_x_words,
+                                           (int64_t) n_groups * n_out, (int) blockIdx.x * RPB,
+                                           (int) blockIdx.z * 8 * CT, (int) threadIdx.x, s_part);
 }
 
 /// Listed rows: column blockIdx.y's rows list[c * cap + i] for i < count[c] (16 a block), their logits into
@@ -523,42 +528,42 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         const int sms = device_sms(s);
         const int blocks = row_blocks * y_tiles;
         // Wave-fit warp and row-block selection from SM count and K length:
-        // - <= sms/4 blocks with nb >= 96 (ct==1): 8 rows/block x 32 warps doubles active SM occupancy and stages
-        //   3 iterations before pdl_wait() (covering the full K for nb == 96 with low block count).
-        // - <= sms blocks with nb >= 96: 32 warps/block fills a single wave at 1 block/SM.
+        // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
+        // - <= sms blocks with long K: 32 warps/block fills a single wave at 1 block/SM.
         // - <= 2*sms blocks (nb>=48) or multi-wave rows of nb>=96: 16 warps/block fits 2 blocks/SM in one wave and
-        //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave.
-        const bool narrow_32w = ct == 1 && nb >= 96 && sms > 0 && blocks <= sms / 4;
-        const bool wide_32w = ct <= 2 && nb >= 96 && sms > 0 && blocks <= sms;
+        //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave (a [18432 x 3072] at
+        //   T=1: 41.0 -> 38.9 us; [3072 x 1536]: 8.2 -> 6.1 us; a [262144 x 3072] head: 537 -> 500 us).
+        const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
+        const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
         const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
             if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8, 3>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16, 1>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (sms > 0 && blocks <= 3 * sms && n_out == 3072 && n_in == 1536) {
-                // Three full iterations at 40 regs/thread (3 blocks/SM on sm_120 -> 1 wave on 70 SMs).
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                // Three full iterations for the short output projection (fits in one wave up to 3 blocks/SM).
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w && n_out == 3072 && (n_in == 12288 || ((n_in == 4096 || n_in == 6144) && ncols <= 4))) {
-                // Spread longer rows over more blocks (40 regs/thread, 3 blocks/SM) without changing which warps sum a row.
+                // Spread longer rows over more blocks without changing which warps sum a row.
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8, 1>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w && n_in == 3072) {
                 // Six full iterations per warp. Keep the same two accumulation chains and reduction.
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
-                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
         } else if (ct == 2) {
             if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16, 1>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 1>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             } else {
-                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16, 1>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
             }
         } else {
             launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
@@ -604,7 +609,7 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const auto s = static_cast<cudaStream_t>(stream);
     const int sms = device_sms(s);
     const int blocks = 2 * row_blocks * y_tiles;
-    const bool wide_32w = ct <= 2 && nb >= 96 && sms > 0 && blocks <= sms;
+    const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
     const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
     const dim3 grid((unsigned) row_blocks, 2u, (unsigned) y_tiles);
     const auto* w0 = static_cast<const uint8_t*>(weights0);
@@ -612,18 +617,18 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     if (ct == 1) {
         if (wide_32w)
-            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 32, 16, 1>, grid, dim3(1024), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 32>, grid, dim3(1024), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
         else if (mid_16w)
-            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 16, 16, 1>, grid, dim3(512), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 16>, grid, dim3(512), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
         else
-            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 8, 16, 1>, grid, dim3(256), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 1, 8>, grid, dim3(256), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
     } else if (ct == 2) {
         if (wide_32w)
-            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 32, 16, 1>, grid, dim3(1024), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 32>, grid, dim3(1024), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
         else if (mid_16w)
-            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 16, 16, 1>, grid, dim3(512), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 16>, grid, dim3(512), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
         else
-            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 8, 16, 1>, grid, dim3(256), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
+            launch_pdl(mx_mmvq_pair_kernel<TY, 2, 8>, grid, dim3(256), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
     } else {
         launch_pdl(mx_mmvq_pair_kernel<TY, 4, 8>, grid, dim3(256), 0, s, w0, w1, x, y0, y1, n_in, n_out, ncols);
     }
@@ -652,7 +657,7 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1, 8, 16, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
+    if (ct == 1) launch_pdl(mx_mmvq_grouped_kernel<TY, 1>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     const cudaError_t e = cudaGetLastError();
@@ -693,11 +698,11 @@ void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_
         else if (n_in == 6144)  launch_pdl(pair_down<6144>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
         else                    launch_pdl(pair_down<12288>, dim3(192), dim3(512), 0, s, w, x, y, ncols);
     } else if (ncols <= 8) {
-        launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
     } else if (ncols <= 16) {
-        launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16, 0, true>, dim3(192), dim3(512), 0, s, w, x, y, n_in, 3072, 3072, ncols);
     } else {
-        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, 0, true>, dim3(192), dim3(256), 0, s, w, x, y, n_in, 3072, 3072, ncols);
+        launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>, dim3(192), dim3(256), 0, s, w, x, y, n_in, 3072, 3072, ncols);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("paired MXFP8 MMVQ launch: ") + cudaGetErrorString(e));

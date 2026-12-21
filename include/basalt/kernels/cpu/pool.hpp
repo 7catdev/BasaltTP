@@ -296,7 +296,7 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
+    int mode_ = 0;   // 7 idle work, 8 the native batch
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

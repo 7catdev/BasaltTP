@@ -27,8 +27,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
+        const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
@@ -71,7 +71,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             const int32_t* p = nullptr;
             bool compact = false;
             if (last_tp_greedy_) {
-                // Audit H5 + Phase 3 H1: mirror draw() exactly for post-window resample_row / row_logprobs.
+                // mirror draw() exactly for post-window resample_row / row_logprobs.
                 bk::SamplerParams sp;
                 if (r.sampling) sp = *r.sampling;
                 else { sp.greedy = true; sp.temperature = 0.f; }
@@ -104,9 +104,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 sync_ok = p && core::window_sync::host_sync(stream_) == cudaSuccess;
             }
             if (!sync_ok) {
-                std::string re;
-                (void) m_.tp_recover_all(2000, re);
-                return {model::Status::Error, "mistral5: the pick failed" + (re.empty() ? "" : ": " + re)};
+                m_.tp_recover_or_exit(2000);
+                return {model::Status::Error, "mistral5: the pick failed"};
             }
             if (div) {   // the picks its MTP rows took, the accepted row and its draft (settle_tp2, draft_begin_tp2)
                 div_win_ = true;
@@ -149,9 +148,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
                                     [&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
             if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
-                std::string re;
-                (void) m_.tp_recover_all(2000, re);
-                return {model::Status::Error, "mistral5: TP=2 window sync failed" + (re.empty() ? "" : ": " + re)};
+                m_.tp_recover_or_exit(2000);
+                return {model::Status::Error, "mistral5: the tensor pair's window failed"};
             }
         }
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
@@ -173,7 +171,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     if (m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 2 * kRows, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
@@ -181,23 +179,17 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
-    if (m_.tp2()) {
-        std::string e;
-        if (!ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
-    }
+    if (std::string e; m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + kRows, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
-    if (m_.tp2()) {
-        std::string e;
-        if (!ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
-    }
+    if (std::string e; m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
@@ -230,27 +222,18 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
     return core::tier_cards({&t, 1});
 }
 
-double Session::off_card_expert_share() const {
-    const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
-    if (total <= 0) return 0.0;
-    if (m_.tp2()) {
-        const TpExpertStore* t = m_.tp_experts();
-        if (!t) return 0.0;
-        return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
-    }
-    const core::ExpertTier* t = m_.tier();
-    if (!t) return 0.0;
-    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
+    core::ExpertTier* const t = m_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
 }
 
-int Session::wide_verify_cap() const {
-    if (m_.tp2()) {
-        const TpExpertStore* t = m_.tp_experts();
-        const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
-        if (!t || !t->off_card() || t->gpu_slots() * 3 >= total) return std::min(32, max_window());
-        return std::min(16, max_window());
-    }
-    return ModelSession::wide_verify_cap();
+// The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
+double Session::off_card_expert_share() const {
+    const TpExpertStore* t = m_.tp2() ? m_.tp_experts() : nullptr;
+    const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
+    if (!t || total <= 0) return 0.0;
+    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

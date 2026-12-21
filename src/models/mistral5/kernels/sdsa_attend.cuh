@@ -57,7 +57,7 @@ __device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
 }
 
 // Each signed code c as the float 2^23 + (c + 128) (its biased byte under the exponent of 2^23), less 2^23 + 128: exact
-// for all 256 codes, with no half conversions (TRT-LLM #22779).
+// for all 256 codes, with no half conversions.
 __device__ __forceinline__ uint2 int8x4_to_bf16x4(uint32_t c4) {
     const uint32_t u4 = c4 ^ 0x80808080u;
     constexpr float kBias = -(8388608.0f + 128.0f);   // -(2^23 + 128)
@@ -78,8 +78,8 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
 }
 
-// Single K/V staging buffer plus unioned s/p keeps static block smem below half of the 48 KiB carveout for 2 blocks/SM
-// (and shrinks to 19,552 B for MAX_H == 8 so 3+ CTAs/SM fit comfortably on sm_120).
+// Single K/V staging buffer plus unioned s/p keeps static block smem within half of the 48 KiB carveout for 2 blocks/SM
+// (and shrinks for MAX_H == 8 so higher CTA residency fits).
 template <int MAX_H = kSdsaMaxHeads>
 struct AttnSmem {
     __nv_bfloat16 kv[kAttnKeys][kKvLd];

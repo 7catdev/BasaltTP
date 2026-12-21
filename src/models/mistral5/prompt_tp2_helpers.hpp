@@ -60,8 +60,8 @@ struct TpRankPf {
     uint16_t* xb = nullptr;
     uint16_t* xb_slice = nullptr;   // 1-slice BF16 staging [kSliceMaxRows][E] for fused stream_step -> gdp.ab
     void* xq_lat = nullptr;
-    void* gdp_xq_h = nullptr;       // #3388 side-stream MoE hidden planes aliased inside dead_pool
-    float* gdp_ex_rows = nullptr;   // #3388 side-stream MoE outputs aliased inside dead_pool
+    void* gdp_xq_h = nullptr;       // side-stream MoE hidden planes aliased inside dead_pool
+    float* gdp_ex_rows = nullptr;   // side-stream MoE outputs aliased inside dead_pool
     void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
     float* sp_iq = nullptr;         // sequence-parallel: 1-slice indexer query scratch [sl_cap][idx_heads * idx_dim]
     uint8_t* sp_idx_pack = nullptr; // sequence-parallel: gathered 672B/row packed indexer keys/queries/weights [R]
@@ -95,7 +95,7 @@ inline size_t sp_plane_bytes(int64_t R, int64_t E) {
 }
 
 // Aliased TP=2 prefill scratch layout: buffers dead during gdp_scan_prompt_tp2 (xr, xa, upd, routed, latn, xq, xb)
-// sit contiguously in dead_pool so #3388 side-stream expert_products aliases (gdp_xq_h, gdp_ex_rows) over them with
+// sit contiguously in dead_pool so the side-stream expert_products aliases (gdp_xq_h, gdp_ex_rows) over them with
 // zero conflict against w.proj, w.conv, w.ab, w.go, w.gn, w.lat, w.ids, w.rw, or p.xq_lat.
 template <class A>
 void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool need_xln, A&& a, int stream_rows = 0,
@@ -128,8 +128,8 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.rw = f(P), w.lat = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.score_cap = std::max<int64_t>((int64_t) kRows * context, (int64_t) 1 << 24);
-    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(2048, w.score_cap / g.top_k)));
+    w.score_cap = std::max<int64_t>((int64_t) kSoloRows * context, (int64_t) 1 << 24);
+    w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kSoloRows, std::min<int64_t>(2048, w.score_cap / g.top_k)));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
@@ -275,7 +275,7 @@ inline void plan_rows_pf(TpRankPf& p, int rows, cudaStream_t st) {
 
 inline mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int rows) {
     mx::Product pr;
-    pr.base = m.w, pr.w_rows = m.rows, pr.w_cols = m.K, pr.n = 1, pr.pairs = m.paired;
+    pr.base = m.w, pr.w_rows = m.rows, pr.w_cols = m.K, pr.n = 1;
     pr.act = act, pr.act_rows = rows, pr.bounds = p.bounds1, pr.blk_off = p.blk1;
     pr.blocks = mx::max_blocks(rows, 1);
     return pr;
@@ -283,11 +283,13 @@ inline mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int 
 
 inline void mx8_pf_act(TpRankPf& p, const Mx8& m, const void* act, int rows, float* y, cudaStream_t st) {
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
-    if (m.paired && mx::dense_paired_fits(m.K, d)) {
+    if (m.paired) {
+        if (!mx::dense_paired_fits(m.K, d))
+            throw std::runtime_error("mistral5: paired MXFP8 weight cannot run through row-major fallback");
         mx::dense_paired(d, m.K, act, rows, false, st);
         return;
     }
-    if (!m.paired && mx::dense_fits(m.K, &d, 1)) {
+    if (mx::dense_fits(m.K, &d, 1)) {
         mx::dense(&d, 1, m.K, act, rows, false, st);
         return;
     }
@@ -328,11 +330,13 @@ inline void mlp_pf_act(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, con
         mx::run(u, st);
     }
     const mx::DenseOut dd{down.w, down.rows, y, down.rows};
-    if (down.paired && mx::dense_paired_fits(down.K, dd)) {
+    if (down.paired) {
+        if (!mx::dense_paired_fits(down.K, dd))
+            throw std::runtime_error("mistral5: paired MLP down weight cannot run through row-major fallback");
         mx::dense_paired(dd, down.K, p.eb.xq_h, rows, false, st);
         return;
     }
-    if (!down.paired && mx::dense_fits(down.K, &dd, 1)) {
+    if (mx::dense_fits(down.K, &dd, 1)) {
         mx::dense(&dd, 1, down.K, p.eb.xq_h, rows, false, st);
         return;
     }
@@ -359,7 +363,7 @@ inline void gemm_xb_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K,
                                           (int) K, a, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("mistral5 TP=2 prompt bf16: cuBLAS status " + std::to_string((int) e));
+        throw std::runtime_error("mistral5 tensor-mode prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
 
 inline void bf16_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y,
@@ -481,8 +485,8 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
 // The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
 // warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
 // rows), the sampled top-k (>= 16 rows of >= 16K keys), the chunked top-k with its one- and two-level merges and its
-// over-8K-key chunks (a tail group of few rows over >= 32K keys), and the attention of 32 rows of top_k keys. A module
-// first loaded there stalls the context until the cold-expert H2D in flight drains (34.8 ms on pp16384's first SDSA).
+// over-8K-key chunks (a tail group of few rows over >= 32K keys), and the attention of 32 rows of top_k keys. Loading
+// these modules during warming avoids stalling the context while cold-expert H2D copies are in flight.
 inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t* scratch, size_t cap, cudaStream_t st) {
     const Geometry& g = m.local_geo();
     const int H = g.idx_heads, TK = g.top_k, SR = 1024, AR = 32;
@@ -555,12 +559,10 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     cudaMemsetAsync(w.ids, 0xff, (size_t) g.n_used * 4, st);
     const BlockWeights& b0 = m.blocks(r)[0];
     const StreamRead rd{m.readout(r), m.output_norm(r), w.hn, nullptr};
-    const PfStreamRead prd{{m.readout(r), m.output_norm(r), w.hn, nullptr, nullptr}, tmp.xq};
+    const PfStreamRead prd{{m.readout(r), m.output_norm(r), w.hn, nullptr, nullptr, nullptr}, tmp.xq};
     cudaMemsetAsync(w.io, 0, 64, st);
     embed_streams(m.embedding(), w.io, 1, E, w.streams, st);
     stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, g.rms_eps, W, E, st);
-    stream_step_bf16_halves(w.streams, tmp.xb, tmp.xb, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
-                            g.rms_eps, 1, E, st);
     const auto* fp8_z = reinterpret_cast<const uint8_t*>(tmp.xb);
     stream_step_fp8_halves(w.streams, fp8_z, fp8_z, fp8_z, fp8_z, b0.attn.write, b0.attn.retain, g.max_forget, &rd, 1,
                            g.rms_eps, 1, E, st);

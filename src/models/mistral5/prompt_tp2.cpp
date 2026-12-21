@@ -1,4 +1,6 @@
-// src/models/mistral5/prompt_tp2.cpp - 2-GPU Tensor Parallelism overlapped prefill for Mistral 5.
+// src/models/mistral5/prompt_tp2.cpp - a prompt on a --gpu-mode tensor pair: chunks of rows through both cards' halves of
+// each block, the routed experts split between the cards (their own copies, the rest staged from RAM), the residual
+// exchanged between the cards' rows, the MTP block's cache of the rows, and the session's prompt read.
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
@@ -20,18 +22,22 @@ using namespace tp_pf;
 
 struct TpPrompt {
     TpRankPf rk[2];
-    int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * kRows]
+    int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * verify_rows]
     int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;
-    uint64_t ex_gen = 0;        // Audit C1: TpExpertStore placement generation matching up_ptrs/dn_ptrs/pf_mask
+    uint64_t ex_gen = 0;        // TpExpertStore placement generation matching up_ptrs/dn_ptrs/pf_mask
     bool fp8_ag = false;        // P2P: the residual's all-gathers in FP8 (the host link: BF16)
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
     bool hold[2] = {false, false};
 };
 
-bool PromptPath::init_tp2(std::string& err) {
-    tp_ = new TpPrompt();
+TpPromptPath::TpPromptPath(Mistral5Model& m) : m_(m) {}
+
+TpPromptPath::~TpPromptPath() { destroy(); }
+
+bool TpPromptPath::init(std::string& err) {
+    tp_ = std::make_unique<TpPrompt>();
     tp_->fp8_ag = (m_.tp_link() == bk::TpLink::P2P);
 
     auto init_rank = [&](TpRankPf& p, std::string& er) -> bool {
@@ -39,18 +45,18 @@ bool PromptPath::init_tp2(std::string& err) {
         cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
         if (cudaStreamCreateWithPriority(&p.copy, cudaStreamNonBlocking, prio_lo) != cudaSuccess ||
             cudaStreamCreateWithFlags(&p.moe_st, cudaStreamNonBlocking) != cudaSuccess) {
-            er = "cannot create TP=2 prompt streams";
+            er = "cannot create tensor-mode prompt streams";
             return false;
         }
         for (cudaEvent_t* e :
              {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
-                er = "cannot create TP=2 prompt events";
+                er = "cannot create tensor-mode prompt events";
                 return false;
             }
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-            er = "cannot open cuBLAS for TP=2 prompt path";
+            er = "cannot open cuBLAS for tensor-mode prompt path";
             return false;
         }
         p.blas = h;
@@ -66,20 +72,20 @@ bool PromptPath::init_tp2(std::string& err) {
         return false;
     }
     m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
-    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * kRows) * 4, cudaHostAllocPortable) !=
+    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * m_.verify_rows()) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
-        err = "cannot pin TP=2 prompt staging";
+        err = "cannot pin tensor-mode prompt staging";
         return false;
     }
     tp_->mtp_io_h = tp_->io_h + 2 * kMaxChunk;
     return true;
 }
 
-void PromptPath::destroy_tp2() {
+void TpPromptPath::destroy() {
     if (!tp_) return;
     std::string ignored;
-    (void) end_tp2(ignored);
+    (void) end(ignored);
     auto destroy_rank = [](TpRankPf& p) {
         if (p.copy) cudaStreamSynchronize(p.copy);
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
@@ -100,21 +106,20 @@ void PromptPath::destroy_tp2() {
         destroy_rank(tp_->rk[0]);
     }
     if (tp_->io_h) cudaFreeHost(tp_->io_h);
-    delete tp_;
-    tp_ = nullptr;
+    tp_.reset();
 }
 
-bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
+bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     if (!began_) fit_ = kTpMaxChunk;
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
-    // Audit C1: only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
+    // Only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
     // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
     const bool need_multi_pass = rows > want;
     if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
         (need_multi_pass || tp_->pass_rows.size() == 1))
         return true;
-    if (began_ && !end_tp2(err)) return false;
+    if (began_ && !end(err)) return false;
     rows_ = want;
     const bool need_xln = m_.tp_link() != bk::TpLink::P2P;
 
@@ -128,7 +133,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     worker.run_pair([&] { s0 = cudaStreamSynchronize(m_.stream(0)) == cudaSuccess; },
                     [&] { s1 = cudaStreamSynchronize(m_.stream(1)) == cudaSuccess; });
     if (!s0 || !s1 || !ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) {
-        if (err.empty()) err = "TP=2 session stream failed";
+        if (err.empty()) err = "tensor-mode session stream failed";
         return false;
     }
     worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
@@ -144,7 +149,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         ex->grow(worker);
         if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
         worker.run_pair([&] { cudaStreamSynchronize(m_.stream(0)); }, [&] { cudaStreamSynchronize(m_.stream(1)); });
-        basalt::log::warn("basalt mistral5", "TP=2: no room for prompt buffers/staging, reading in decode windows");
+        basalt::log::warn("basalt mistral5", "gpu-mode tensor: no room for prompt buffers/staging, reading in decode windows");
         windows = true;
         return true;
     };
@@ -200,7 +205,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         worker.run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
                         [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
         if (!q0 || !q1) {
-            err = "cannot query free VRAM for TP=2 prompt path";
+            err = "cannot query free VRAM for tensor-mode prompt path";
             return false;
         }
         const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
@@ -217,7 +222,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         }
         if (!lent && rows_ > kMinChunk) {
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
-            basalt::log::info("basalt mistral5", "TP=2 prompt path: chunks of %d rows", rows_);
+            basalt::log::info("basalt mistral5", "tensor-mode prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
             own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
@@ -228,7 +233,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         most_off_pair(most0, most1);
     }
 
-    // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set (Audit C5).
+    // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set.
     std::vector<int> extra_rows;
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
@@ -268,7 +273,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
         free_both();
-        err = std::string("cannot prepare TP=2 prompt buffers: ") + cudaGetErrorString(ce);
+        err = std::string("cannot prepare tensor-mode prompt buffers: ") + cudaGetErrorString(ce);
         return false;
     }
     if (sp) sp_init_peer_ab(m_, tp_->rk[0], tp_->rk[1], rows_);
@@ -344,7 +349,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
             const uint8_t* hb = ex->host_blob(l, e);
             if (!hb) {
                 free_both();
-                err = "TP=2 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no RAM blob";
+                err = "tensor-mode prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no RAM blob";
                 return false;
             }
             const uint8_t* dev = tp_->rk[r].staging + ((size_t) (l & 1) * tp_->rk[r].stage_n + kr) * slot;
@@ -367,7 +372,7 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     worker.run_pair([&] { u0 = upload_tabs(0); }, [&] { u1 = upload_tabs(1); });
     if (!u0 || !u1) {
         free_both();
-        err = "cannot write TP=2 prompt expert tables";
+        err = "cannot write tensor-mode prompt expert tables";
         return false;
     }
 
@@ -375,14 +380,14 @@ bool PromptPath::begin_tp2(int rows, bool& windows, std::string& err) {
     const char* res_mode = tp_->fp8_ag ? "FP8" : "BF16";
     const char* lat_mode = tp_->fp8_ag ? "BF16" : "FP32";
     basalt::log::info("basalt mistral5",
-                      "TP=2 prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
+                      "tensor-mode prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;
 }
 
-bool PromptPath::end_tp2(std::string& err) {
+bool TpPromptPath::end(std::string& err) {
     if (!began_) return true;
     began_ = false;
     TpWorker& worker = m_.tp_worker();
@@ -404,13 +409,13 @@ bool PromptPath::end_tp2(std::string& err) {
     bool s0 = false, s1 = false;
     worker.run_pair([&] { s0 = cudaStreamSynchronize(m_.stream(0)) == cudaSuccess; },
                     [&] { s1 = cudaStreamSynchronize(m_.stream(1)) == cudaSuccess; });
-    if (!s0 || !s1) { err = "cannot restore TP=2 expert tables after prompt"; return false; }
+    if (!s0 || !s1) { err = "cannot restore tensor-mode expert tables after prompt"; return false; }
     return true;
 }
 
-bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
-                              const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
-    if (!begin_tp2(rows, windows, err)) return false;
+bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
+                            const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
+    if (!begin(rows, windows, err)) return false;
     if (windows) return true;
 
     const int R = rows_;
@@ -422,7 +427,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
         ++S;
     }
     if (S == 0) S = 1;
-    if (S > 1 && rows - (S - 1) * R <= kRows) --S;
+    const int vr = m_.verify_rows();   // a window's rows: the MTP bridge rows' stride, and a tail that runs as windows
+    if (S > 1 && rows - (S - 1) * R <= vr) --S;
     rows = std::min(rows, std::min(cap_rows, S * R));
 
     const Geometry& g = m_.local_geo();
@@ -439,11 +445,11 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
         sp_kbs[(size_t) s] = sess.keys_of(sp_pos_ends[(size_t) s] - 1);
     }
     if (tp_->sp_layout && !sp && (S != 1 || n_of(0) > sp_stream_rows(R))) {
-        err = "TP=2 prompt: chunk of " + std::to_string(n_of(0)) + " rows does not fit the own-row streams";
+        err = "tensor-mode prompt: chunk of " + std::to_string(n_of(0)) + " rows does not fit the own-row streams";
         return false;
     }
 
-    // Audit H1: wait for any prior pass's async MTP bridge copies before overwriting tp_->mtp_io_h.
+    // Wait for any prior pass's async MTP bridge copies before overwriting tp_->mtp_io_h.
     m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].mtp_staged); },
                             [&] { cudaEventSynchronize(tp_->rk[1].mtp_staged); });
     // Stage all chunks of this pass into both ranks' pass_io & streams before parallel block execution.
@@ -456,9 +462,9 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             tp_->io_h[i] = tokens[(size_t) s * R + i];
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
         }
-        int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * kRows;
+        int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * vr;
         b_io[0] = tokens[(size_t) s * R];
-        b_io[kRows] = (int32_t) (p0 - 1);
+        b_io[vr] = (int32_t) (p0 - 1);
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
             const cudaStream_t st = m_.stream(r);
@@ -513,22 +519,22 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 const bool fuse_readout = same_chunk_next && !has_next;
                 auto next_reads_spec = [&](PfStreamRead (&nr_out)[2]) -> int {
                     if (fuse_readout) {
-                        nr_out[0] = {{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr}, nullptr};
+                        nr_out[0] = {{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr, nullptr}, nullptr};
                         return 1;
                     }
                     if (!can_preload_next) return 0;
                     const BlockWeights& nb = blocks[(size_t) next_bi];
                     if (nb.b.kind == Kind::Mlp) {
-                        nr_out[0] = {{nb.ffn.read, nb.ffn_norm, w.xf, nullptr, nullptr}, nullptr};
+                        nr_out[0] = {{nb.ffn.read, nb.ffn_norm, w.xf, nullptr, nullptr, nullptr}, nullptr};
                         return 1;
                     }
                     if (nb.moe.layer >= 0) {
-                        nr_out[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, p.xb}, nullptr};
-                        nr_out[1] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr},
+                        nr_out[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, nullptr, p.xb}, nullptr};
+                        nr_out[1] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, nullptr, can_preab_next ? p.xb_slice : nullptr},
                                      nullptr};
                         return 2;
                     }
-                    nr_out[0] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, can_preab_next ? p.xb_slice : nullptr},
+                    nr_out[0] = {{nb.attn.read, nb.attn_norm, w.xa, nullptr, nullptr, can_preab_next ? p.xb_slice : nullptr},
                                  nullptr};
                     return 1;
                 };
@@ -584,7 +590,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 };
 
                 if (b.b.kind == Kind::Mlp) {
-                    read_only({{b.ffn.read, b.ffn_norm, w.xf, nullptr, nullptr}, nullptr}, {}, 1);
+                    read_only({{b.ffn.read, b.ffn_norm, w.xf, nullptr, nullptr, nullptr}, nullptr}, {}, 1);
                     const bool did_sl = sliced_ar_step(
                         w.upd, nullptr, w.xln, w.routed, cur_streams, b.ffn.write, b.ffn.retain, g.max_forget, fused_rd,
                         fused_nn, eps, nr, E, fp8_ag, sync, st,
@@ -615,8 +621,8 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 if (has_moe) {
                     const int l = b.moe.layer;
                     if (!routed_already) {
-                        const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, p.xb}, nullptr},
-                                                      {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr}, nullptr}, 2);
+                        const bool did_rd = read_only({{b.moe.read, b.moe.norm, w.xr, nullptr, nullptr, p.xb}, nullptr},
+                                                      {{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr, nullptr}, nullptr}, 2);
                         bk::RouterArgs ra;
                         ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g.routed_scale,
                         ra.gate = bk::RouterGate::Sigmoid;
@@ -638,7 +644,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         start_lat_ar(w.ex_rows);
                     }
                 } else {
-                    xa_bf16_ready = read_only({{b.attn.read, b.attn_norm, w.xa, nullptr, p.xb}, nullptr}, {}, 1);
+                    xa_bf16_ready = read_only({{b.attn.read, b.attn_norm, w.xa, nullptr, nullptr, p.xb}, nullptr}, {}, 1);
                 }
 
                 const int half_lt = LT / 2;
@@ -661,7 +667,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         bk::rms_norm_rows(w.latn, b.moe.lat_norm, nr, LT, eps, w.latn, st);
                     }
                 };
-                // Run ONE full-chunk lat_up GEMM between gdp.out/sdsa.out begin and consume -> 100% hidden behind P2P DMA!
+                // Run one full-chunk lat_up GEMM between gdp.out/sdsa.out begin and consume to overlap the exchange.
                 auto run_lat_up = [&] {
                     if (!has_moe) return;
                     if (lat_bf16)
@@ -670,8 +676,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     else
                         bf16_pf(p, b.moe.lat_up.w, E, half_lt, w.latn + rank * half_lt, nr, w.routed, E, st, LT);
                 };
-                // Hide sh_up + sh_down inside gdp.out/sdsa.out P2P slice wait on BOTH S=1 and S>1 chunks!
-                // w.routed add is fused directly into the MoE ffn sliced AR (zero add_kernel!).
+                // Run sh_up and sh_down during the gdp.out/sdsa.out slice exchange; w.routed adds in the FFN AR.
                 const bool slice_shared = has_moe;
                 const bool fuse_sh_mx = has_moe && ((fp8_ag && bk::tp_sliced_fp8_fits(sync, nr, E)) ||
                                                     bk::tp_sliced_bf16_fits(sync, nr, E));
@@ -686,7 +691,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         on_final_slice(r0, sn);
                     }
                 };
-                PfStreamRead attn_rd_buf[1] = {{{b.ffn.read, b.ffn_norm, fuse_sh_mx ? nullptr : w.xf, nullptr, nullptr},
+                PfStreamRead attn_rd_buf[1] = {{{b.ffn.read, b.ffn_norm, fuse_sh_mx ? nullptr : w.xf, nullptr, nullptr, nullptr},
                                                 fuse_sh_mx ? p.xq : nullptr}};
                 const PfStreamRead* attn_rd = has_moe ? attn_rd_buf : fused_rd;
                 const int attn_nrd = has_moe ? 1 : fused_nn;
@@ -709,7 +714,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                         (size_t) w.R * (size_t) std::max<int64_t>(gs.out_cols(), (int64_t) g.idx_heads * g.idx_dim) * 4;
                     if (defer_gdp_moe) {
                         const int l = b.moe.layer;
-                        // #3388: fork routed experts onto p.moe_st beside gdp_scan_tc_tp2.
+                        // Fork routed experts onto p.moe_st beside gdp_scan_tc_tp2.
                         // dead_pool buffers (xr, xa, upd, routed, latn, xq, xb) are all dead here; w.gn is separate.
                         cudaEventRecord(p.fork_ev, st);
                         cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
@@ -827,7 +832,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                 Work& w = p.w;
                 const int nr = n_of(s);
                 const int64_t p0 = at(s);
-                const PfStreamRead rd{{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr}, nullptr};
+                const PfStreamRead rd{{m_.readout(rank), m_.output_norm(rank), w.hn, nullptr, nullptr, nullptr}, nullptr};
                 if (S != 1 && !sp)
                     stream_step_pf(p.w.streams, nullptr, nullptr, nullptr, nullptr, g.max_forget, &rd, 1, eps, nr, E, st);
                 if (!m_.mtp(rank)) continue;
@@ -836,7 +841,7 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
                     Work& dw = rank == 0 ? sess.w_ : sess.r1_.w;
                     Drafts& ds = rank == 0 ? sess.ds_ : sess.r1_.ds;
                     cudaMemcpyAsync(ds.w.hn, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
-                    if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * kRows, ds.w.hn, er))
+                    if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * vr, ds.w.hn, er))
                         return false;
                     cudaEventRecord(p.mtp_staged, st);
                 }
@@ -887,16 +892,13 @@ bool PromptPath::run_tp2_pass(Session& sess, const int32_t* tokens, int& rows, i
             bool d0 = false, d1 = false;
             m_.tp_worker().run_pair([&] { d0 = cudaDeviceSynchronize() == cudaSuccess; },
                                     [&] { d1 = cudaDeviceSynchronize() == cudaSuccess; });
-            if (!d0 || !d1) de = "TP=2 prompt cancel drain failed";
+            if (!d0 || !d1) de = "tensor-mode prompt cancel drain failed";
             return d0 && d1;
         },
         err);
 
     if (!ok) {
-        if (err != "cancelled" || m_.tp_timed_out_any()) {
-            std::string re;
-            (void) m_.tp_recover_all(2000, re);
-        }
+        if (err != "cancelled" || m_.tp_timed_out_any()) m_.tp_recover_or_exit(2000);
         return false;
     }
 
@@ -919,12 +921,12 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         if (t0 > 0 && !settle(at, err)) return false;
         const bool tail = n <= chunk_from();
         if (windows || tail) {
-            // Audit C1: end prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
+            // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
             if (!prompt_end(err)) return false;
-            n = std::min(kRows, n);
+            n = std::min(w_.R, n);
             if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
         } else {
-            if (!prompt_->run_tp2_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
+            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
                 if (err == "cancelled") {
                     err.clear();
                     break;
@@ -936,7 +938,7 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
-        if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (n > w_.R || t0 % (64 * w_.R) == 0 || t0 == r.n_tokens)) {
             m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
             r.progress(t0);
         }
@@ -947,9 +949,8 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
     m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
                             [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
     if (!s0 || !s1 || m_.tp_timed_out_any()) {
-        std::string re;
-        (void) m_.tp_recover_all(2000, re);
-        err = "TP=2 prompt sync failed" + (re.empty() ? "" : ": " + re);
+        m_.tp_recover_or_exit(2000);
+        err = "tensor-mode prompt sync failed";
         return false;
     }
     if (done == r.n_tokens) stale_ = false;

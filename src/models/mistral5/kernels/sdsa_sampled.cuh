@@ -1,5 +1,5 @@
-// src/models/mistral5/kernels/sdsa_sampled.cuh - single-pass sampled-threshold exact FP32 top-k selector
-// (inspired by sglang#59411). Reads a tiny deterministic strided sample of coalesced cache lines to pick a
+// src/models/mistral5/kernels/sdsa_sampled.cuh - single-pass sampled-threshold exact FP32 top-k selector.
+// Reads a tiny deterministic strided sample of coalesced cache lines to pick a
 // conservative 32-bit order_key threshold, streams the row ONCE with unrolled vectorized float4 loads and
 // float fast-rejection keeping only candidates > threshold into shared memory, and resolves the exact top-k
 // (lower-index tie break, ascending index output) in shared memory with an MSB bucket sort. Zero host sync,
@@ -376,7 +376,7 @@ __device__ void top_select_f32_sampled(SampShared& sm, const float* __restrict__
     const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s);
     const int64_t n4 = n >> 2;
 
-    // Pass 0: pick conservative 32-bit threshold from coalesced cache-line sample (1.6-2.5 us).
+    // Pass 0: pick conservative 32-bit threshold from coalesced cache-line sample.
     const uint32_t thr_key = (n <= 65536 && take <= 2560u)
                                  ? samp_pick_threshold<256>(sm, s4, n4, n, take, row_seed)
                                  : samp_pick_threshold<512>(sm, s4, n4, n, take, row_seed);

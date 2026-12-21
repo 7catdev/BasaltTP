@@ -1,5 +1,5 @@
 // src/models/mistral5/kernels/tp_ar_wire.cuh - the decode all-reduce of a residual update, folded into the stream step
-// (tp_ar_stream_step), with the partial sent over the wire as FP32, BF16 or block-32 MXFP8.
+// (tp_ar_stream_step), with the partial sent over the wire as BF16 (P2P) or FP32 (host link).
 //
 // Part of tp_ops.cu: it is included there after the exchange helpers (SyncArgs, next_epoch, exchange_signal,
 // exchange_wait, pair_sum) and opens the same anonymous namespace. It has no host code.
@@ -9,9 +9,7 @@
 //
 // The wire, in the peer's FP32 slot (a row's FP32 size or less, so the inbox needs no more room):
 //   kWireF32  a row is W floats (16 B a thread);
-//   kWireBF16 a row is W bf16, round to nearest even (8 B a thread);
-//   kWireFP8  a row is W E4M3 codes (4 B a thread) then W / 32 UE8M0 block scales (a warp's four in one 32-bit word):
-//             each 32-value block (8 lanes) is scaled by the smallest power of two that brings its |max| to 448 or less.
+//   kWireBF16 a row is W bf16, round to nearest even (8 B a thread).
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
@@ -20,7 +18,6 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "q8_1_put.cuh"
 
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -28,22 +25,14 @@
 namespace basalt::models::mistral5 {
 namespace {
 
-constexpr int kWireF32 = 0, kWireBF16 = 1, kWireFP8 = 2;
+constexpr int kWireF32 = 0, kWireBF16 = 1;
 
 __device__ __forceinline__ void st_wt_v2_u32(uint2* p, uint2 v) {
     asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
 }
-__device__ __forceinline__ void st_wt_u32(uint32_t* p, uint32_t v) {
-    asm volatile("st.global.wt.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
 __device__ __forceinline__ uint2 ld_cg_v2_u32(const uint2* p) {
     uint2 v;
     asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
-    return v;
-}
-__device__ __forceinline__ uint32_t ld_cg_u32(const uint32_t* p) {
-    uint32_t v;
-    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
 
@@ -57,49 +46,16 @@ __device__ __forceinline__ float4 wire_bf16_unpack(uint2 p) {
                        __uint_as_float(p.y & 0xffff0000u));
 }
 
-// The block scale's biased exponent b (scale 2^(b - 127)) for a block whose |max| is amax: the smallest with
-// amax / scale <= 448, clamped to [1, 253] so both the scale and its inverse are normal powers of two.
-__device__ __forceinline__ uint32_t wire_fp8_exp(float amax) {
-    const uint32_t bits = __float_as_uint(amax);
-    const int e = (int) (bits >> 23 & 0xffu) - 8 + ((bits & 0x7fffffu) > 0x600000u ? 1 : 0);   // 448 = 1.75 x 2^8
-    return (uint32_t) min(max(e, 1), 253);
-}
-__device__ __forceinline__ uint32_t wire_fp8_codes(float4 v, uint32_t b) {
-    const float inv = __uint_as_float((254u - b) << 23);
-    const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
-    return lo | hi << 16;
-}
-__device__ __forceinline__ float4 wire_fp8_decode(uint32_t q, uint32_t b) {
-    const float s = __uint_as_float(b << 23);
-    const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q & 0xffffu), __NV_E4M3)));
-    const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q >> 16), __NV_E4M3)));
-    return make_float4(lo.x * s, lo.y * s, hi.x * s, hi.y * s);
-}
-
 // Push this thread's 4 values of row r into the peer's slot and return what the peer will decode of them.
 template <int kWire>
 __device__ __forceinline__ float4 wire_push(float4 u, char* peer_slot, int r, int W, int tid) {
     if constexpr (kWire == kWireF32) {
         st_wt_v4_f32(reinterpret_cast<float4*>(peer_slot + (size_t) r * W * 4) + tid, u);
         return u;
-    } else if constexpr (kWire == kWireBF16) {
+    } else {
         const uint2 p = wire_bf16_pack(u);
         st_wt_v2_u32(reinterpret_cast<uint2*>(peer_slot + (size_t) r * W * 2) + tid, p);
         return wire_bf16_unpack(p);
-    } else {
-        float amax = fmaxf(fmaxf(fabsf(u.x), fabsf(u.y)), fmaxf(fabsf(u.z), fabsf(u.w)));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        const uint32_t b = wire_fp8_exp(amax), q = wire_fp8_codes(u, b);
-        char* row = peer_slot + (size_t) r * (W + W / 32);
-        st_wt_u32(reinterpret_cast<uint32_t*>(row) + tid, q);
-        // lanes 0, 8, 16, 24 hold the warp's four block scales: one word, written by lane 0
-        const uint32_t b1 = __shfl_sync(0xffffffffu, b, 8), b2 = __shfl_sync(0xffffffffu, b, 16),
-                       b3 = __shfl_sync(0xffffffffu, b, 24);
-        if ((tid & 31) == 0) st_wt_u32(reinterpret_cast<uint32_t*>(row + W) + (tid >> 5), b | b1 << 8 | b2 << 16 | b3 << 24);
-        return wire_fp8_decode(q, b);
     }
 }
 
@@ -108,13 +64,8 @@ template <int kWire>
 __device__ __forceinline__ float4 wire_pull(const char* my_slot, int r, int W, int tid) {
     if constexpr (kWire == kWireF32) {
         return ld_cg_v4_f32(reinterpret_cast<const float4*>(my_slot + (size_t) r * W * 4) + tid);
-    } else if constexpr (kWire == kWireBF16) {
-        return wire_bf16_unpack(ld_cg_v2_u32(reinterpret_cast<const uint2*>(my_slot + (size_t) r * W * 2) + tid));
     } else {
-        const char* row = my_slot + (size_t) r * (W + W / 32);
-        const uint32_t q = ld_cg_u32(reinterpret_cast<const uint32_t*>(row) + tid);
-        const uint32_t bw = ld_cg_u32(reinterpret_cast<const uint32_t*>(row + W) + (tid >> 5));
-        return wire_fp8_decode(q, bw >> ((tid >> 3 & 3) * 8) & 0xffu);
+        return wire_bf16_unpack(ld_cg_v2_u32(reinterpret_cast<const uint2*>(my_slot + (size_t) r * W * 2) + tid));
     }
 }
 
@@ -172,7 +123,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     uint32_t arrived = 0u;
     if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
 
-    // Preload gates, residual streams, and next-read norms WHILE our P2P writes & peer signal are in flight!
+    // Preload gates, residual streams, and next-read norms while peer writes and signal are in flight.
     float wr[kStreams], ret[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {

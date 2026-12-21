@@ -275,3 +275,38 @@ void bench_idx_panels(cudaStream_t st) {
                     (void*) d_qf, (void*) d_qw, (void*) d_scores, (void*) d_kpan, (void*) d_qpan, (void*) d_pos})
         cudaFree(p);
 }
+
+void bench_rows_tc(cudaStream_t st) {
+    constexpr int kTop = 2048; const int64_t n_keys = 16384;
+    const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
+    std::vector<int32_t> all_pos((size_t) n_keys), sel_h((size_t) 2048 * kTop), pos_h(2048, (int32_t) (n_keys - 1));
+    std::iota(all_pos.begin(), all_pos.end(), 0);
+    for (int r = 0; r < 2048; ++r)
+        for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 8 + (r & 7)) % n_keys);
+    float *dk = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 501)), *dv = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 502));
+    float *dq = dev(rnd((size_t) 2048 * 16 * kSdsaHeadDim, -1.f, 1.f, 503)), *dout = zeros<float>((size_t) 2048 * 16 * kSdsaHeadDim);
+    int32_t *d_all = dev(all_pos), *d_pos = dev(pos_h), *d_sel = dev(sel_h);
+    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
+        SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
+        kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
+        for (int H : {8, 16}) for (int R : {1024, 2048}) {
+            for (int i = 0; i < 5; ++i) sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_pos, d_sel, R, H, kTop, scale, c, dout, st);
+            ck(cudaStreamSynchronize(st), "warm rows");
+            std::vector<float> ms_v(20);
+            for (int i = 0; i < 20; ++i) {
+                ck(cudaEventRecord(ev0, st), "ev0");
+                sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_pos, d_sel, R, H, kTop, scale, c, dout, st);
+                ck(cudaEventRecord(ev1, st), "ev1"); ck(cudaEventSynchronize(ev1), "sync");
+                ck(cudaEventElapsedTime(&ms_v[(size_t) i], ev0, ev1), "elapsed");
+            }
+            std::sort(ms_v.begin(), ms_v.end());
+            const double med = ms_v[10], tflops = (double) R * 4.0 * H * kTop * kSdsaHeadDim / (med * 1e9);
+            std::printf("BENCH_ROWS fmt=%-4s H=%-2d R=%-4d k=%lld nk=%d  %7.3f ms (%5.1f TFLOP/s eff)\n",
+                        fmt == KvFmt::Int8 ? "int8" : "fp8", H, R, (long long) n_keys, kTop, med, tflops);
+        }
+        cudaFree(c.kv);
+    }
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) dout, (void*) d_all, (void*) d_pos, (void*) d_sel}) cudaFree(p);
+}

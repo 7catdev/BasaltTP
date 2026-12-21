@@ -92,7 +92,7 @@ public:
         init_cv.wait(lk, [&] { return init_done; });
         if (init_err != cudaSuccess) {
             if (th_.joinable()) th_.join();
-            err = std::string("TP=2 worker cudaSetDevice(") + std::to_string(dev) +
+            err = std::string("tensor-mode worker cudaSetDevice(") + std::to_string(dev) +
                   ") failed: " + cudaGetErrorString(init_err);
             return false;
         }

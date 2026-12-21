@@ -587,6 +587,34 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             if (h1[i] != h16[(size_t) 3 * kHeads * kSdsaHeadDim + i]) row_indep = false;
         expect(row_indep, "sdsa_attend row-independent (rows=1 bit-exact vs rows=16)");
 
+        if (fmt == KvFmt::Int8) {
+            // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
+            constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
+            const int pass = sdsa_pass_rows(limit, st);
+            expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
+            std::vector<int32_t> sel((size_t) rows * kTop);
+            for (int r = 0; r < rows; ++r)
+                for (int j = 0; j < kTop; ++j) sel[(size_t) r * kTop + j] = 2 * j + ((r + j) & 1);
+            auto* ids = dev(sel);
+            auto* pos = dev(std::vector<int32_t>(rows, (int32_t) n_keys - 1));
+            auto* query = dev(rnd((size_t) rows * ld_q, -1.5f, 1.5f, 311));
+            auto* dst = zeros<float>((size_t) rows * width);
+            const auto run = [&](int count) {
+                ck(cudaMemsetAsync(dst, 0, (size_t) rows * width * sizeof(float), st), "clear prompt rows");
+                for (int r = 0; r < rows; r += count)
+                    sdsa_attend_rows(query + r * ld_q, ld_q, pos + r, ids + r * kTop, std::min(count, rows - r), kHeads,
+                                     kTop, scale, cache, dst + r * width, st);
+                ck(cudaStreamSynchronize(st), "split prompt rows");
+                return host(dst, (size_t) rows * width);
+            };
+            const auto ref = run(limit);
+            if (pass > 0) {
+                const auto got = run(pass);
+                expect(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0, "prompt row passes: same bits");
+            }
+            cudaFree(ids), cudaFree(pos), cudaFree(query), cudaFree(dst);
+        }
+
         // Whole-row prompt kernel sdsa_attend_rows vs chunked sdsa_attend (exact when nk <= 64) and FP64 reference
         // on all multi-chunk rows (nk > 64) — strictly tighter than comparing TC against BF16 sdsa_attend.
         ck(cudaMemsetAsync(d_out_rows, 0, (size_t) 16 * kHeads * kSdsaHeadDim * sizeof(float), st), "zero out_rows");
@@ -854,41 +882,6 @@ void run_microbenches(cudaStream_t st) {
     for (void* p : {(void*) cache.kv, (void*) cache.idx, (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                     (void*) d_pos, (void*) d_pos8k, (void*) d_sel, d_top_scr, d_att_scr, (void*) d_out, d_q8})
         cudaFree(p);
-}
-
-void bench_rows_tc(cudaStream_t st) {
-    constexpr int kTop = 2048; const int64_t n_keys = 16384;
-    const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
-    std::vector<int32_t> all_pos((size_t) n_keys), sel_h((size_t) 2048 * kTop), pos_h(2048, (int32_t) (n_keys - 1));
-    std::iota(all_pos.begin(), all_pos.end(), 0);
-    for (int r = 0; r < 2048; ++r)
-        for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 8 + (r & 7)) % n_keys);
-    float *dk = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 501)), *dv = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 502));
-    float *dq = dev(rnd((size_t) 2048 * 16 * kSdsaHeadDim, -1.f, 1.f, 503)), *dout = zeros<float>((size_t) 2048 * 16 * kSdsaHeadDim);
-    int32_t *d_all = dev(all_pos), *d_pos = dev(pos_h), *d_sel = dev(sel_h);
-    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
-        SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
-        kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
-        for (int H : {8, 16}) for (int R : {1024, 2048}) {
-            for (int i = 0; i < 5; ++i) sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_pos, d_sel, R, H, kTop, scale, c, dout, st);
-            ck(cudaStreamSynchronize(st), "warm rows");
-            std::vector<float> ms_v(20);
-            for (int i = 0; i < 20; ++i) {
-                ck(cudaEventRecord(ev0, st), "ev0");
-                sdsa_attend_rows(dq, (int64_t) H * kSdsaHeadDim, d_pos, d_sel, R, H, kTop, scale, c, dout, st);
-                ck(cudaEventRecord(ev1, st), "ev1"); ck(cudaEventSynchronize(ev1), "sync");
-                ck(cudaEventElapsedTime(&ms_v[(size_t) i], ev0, ev1), "elapsed");
-            }
-            std::sort(ms_v.begin(), ms_v.end());
-            const double med = ms_v[10], tflops = (double) R * 4.0 * H * kTop * kSdsaHeadDim / (med * 1e9);
-            std::printf("BENCH_ROWS fmt=%-4s H=%-2d R=%-4d k=%lld nk=%d  %7.3f ms (%5.1f TFLOP/s eff)\n",
-                        fmt == KvFmt::Int8 ? "int8" : "fp8", H, R, (long long) n_keys, kTop, med, tflops);
-        }
-        cudaFree(c.kv);
-    }
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) dout, (void*) d_all, (void*) d_pos, (void*) d_sel}) cudaFree(p);
 }
 
 void test_attend_stress(cudaStream_t st) {

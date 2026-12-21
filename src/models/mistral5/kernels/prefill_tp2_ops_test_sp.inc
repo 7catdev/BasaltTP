@@ -101,8 +101,8 @@ void test_stream_step_sp_pf() {
         for (int mode = 0; mode < 2; ++mode) {   // 0: update + 2 reads, 1: read only
             d_st.up(h_st);
             m5::PfStreamRead rd[2];
-            rd[0] = {{d_l0.p, d_n0.p, d_o0.p, nullptr, d_b0.p}, d_mx.p};
-            rd[1] = {{d_l1.p, d_n1.p, d_o1.p, nullptr, nullptr}, nullptr};
+            rd[0] = {{d_l0.p, d_n0.p, d_o0.p, nullptr, nullptr, d_b0.p}, d_mx.p};
+            rd[1] = {{d_l1.p, d_n1.p, d_o1.p, nullptr, nullptr, nullptr}, nullptr};
             if (mode == 0)
                 m5::stream_step_sp_pf(d_st.p, d_u.p, d_u2.p, d_codes.p, (const uint8_t*) d_scales.p, d_write.p,
                                       d_retain.p, kMaxForget, rd, 2, kEps, rows, W, st);
@@ -330,15 +330,15 @@ void test_sp_lat_planes() {
     for (int s = 0; s + 1 < (int) (sizeof(r0s) / sizeof(r0s[0])); ++s) {
         const int r0 = r0s[s], sn = r0s[s + 1] - r0s[s];
         mx::quantize_tokens(d_lat.p + (size_t) r0 * LT, sn, LT, LT, scr.p, st);
-        const size_t s_off = mx::scale_off(NR, LT) + (size_t) r0 * (LT / 32);
+        const size_t s_off = mxfp8_scale_off(NR, LT) + (size_t) r0 * (LT / 32);
         CK(cudaMemcpyAsync(placed.p + (size_t) r0 * LT, scr.p, (size_t) sn * LT, cudaMemcpyDeviceToDevice, st));
-        CK(cudaMemcpyAsync(placed.p + s_off, scr.p + mx::scale_off(sn, LT), (size_t) sn * (LT / 32),
+        CK(cudaMemcpyAsync(placed.p + s_off, scr.p + mxfp8_scale_off(sn, LT), (size_t) sn * (LT / 32),
                            cudaMemcpyDeviceToDevice, st));
     }
     CK(cudaStreamSynchronize(st));
     CK(cudaGetLastError());
     const auto a = whole.down(), b = placed.down();
-    const size_t used = mx::scale_off(NR, LT) + (size_t) NR * (LT / 32);
+    const size_t used = mxfp8_scale_off(NR, LT) + (size_t) NR * (LT / 32);
     expect(byte_diffs(a.data(), b.data(), used) == 0 && used <= bytes,
            "sp latent planes MXFP8: %d rows in 3 slices placed byte-equal to one quantize (%zu bytes)", NR, used);
     CK(cudaStreamDestroy(st));

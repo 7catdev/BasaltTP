@@ -9,7 +9,7 @@
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
 //     build/native_expert_parity --gateless                   a gateless squared-ReLU MXFP4 expert, CPU and GPU
-//     build/native_expert_parity --gu                         the gateless MXFP4 gate/up microbench, overlap off and on
+//     build/native_expert_parity --gu                         the gateless MXFP4 gate/up microbench, fused off and on
 //     build/native_expert_parity --gateless --down-sparse     also the column-major sparse W_down microbench (alone:
 //                                                             --down-sparse)
 //

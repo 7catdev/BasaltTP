@@ -1,5 +1,5 @@
-// src/models/mistral5/kernels/prefill_tp2_ops_test.cpp - Audit M2 unit tests for TP=2 prefill kernels:
-//   Test 1: gdp_scan_prompt_tp2 vs gdp_scan_prompt (N=4 first, then 3, 2, 1 to verify M1 set_smem[di][ni] fix),
+// src/models/mistral5/kernels/prefill_tp2_ops_test.cpp - unit tests for TP=2 prefill kernels:
+//   Test 1: gdp_scan_prompt_tp2 vs gdp_scan_prompt (N=4 first, then 3, 2, 1 to verify per-device/N smem tracking),
 //           heads in {8, 12}, rows in {1, 17, 129, 256}, in-place state & separate state_out, out == nullptr and
 //           non-null -> bit-exact (0 byte diffs / 0.0 max abs diff).
 //   Test 2: 2-GPU P2P tp_sliced_{begin,slice,end}_fp8 + stream_step_fp8_halves (width 3072) +
@@ -122,6 +122,8 @@ size_t byte_diffs(const void* a, const void* b, size_t bytes) {
     return d;
 }
 
+inline size_t mxfp8_scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
+
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     double m = 0.0;
     for (size_t i = 0; i < a.size(); ++i) m = std::max(m, (double) std::fabs(a[i] - b[i]));
@@ -134,7 +136,7 @@ void test_gdp_scan_prompt_tp2() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     Rng rng{0x123456789abcdef0ull};
-    // Test N=4 FIRST, then 3, 2, 1 to specifically verify the M1 set_smem[di][ni] fix.
+    // Test N=4 first, then 3, 2, 1 to verify per-device/N dynamic shared-memory attribute updates.
     for (int n : {4, 3, 2, 1}) {
         for (int heads : {8, 12}) {
             m5::GdpShape s{};
@@ -166,7 +168,7 @@ void test_gdp_scan_prompt_tp2() {
                 d_dt.up(h_dt);
                 d_st0.up(h_state);
                 m5::gdp_prep(d_conv.p, d_ab.p, ld_ab, d_alog.p, d_dt.p, rows, s, st);
-                m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+                m5::gdp_gram(d_conv.p, s.conv_cols(), d_ab.p, ld_ab, rows, s, st);
                 for (int inplace : {0, 1}) {
                     for (int null_out : {0, 1}) {
                         float* ref_in = inplace ? d_st_ref.p : d_st0.p;
@@ -177,7 +179,7 @@ void test_gdp_scan_prompt_tp2() {
                         }
                         float* ref_o = null_out ? nullptr : d_out_ref.p;
                         float* tp2_o = null_out ? nullptr : d_out_tp2.p;
-                        m5::gdp_scan_prompt(d_conv.p, d_ab.p, ld_ab, ref_in, d_st_ref.p, rows, s, ref_o, st);
+                        m5::gdp_scan_prompt(d_conv.p, s.conv_cols(), d_ab.p, ld_ab, ref_in, d_st_ref.p, rows, s, ref_o, st);
                         m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, tp2_in, d_st_tp2.p, rows, s, tp2_o, st);
                         CK(cudaStreamSynchronize(st));
                         const auto sr = d_st_ref.down(), st2 = d_st_tp2.down();
@@ -285,7 +287,7 @@ void test_tp_sliced_fp8_halves() {
                 bk::tp_sliced_fp8_rows(sl, s, r0, nr);
                 const uint8_t *lc = nullptr, *ls = nullptr, *hc = nullptr, *hs = nullptr;
                 bk::tp_sliced_slice_fp8(sl, s, sync[r], st[r], lc, ls, hc, hs);
-                m5::StreamRead rd{d_logit[r]->p, d_norm[r]->p, d_read[r]->p + (size_t) r0 * W, nullptr,
+                m5::StreamRead rd{d_logit[r]->p, d_norm[r]->p, d_read[r]->p + (size_t) r0 * W, nullptr, nullptr,
                                   d_read_bf16[r]->p + (size_t) r0 * W};
                 m5::stream_step_fp8_halves(d_streams[r]->p + (size_t) r0 * m5::kStreams * W, lc, ls, hc, hs,
                                            d_write[r]->p, d_retain[r]->p, kMaxForget, &rd, 1, kEps, nr, W, st[r]);
@@ -447,7 +449,7 @@ void test_gdp_conv_prep_gram_prompt() {
                 float* inc_f = use_inc ? d_inc_f.p : nullptr;
                 m5::gdp_conv_prep(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out_r.p, inc_r, d_ab_r.p, ld_ab, d_alog.p,
                                   d_dt.p, st);
-                m5::gdp_gram(d_out_r.p, d_ab_r.p, ld_ab, rows, s, st);
+                m5::gdp_gram(d_out_r.p, s.conv_cols(), d_ab_r.p, ld_ab, rows, s, st);
                 m5::gdp_conv_prep_gram_prompt(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out_f.p, inc_f, d_ab_f.p, ld_ab,
                                               d_alog.p, d_dt.p, st);
                 CK(cudaStreamSynchronize(st));
@@ -489,7 +491,7 @@ void test_gdp_conv_prep_gram_prompt() {
         };
         const float ms_ref = bench([&] {
             m5::gdp_conv_prep(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out.p, d_inc.p, d_ab.p, ld_ab, d_alog.p, d_dt.p, st);
-            m5::gdp_gram(d_out.p, d_ab.p, ld_ab, rows, s, st);
+            m5::gdp_gram(d_out.p, s.conv_cols(), d_ab.p, ld_ab, rows, s, st);
         }, 20);
         const float ms_fus = bench([&] {
             m5::gdp_conv_prep_gram_prompt(d_proj.p, ld, d_w.p, d_st.p, rows, s, d_out.p, d_inc.p, d_ab.p, ld_ab,
@@ -524,12 +526,12 @@ void test_gdp_gate_norm_mxfp8() {
             DBuf<uint8_t> d_act_r(0, act_b), d_act_f(0, act_b);
             d_x.up(h_x);
             d_g.up(h_g);
-            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, nullptr, st);
+            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, d_act_r.p, m5::GdpCodes::MXFP8, st);
             basalt::prefill::mxfp8::quantize_tokens(d_y.p, rows, cols, cols, d_act_r.p, st);
             m5::gdp_gate_norm_mxfp8(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_act_f.p, st);
             CK(cudaStreamSynchronize(st));
             const auto ar = d_act_r.down(), af = d_act_f.down();
-            const size_t sc_off = basalt::prefill::mxfp8::scale_off(rows, cols);
+            const size_t sc_off = mxfp8_scale_off(rows, cols);
             const size_t cd_diff = byte_diffs(ar.data(), af.data(), (size_t) rows * cols);
             const size_t sc_diff = byte_diffs(ar.data() + sc_off, af.data() + sc_off, (size_t) rows * (cols / 32));
             expect(cd_diff == 0 && sc_diff == 0,
@@ -561,7 +563,7 @@ void test_gdp_gate_norm_mxfp8() {
             return ms / iters;
         };
         const float ms_ref = bench([&] {
-            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, nullptr, st);
+            m5::gdp_gate_norm(d_x.p, d_g.p, ld, d_w.p, 1e-5f, rows, s, d_y.p, d_act.p, m5::GdpCodes::MXFP8, st);
             basalt::prefill::mxfp8::quantize_tokens(d_y.p, rows, cols, cols, d_act.p, st);
         }, 30);
         const float ms_fus = bench([&] {
@@ -639,9 +641,10 @@ void test_gdp_scan_tc_tp2() {
             d_conv.up(h_conv);
             d_ab.up(h_ab);
             d_st0.up(h_st);
-            m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+            DBuf<uint8_t> d_scr(0, 64ull << 20);
+            m5::gdp_gram(d_conv.p, s.conv_cols(), d_ab.p, ld_ab, rows, s, st);
             m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_sr.p, rows, s, d_or.p, st);
-            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_ot.p, st);
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_ot.p, st, d_scr.p, 64ull << 20);
             CK(cudaStreamSynchronize(st));
             const auto sr = d_sr.down(), stc = d_st.down(), oor = d_or.down(), oot = d_ot.down();
             double scos = 0, srel = 0, ocos = 0, orel = 0;
@@ -695,9 +698,10 @@ void test_gdp_scan_tc_tp2() {
             d_ab.up(h_ab);
             d_sr.up(h_st);
             d_st.up(h_st);
-            m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+            DBuf<uint8_t> d_scr(0, 64ull << 20);
+            m5::gdp_gram(d_conv.p, s.conv_cols(), d_ab.p, ld_ab, rows, s, st);
             m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_sr.p, d_sr.p, rows, s, nullptr, st);
-            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st.p, d_st.p, rows, s, nullptr, st);
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st.p, d_st.p, rows, s, nullptr, st, d_scr.p, 64ull << 20);
             CK(cudaStreamSynchronize(st));
             const auto sr = d_sr.down(), stc = d_st.down();
             double scos = 0, srel = 0;
@@ -728,9 +732,8 @@ void test_gdp_scan_tc_tp2() {
             }
             DBuf<float> d_c16(0, h_conv.size()), d_a16(0, h_ab.size());
             DBuf<float> d_or16(0, (size_t) rows16 * s.out_cols()), d_ot16(0, (size_t) rows16 * s.out_cols());
-            DBuf<uint8_t> d_scr(0, 64ull << 20);
             d_c16.up(h_conv); d_a16.up(h_ab); d_sr.up(h_st); d_st.up(h_st);
-            m5::gdp_gram(d_c16.p, d_a16.p, ld_ab, rows16, s, st);
+            m5::gdp_gram(d_c16.p, s.conv_cols(), d_a16.p, ld_ab, rows16, s, st);
             m5::gdp_scan_prompt_tp2(d_c16.p, d_a16.p, ld_ab, d_sr.p, d_sr.p, rows16, s, d_or16.p, st);
             m5::gdp_scan_tc_tp2(d_c16.p, d_a16.p, ld_ab, d_st.p, d_st.p, rows16, s, d_ot16.p, st, d_scr.p, 64ull << 20);
             CK(cudaStreamSynchronize(st));
@@ -756,7 +759,7 @@ void test_gdp_scan_tc_tp2() {
         d_conv.up(h_conv);
         d_ab.up(h_ab);
         d_st0.up(h_st);
-        m5::gdp_gram(d_conv.p, d_ab.p, ld_ab, rows, s, st);
+        m5::gdp_gram(d_conv.p, s.conv_cols(), d_ab.p, ld_ab, rows, s, st);
         auto bench = [&](auto fn, int iters) {
             for (int i = 0; i < 3; ++i) fn();
             CK(cudaStreamSynchronize(st));
@@ -776,8 +779,9 @@ void test_gdp_scan_tc_tp2() {
         const float ms_ref = bench([&] {
             m5::gdp_scan_prompt_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_out.p, st);
         }, 15);
+        DBuf<uint8_t> d_scr_b(0, 256ull << 20);
         const float ms_tc = bench([&] {
-            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_out.p, st);
+            m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_out.p, st, d_scr_b.p, 256ull << 20);
         }, 15);
         std::printf("BENCH gdp_scan_tc_tp2 (R=16384 H=12 N=3): ref=%.3f ms tc=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
                     ms_ref, ms_tc, ms_ref / ms_tc, ms_ref * 32.f, ms_tc * 32.f);
@@ -839,7 +843,7 @@ void test_pf_turbo_and_moe_sort() {
     for (int rows : {1, 17, 2048, 4096}) {
         const size_t st_n = (size_t) rows * m5::kStreams * W;
         const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, W);
-        const size_t sc_off = basalt::prefill::mxfp8::scale_off(rows, W);
+        const size_t sc_off = mxfp8_scale_off(rows, W);
         std::vector<float> h_s(st_n);
         for (float& v : h_s) v = rng.uni(-1.0f, 1.0f);
         std::vector<uint8_t> lc, ls, hc, hs;
@@ -848,12 +852,12 @@ void test_pf_turbo_and_moe_sort() {
         DBuf<uint8_t> dlc(0, lc.size()), dls(0, ls.size()), dhc(0, hc.size()), dhs(0, hs.size());
         DBuf<uint8_t> d_ar(0, act_b), d_af(0, act_b);
         ds_ref.up(h_s); ds_fus.up(h_s); dlc.up(lc); dls.up(ls); dhc.up(hc); dhs.up(hs);
-        m5::StreamRead rd{d_log.p, d_norm.p, dy_ref.p, nullptr, nullptr};
+        m5::StreamRead rd{d_log.p, d_norm.p, dy_ref.p, nullptr, nullptr, nullptr};
         m5::stream_step_fp8_halves(ds_ref.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &rd, 1, kEps,
                                    rows, W, st);
         basalt::prefill::mxfp8::quantize_tokens(dy_ref.p, rows, W, W, d_ar.p, st);
         DBuf<float> dy_pf(0, (size_t) rows * W);
-        m5::PfStreamRead prd{{d_log.p, d_norm.p, dy_pf.p, nullptr, nullptr}, d_af.p};
+        m5::PfStreamRead prd{{d_log.p, d_norm.p, dy_pf.p, nullptr, nullptr, nullptr}, d_af.p};
         m5::stream_step_fp8_halves_pf(ds_fus.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &prd, 1, kEps,
                                       rows, W, st);
         CK(cudaStreamSynchronize(st));
@@ -889,8 +893,8 @@ void test_pf_turbo_and_moe_sort() {
         DBuf<float> ds_f32(0, st_n), dy(0, (size_t) rows * W);
         DBuf<uint8_t> dlc(0, (size_t) rows * h), dls(0, (size_t) rows * hs_n * 2);
         DBuf<uint8_t> dhc(0, (size_t) rows * h), dhs(0, (size_t) rows * hs_n * 2), d_act(0, act_b);
-        m5::StreamRead r_f32{d_log.p, d_norm.p, dy.p, nullptr, nullptr};
-        m5::PfStreamRead r_pf{{d_log.p, d_norm.p, nullptr, nullptr, nullptr}, d_act.p};
+        m5::StreamRead r_f32{d_log.p, d_norm.p, dy.p, nullptr, nullptr, nullptr};
+        m5::PfStreamRead r_pf{{d_log.p, d_norm.p, nullptr, nullptr, nullptr, nullptr}, d_act.p};
         const float ms_ref = bench([&] {
             m5::stream_step_fp8_halves(ds_f32.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &r_f32, 1,
                                        kEps, rows, W, st);

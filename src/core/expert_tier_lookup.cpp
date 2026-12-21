@@ -193,7 +193,7 @@ void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, cons
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     int dev = device_;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes())}};
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
     return out;
@@ -249,7 +249,7 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
-    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
 
 bool ExpertTier::all_on_main() const {
@@ -543,15 +543,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         return slot;
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
-    if (!sparse_down_) {
-        pieces(dst, src, bytes, cudaMemcpyHostToDevice);
-    } else {   // the column-major W_down through the stream's scratch, back to rows on the way into the slot
-        const size_t down_off = fmt_[(size_t) layer].down_off;
-        uint8_t* scr = stream == fetch_stream_ ? sparse_down_fetch_scratch_ : sparse_down_copy_scratch_;
-        pieces(dst, src, down_off, cudaMemcpyHostToDevice);
-        pieces(scr, src + down_off, bytes - down_off, cudaMemcpyHostToDevice);
-        unpermute_mxfp4_down_gpu(scr, dst + down_off, s_.n_embd, s_.n_ff, stream);
-    }
+    pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;
@@ -626,9 +618,6 @@ void ExpertTier::issue(int layer, int pieces) {
         cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
         q.off += len;
         if (q.off >= q.bytes) {
-            if (sparse_down_)   // the whole expert is in: its W_down back to rows before the slot is published
-                unpermute_mxfp4_down_inplace_gpu(q.dst + fmt_[(size_t) q.p.layer].down_off, sparse_down_copy_scratch_,
-                                                 s_.n_embd, s_.n_ff, copy_stream_);
             cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
             pending_.push_back(q.p);
         }
@@ -801,15 +790,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     waited_scratch = true;
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                if (!sparse_down_) {
-                    cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
-                } else {
-                    const size_t down_off = fmt_[(size_t) layer].down_off;
-                    cudaMemcpyAsync(dst, lk.host[i], down_off, cudaMemcpyHostToDevice, fetch_stream_);
-                    cudaMemcpyAsync(sparse_down_fetch_scratch_, lk.host[i] + down_off, (size_t) e_bytes - down_off,
-                                    cudaMemcpyHostToDevice, fetch_stream_);
-                    unpermute_mxfp4_down_gpu(sparse_down_fetch_scratch_, dst + down_off, s_.n_embd, s_.n_ff, fetch_stream_);
-                }
+                cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;

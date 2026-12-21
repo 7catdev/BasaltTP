@@ -1,5 +1,6 @@
-// src/models/mistral5/model_tp2.cpp - 2-GPU Tensor Parallelism weight sharding, attach, draft_ctx sync, and sync
-// recovery for Mistral 5 (--gpu-mode tensor).
+// src/models/mistral5/model_tp2.cpp - --gpu-mode tensor: the dense weights split between two cards (rows, the
+// products' inner dimension, or whole), the experts' store, the attach, the draft head's spare rows and the pair's sync
+// recovery.
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/prompt.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -36,10 +38,6 @@ constexpr uint64_t kModuleRoom = 0;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
-
-constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
-                                         0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
-                                         0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -79,13 +77,29 @@ bool Mistral5Model::tp_timed_out_any() const {
 
 bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
     tp_abort_all();
-    auto rec = [&](bk::TpSync pair[2]) -> bool {
-        if (!pair[0].valid()) return true;
-        return bk::tp_sync_recover(pair, wait_ms, err);
+    bool ok = true;
+    auto rec = [&](const char* name, bk::TpSync pair[2]) {
+        if (!pair[0].valid()) return;
+        std::string e;
+        if (!bk::tp_sync_recover(pair, wait_ms, e)) {
+            ok = false;
+            if (!err.empty()) err += "; ";
+            err += std::string(name) + ": " + e;
+        }
     };
-    const bool ok = rec(tp_dec_) && rec(tp_lat_) && rec(tp_mtp_) && rec(tp_pf_);
+    rec("decode", tp_dec_);
+    rec("latent", tp_lat_);
+    rec("drafter", tp_mtp_);
+    rec("prompt", tp_pf_);
     if (ok) tp_gate_.reset();
     return ok;
+}
+
+void Mistral5Model::tp_recover_or_exit(int wait_ms) {
+    std::string e;
+    if (tp_recover_all(wait_ms, e)) return;
+    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
+    basalt::platform::hard_exit(1);
 }
 
 bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
@@ -114,7 +128,7 @@ bool Mistral5Model::small_split_tp2(const std::string& name, const std::vector<u
     uint64_t total_floats = 0;
     for (uint64_t sf : sec_floats) {
         if ((sf & 1u) != 0) {
-            err = name + ": section size is not even for TP=2";
+            err = name + ": section size is not even for gpu-mode tensor";
             return false;
         }
         total_floats += sf;
@@ -179,7 +193,7 @@ bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int
     int64_t sum_rows = 0;
     for (int64_t sr : sec_rows) {
         if (sr <= 0 || (sr & 1) != 0) {
-            err = name + ": section row count is not even for TP=2";
+            err = name + ": section row count is not even for gpu-mode tensor";
             return false;
         }
         sum_rows += sr;
@@ -188,7 +202,7 @@ bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || sum_rows != full_rows || K % 128 || local_rows % 128 ||
         t->bytes != mx8_bytes(full_rows, K)) {
-        err = name + (t ? " is not TP=2 row-shardable MXFP8 [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]"
+        err = name + (t ? " is not tensor-mode row-shardable MXFP8 [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]"
                         : " is missing");
         return false;
     }
@@ -222,7 +236,7 @@ bool Mistral5Model::mx8_qkv_tp2(const std::string& name, int64_t q_rows, int64_t
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || (q_rows & 1) != 0 || K % 128 || local_rows % 128 ||
         t->bytes != mx8_bytes(full_rows, K)) {
-        err = name + " is not TP=2 shardable SDSA QKV MXFP8";
+        err = name + " is not tensor-mode shardable SDSA QKV MXFP8";
         return false;
     }
     const uint64_t rb = mx8_bytes(1, K);
@@ -251,7 +265,7 @@ bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_
     const int64_t half_K = full_K / 2;
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || full_K % 256 || rows % 128 || t->bytes != mx8_bytes(rows, full_K)) {
-        err = name + (t ? " is not TP=2 K-shardable MXFP8 [" + std::to_string(rows) + "][" + std::to_string(full_K) + "]"
+        err = name + (t ? " is not tensor-mode K-shardable MXFP8 [" + std::to_string(rows) + "][" + std::to_string(full_K) + "]"
                         : " is missing");
         return false;
     }
@@ -288,23 +302,8 @@ bool Mistral5Model::bf16_rep_tp2(const std::string& name, int64_t rows, int64_t 
         err = "out of device memory loading " + name;
         return false;
     }
-    core::LoadItem it0;
-    it0.file = file;
-    it0.off = t->offset;
-    it0.bytes = t->bytes;
-    it0.dev = d0;
-    it0.device = device_;
-    reads.add(it0);
-
-    core::LoadItem it1;
-    it1.from = static_cast<const uint8_t*>(d0);
-    it1.from_device = device_;
-    it1.bytes = t->bytes;
-    it1.dev = d1;
-    it1.device = dev1_;
-    it1.count = 0;
-    reads.add(it1);
-
+    add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
+    add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
     m0 = {static_cast<const uint16_t*>(d0), rows, K};
     m1 = {static_cast<const uint16_t*>(d1), rows, K};
     weight_bytes_ += t->bytes;
@@ -317,7 +316,7 @@ bool Mistral5Model::bf16_rows_tp2(const std::string& name, int64_t full_rows, in
     int64_t sum_rows = 0;
     for (int64_t sr : sec_rows) {
         if (sr <= 0 || (sr & 1) != 0) {
-            err = name + ": section row count is not even for TP=2";
+            err = name + ": section row count is not even for gpu-mode tensor";
             return false;
         }
         sum_rows += sr;
@@ -339,22 +338,8 @@ bool Mistral5Model::bf16_rows_tp2(const std::string& name, int64_t full_rows, in
     uint64_t src_off = 0, dst_off = 0;
     for (int64_t sr : sec_rows) {
         const uint64_t hb = (uint64_t) (sr / 2) * rb;
-        core::LoadItem it0;
-        it0.file = file;
-        it0.off = t->offset + src_off;
-        it0.bytes = hb;
-        it0.dev = d0 + dst_off;
-        it0.device = device_;
-        reads.add(it0);
-
-        core::LoadItem it1;
-        it1.file = file;
-        it1.off = t->offset + src_off + hb;
-        it1.bytes = hb;
-        it1.dev = d1 + dst_off;
-        it1.device = dev1_;
-        reads.add(it1);
-
+        add_dev_read(reads, file, t->offset + src_off, hb, d0 + dst_off, device_);
+        add_dev_read(reads, file, t->offset + src_off + hb, hb, d1 + dst_off, dev1_);
         src_off += (uint64_t) sr * rb;
         dst_off += hb;
     }
@@ -369,7 +354,7 @@ bool Mistral5Model::bf16_ksplit_tp2(const std::string& name, int64_t rows, int64
     const int64_t half_K = full_K / 2;
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || (full_K % 4) != 0 || t->bytes != (uint64_t) rows * full_K * 2) {
-        err = name + " is not TP=2 K-shardable BF16";
+        err = name + " is not tensor-mode K-shardable BF16";
         return false;
     }
     const uint64_t rb = (uint64_t) full_K * 2;
@@ -414,7 +399,7 @@ bool Mistral5Model::moe_tp2(const std::string& b, int layer, core::LoadPlan& rea
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     if (sf <= 0 || (sf % 256) != 0) {
-        err = b + "shexp_up width is not divisible by 256 for TP=2";
+        err = b + "shexp_up width is not divisible by 256 for gpu-mode tensor";
         return false;
     }
     return small_rep_tp2(b + "moe_norm", (uint64_t) E, reads, file, w0.norm, w1.norm, err) &&
@@ -451,10 +436,9 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
     const int64_t n = (int64_t) ids.size(), K = pack_.geo.n_embd;
-    // Shard the subset draft head & 2-bit screen 50/50 across GPU 0 and GPU 1:
+    // Shard the subset draft head and 2-bit screen across both cards:
     //   Rank 0: [0, n0) static base rows (multiple of 32 tiles)
-    //   Rank 1: [n0, n) upper base rows + ALL kDraftCtxRows dynamic spare rows (local_at = at - n0)
-    // Cuts mx_screen_score_kernel time in half (~25 us saved/draft step) and balances VRAM symmetrically across both cards!
+    //   Rank 1: [n0, n) upper base rows plus kDraftCtxRows dynamic spare rows (local_at = at - n0)
     const int64_t n0 = std::min((dbase_ / 32) * 32, ((n / 2 + 31) / 32) * 32);
     const int64_t n1 = n - n0;
     const uint64_t w0_bytes = mx8_bytes(n0, K), w1_bytes = mx8_bytes(n1, K);
@@ -473,7 +457,7 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
     if (!w0 || !m0 || !w1 || !m1 || !dctx_ids_[1] || !cp0 || !cp1 ||
         cudaHostAlloc((void**) &dctx_host_, (size_t) kDraftCtxRows * 4, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
-        err = "out of memory for the TP=2 sharded draft head";
+        err = "out of memory for the tensor-mode sharded draft head";
         return false;
     }
     if (tp_link_ == bk::TpLink::Host) {
@@ -481,7 +465,7 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
         const size_t rb = (size_t) mx8_bytes(1, K);
         if (cudaHostAlloc((void**) &dctx_row_host_, (size_t) kDraftCtxRows * rb, cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
-            err = "cannot pin host staging for TP=2 draft head updates";
+            err = "cannot pin host staging for tensor-mode draft head updates";
             return false;
         }
     }
@@ -490,7 +474,7 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
     dmap_[0] = m0;
     dmap_[1] = m1;
     basalt::log::info("basalt mistral5",
-                      "TP=2 sharded draft head: %lld + %lld of %d tokens across GPU %d/%d (%s, %.0f + %.0f MiB)",
+                      "tensor-mode sharded draft head: %lld + %lld of %d tokens across GPU %d/%d (%s, %.0f + %.0f MiB)",
                       (long long) n0, (long long) n1, V, device_, dev1_, path.c_str(),
                       (double) w0_bytes / 1048576.0, (double) w1_bytes / 1048576.0);
     return true;
@@ -508,7 +492,7 @@ bool Mistral5Model::upload_ksplit_tp2(std::string& err) {
         cudaGetLastError();
         if (h0) cudaFreeHost(h0);
         if (h1) cudaFreeHost(h1);
-        err = "cannot pin staging buffer for TP=2 K-split weight upload";
+        err = "cannot pin staging buffer for tensor-mode K-split weight upload";
         return false;
     }
     cudaStream_t st0 = nullptr, st1 = nullptr;
@@ -546,7 +530,7 @@ bool Mistral5Model::upload_ksplit_tp2(std::string& err) {
     kshard_stage_.shrink_to_fit();
     ksplit_jobs_.clear();
     if (!ok) {
-        err = std::string("TP=2 K-split weight upload failed: ") + cudaGetErrorString(cudaGetLastError());
+        err = std::string("tensor-mode K-split weight upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     return true;
@@ -559,10 +543,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
     if (req.vision) return fail("--gpu-mode tensor does not support --vision");
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
+        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     if (req.kv_floor != 0) return fail("--kv-pool N|full is not supported with mistral5");
     if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (g.n_vocab % 256) != 0 ||
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
-        return fail("pack geometry is not divisible for TP=2 sharding");
+        return fail("pack geometry is not divisible for gpu-mode tensor");
 
     dev1_ = req.gpus.cards[1].device;
     if (dev1_ == device_) return fail("--gpu-mode tensor requires two distinct CUDA devices");
@@ -599,7 +586,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
                                         [&](uint64_t) -> void* { return nullptr; }, embd, err) ||
             !embd.host)
-            return fail("TP=2 requires page-locked mapped host RAM for token_embd (" + err + ")");
+            return fail("gpu-mode tensor requires page-locked mapped host RAM for token_embd (" + err + ")");
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
@@ -714,20 +701,24 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             kreads.push_back({sd->offset, ksplit_jobs_[jn1 + 1].stage_off, sd->bytes});
         }
         mtp_ = true;
-        drafts_ = std::min(req.spec - 1, kMaxDrafts);
+        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
         if (!draft_vocab_tp2(err)) return fail(err);
         const size_t sb0 = bk::mx_screen_bytes((int) E, dhead_[0].rows);
         const size_t sb1 = bk::mx_screen_bytes((int) E, dhead_[1].rows);
         if (!bk::mx_screen_supported((int) E) ||
             !(head_screen_[0] = static_cast<uint8_t*>(device_buf(sb0, 0))) ||
             !(head_screen_[1] = static_cast<uint8_t*>(device_buf(sb1, 1))))
-            return fail("TP=2 sharded draft head 2-bit screen out of VRAM");
+            return fail("tensor-mode sharded draft head 2-bit screen out of VRAM");
     }
 
-    // Sharded 2-bit verify-head proxy.
-    const bool want_vhead =
-        bk::mx_vhead_supported((int) E, (int) head_[0].rows, kRows) &&
-        bk::mx_vhead_supported((int) E, (int) head_[1].rows, kRows);
+    // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
+    slots_ = 1;
+    batch_rows_ = 0;
+    verify_rows_ = sz.verify_rows;
+    // the main head's 2-bit verify proxy, split as the head is
+    const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
+                            bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
     if (want_vhead) {
         const size_t vb0 = bk::mx_vproxy_bytes((int) E, head_[0].rows);
         const size_t vb1 = bk::mx_vproxy_bytes((int) E, head_[1].rows);
@@ -739,9 +730,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                 tp_worker_->run([p = vproxy_[1]] { cudaFree(p); }); dev_[1].pop_back();
             }
             vproxy_[0] = vproxy_[1] = nullptr;
-            basalt::log::warn("basalt mistral5", "TP=2 mx_vhead proxy skipped (insufficient VRAM)");
+            basalt::log::warn("basalt mistral5", "tensor-mode mx_vhead proxy skipped (insufficient VRAM)");
         } else {
-            basalt::log::info("basalt mistral5", "TP=2 sharded mx_vhead proxy: %.0f + %.0f MiB across GPU %d/%d",
+            basalt::log::info("basalt mistral5", "tensor-mode sharded mx_vhead proxy: %.0f + %.0f MiB across GPU %d/%d",
                               (double) vb0 / 1048576.0, (double) vb1 / 1048576.0, device_, dev1_);
         }
     }
@@ -765,10 +756,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
-        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-
     size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
     core::gpu_mem_info(&free0, &total0);
     tp_worker_->run([&] { core::gpu_mem_info(&free1, &total1); });
@@ -778,18 +765,18 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
-    slots_ = 1;
-    batch_rows_ = 0;
 
     // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
     const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
-    const uint64_t slot_fixed = slot_bytes(local_geo_, mtp_, /*skip_logits=*/true, /*with_graphs=*/false);
+    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
     kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) kRows * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
-    const uint64_t logits_r1 = (uint64_t) kRows * (uint64_t) (V / 2) * 4;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, want, /*need_lp=*/true, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, want, /*need_lp=*/false, /*need_draft_screen=*/true, /*need_draft_logits=*/false);
+    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
+    const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
+                                            /*need_draft_logits=*/false);
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
+                                            /*need_draft_logits=*/false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
     const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
     const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
@@ -834,8 +821,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     ecfg.need_r0 = need0;
     ecfg.need_r1 = need1;
-    if (ecfg.n_layers == (int) std::size(kLayerSlotWeights) || ecfg.n_layers == (int) std::size(kLayerSlotWeights) - 1)
-        ecfg.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + ecfg.n_layers);
+    ecfg.layer_weights = tp_layer_slot_weights(ecfg.n_layers);
     if (g.mtp_layers > 0 && ecfg.n_layers == g.n_moe) {
         ecfg.profile_layers = g.n_moe + 1;
         ecfg.profile_layer_lo = 0;
@@ -845,7 +831,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (!tp_experts_->open(ecfg, *tp_worker_, reads, err)) return fail(err);
 
     basalt::log::info("basalt mistral5",
-                      "TP=2 (GPU %d + GPU %d, link %s): %.2f GiB dense/card, experts %.2f + %.2f GiB on cards (%lld + %lld slots), "
+                      "gpu-mode tensor (GPU %d + GPU %d, link %s): %.2f GiB dense/card, experts %.2f + %.2f GiB on cards (%lld + %lld slots), "
                       "%.2f GiB in RAM, embedding %.2f GiB in RAM; context %lld, %s KV%s",
                       device_, dev1_, bk::tp_link_name(tp_link_), (double) weight_bytes_ / (double) kGiB,
                       (double) tp_experts_->gpu_bytes(0) / (double) kGiB, (double) tp_experts_->gpu_bytes(1) / (double) kGiB,
@@ -871,25 +857,23 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         }
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
-        return batch_init(*batch_[r], local_geo_, 0, ctx_, 1, mtp_, er, /*need_lp=*/r == 0, /*need_draft_screen=*/true,
-                          /*need_draft_logits=*/false);
+        return batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, 1, mtp_, er, /*need_lp=*/r == 0,
+                          /*need_draft_screen=*/true, /*need_draft_logits=*/false);
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
         return false;
     }
-    prompt_ = std::make_unique<PromptPath>(*this);
-    return prompt_->init(err);
+    tp_prompt_ = std::make_unique<TpPromptPath>(*this);
+    return tp_prompt_->init(err);
 }
 
-model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
-                                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    (void) req;
+model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tp_experts_->attach(*tp_worker_, err)) return {model::Status::Error, "mistral5: " + err};
 
-    // Gather BOTH ranks' sharded draft head rows from vocab-sharded head_[0] & head_[1] in parallel (Audit C2).
+    // Gather BOTH ranks' sharded draft head rows from vocab-sharded head_[0] & head_[1] in parallel.
     if (dmap_[0] && dmap_[1]) {
         const int64_t rb = (int64_t) mx8_bytes(1, pack_.geo.n_embd);
         if (tp_link_ == bk::TpLink::P2P) {
@@ -900,7 +884,7 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
                 ok = cudaDeviceSynchronize() == cudaSuccess;
             };
             tp_worker_->run_pair([&] { gather(0, g0); }, [&] { gather(1, g1); });
-            if (!g0 || !g1) return {model::Status::Error, "mistral5: TP=2 sharded draft head gather failed"};
+            if (!g0 || !g1) return {model::Status::Error, "mistral5: tensor-mode sharded draft head gather failed"};
         } else {
             const int64_t n0 = dhead_[0].rows, n1 = dhead_[1].rows, n = n0 + n1;
             std::vector<uint8_t> tmp((size_t) n * (size_t) rb);
@@ -908,7 +892,7 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
                 const uint64_t id = (uint64_t) dvocab_init_ids_[(size_t) i];
                 if (!platform::pread_all(fd_, tmp.data() + (size_t) i * (size_t) rb, (uint64_t) rb,
                                          head_file_off_ + id * (uint64_t) rb))
-                    return {model::Status::Error, "mistral5: pread of TP=2 draft head row failed"};
+                    return {model::Status::Error, "mistral5: pread of tensor-mode draft head row failed"};
             }
             dvocab_init_ids_.clear();
             dvocab_init_ids_.shrink_to_fit();
@@ -916,7 +900,7 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
             tp_worker_->run_pair(
                 [&] { u0 = cudaMemcpy(const_cast<uint8_t*>(dhead_[0].w), tmp.data(), (size_t) n0 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; },
                 [&] { u1 = cudaMemcpy(const_cast<uint8_t*>(dhead_[1].w), tmp.data() + (size_t) n0 * (size_t) rb, (size_t) n1 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; });
-            if (!u0 || !u1) return {model::Status::Error, "mistral5: TP=2 host sharded draft head upload failed"};
+            if (!u0 || !u1) return {model::Status::Error, "mistral5: tensor-mode host sharded draft head upload failed"};
         }
     }
 
@@ -931,14 +915,14 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
                 bk::mx_screen_pack(draft_head(1).w, (int) pack_.geo.n_embd, draft_head(1).rows, head_screen_[1], nullptr);
                 p1 = cudaDeviceSynchronize() == cudaSuccess;
             });
-        if (!p0 || !p1) return {model::Status::Error, "mistral5: TP=2 sharded draft head 2-bit screen pack failed"};
+        if (!p0 || !p1) return {model::Status::Error, "mistral5: tensor-mode sharded draft head 2-bit screen pack failed"};
     }
     if (vproxy_[0] && vproxy_[1]) {
         bool p0 = false, p1 = false;
         tp_worker_->run_pair(
             [&] { bk::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr); p0 = cudaDeviceSynchronize() == cudaSuccess; },
             [&] { bk::mx_vproxy_pack(head_[1].w, (int) pack_.geo.n_embd, head_[1].rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
-        if (!p0 || !p1) return {model::Status::Error, "mistral5: TP=2 sharded mx_vhead proxy pack failed"};
+        if (!p0 || !p1) return {model::Status::Error, "mistral5: tensor-mode sharded mx_vhead proxy pack failed"};
     }
     bool dp0 = false, dp1 = false; std::string de0, de1;
     tp_worker_->run_pair([&] { dp0 = pack_paired_downs(0, de0); }, [&] { dp1 = pack_paired_downs(1, de1); });
@@ -952,7 +936,7 @@ model::Result Mistral5Model::attach_tp2(const model::LoadRequest& req,
     return {};
 }
 
-// Audit C3: all dynamic spare rows live on Rank 1 ([n0..n)); updates enqueue on stream_[1] before draft_chain launches.
+// All dynamic spare rows live on Rank 1 ([n0..n)); updates enqueue on stream_[1] before draft_chain launches.
 void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick) {
     if (!dctx_.on() || !head_screen_[1]) return;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
@@ -980,7 +964,7 @@ void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick
         for (int64_t i = 0; i < k; ++i) {
             const uint64_t id = (uint64_t) ids[(size_t) i];
             if (!platform::pread_all(fd_, stage + i * rb, (uint64_t) rb, head_file_off_ + id * (uint64_t) rb)) {
-                basalt::log::error("basalt mistral5", "TP=2 draft_ctx: pread failed for token %lld", (long long) id);
+                basalt::log::error("basalt mistral5", "tensor-mode draft_ctx: pread failed for token %lld", (long long) id);
                 return;
             }
         }

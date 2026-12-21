@@ -44,7 +44,7 @@ public:
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
     bool measured_rounds() const override { return false; }   // one group a round (batch_groups): no split from measured times
-    bool full_draft_windows() const override { return true; }
+    bool full_draft_windows(int) const override { return true; }
     std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
@@ -112,7 +112,8 @@ public:
                                        basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
-    basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
+    basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
+                                             const basalt::model::PrefillCallbacks&) override;
 
     // the engine's facts
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -170,16 +171,10 @@ private:
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     double acc_ = 0.6;
-    double kept_ema_ = 2.0;
     int64_t since_draft_ = 0;
-    int64_t dr_pos_ = -1;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
-    int32_t dr_tail_[basalt::spec::DraftPolicy::kMaxT] = {};
-    float dp_tail_[basalt::spec::DraftPolicy::kMaxT] = {};
-    int n_dr_tail_ = 0;
-    bool pipe_hit_win_ = false;   ///< current window reused leftover drafts from a speculative pipeline hit
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
     basalt::kernels::SamplerParams last_sp_{};
     int64_t drawn_pos_ = -1;
@@ -197,7 +192,11 @@ private:
         drawn_bank_ = 0;
     }
     bool solo_now() const { return e_.solo() || solo_win_; }
+    /// Every expert of every layer has a slot on the main card, which plans each window's experts on the device: the
+    /// batch rounds can draft their slots in one pass.
+    bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

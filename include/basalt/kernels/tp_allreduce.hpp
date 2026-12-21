@@ -1,8 +1,8 @@
 #pragma once
 // include/basalt/kernels/tp_allreduce.hpp - model-agnostic 2-GPU All-Reduce and logit gather.
 //
-// Posted PCIe writes (PUSH) into a 4-slot ring buffer and system-scope release/acquire monotonic epoch flags, so
-// captured CUDA graphs replay without host updates. The mailboxes and flags sit in the peer's VRAM (TpLink::P2P,
+// Direct peer writes (PUSH) into a 4-slot ring buffer and system-scope release/acquire monotonic epoch flags, so
+// captured CUDA graphs replay without host updates.  The mailboxes and flags sit in the peer's VRAM (TpLink::P2P,
 // UVA + cudaDeviceEnablePeerAccess) or in one mapped pinned host region both cards address (TpLink::Host, for a pair
 // without P2P); the kernels are the same, only the addresses differ.
 #include <cstddef>
@@ -14,7 +14,7 @@ namespace basalt::kernels {
 
 enum class TpLink { P2P, Host };
 
-/// The link two cards use: P2P when CUDA reports peer access both ways, else host memory. `force` "p2p" or "host"
+/// The link two cards use: P2P when CUDA reports peer access both ways, else host memory.  `force` "p2p" or "host"
 /// (--diag-tensor-link) picks one; a forced P2P the pair does not have fails with `err`.
 bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, std::string& err);
 const char* tp_link_name(TpLink link);
@@ -59,30 +59,33 @@ struct TpSync {
 
     void* dma_bar = nullptr;        ///< the prompt pair's shared 2-rank host rendezvous (the sliced all-reduce's events)
 
-    // The sliced prompt all-reduce (tp_sliced_*): a reduce-scatter of FP32 halves, then an all-gather of BF16 (or
-    // optional FP32) sums. Each rank's sends run on its own copy stream so per-slice compute overlaps transfers still
-    // in flight.
-    float* my_recv_sl = nullptr;            ///< [sl_elems / 2] FP32: peer's partial of this rank's columns
+    // the sliced prompt all-reduce (tp_sliced_*): a reduce-scatter of FP32 halves, then an all-gather of the BF16
+    // (or, with the FP32 all-gather area, FP32) sums.  This rank's FP32 sends run on their own copy stream, so the
+    // caller's per-slice work overlaps the copies still in flight; the receive areas are packed [rows][h], apart from
+    // the all-reduce inboxes so a peer ahead by an all-reduce never writes into a slice still being read
+    float* my_recv_sl = nullptr;            ///< [sl_elems / 2] FP32: the peer's partial of this rank's columns (packed [rows][h])
     float* peer_recv_sl = nullptr;          ///< the peer's my_recv_sl
-    float* sl_stage = nullptr;              ///< host memory only: [sl_elems / 2] FP32 staging in VRAM
-    uint16_t* my_recv_ag = nullptr;         ///< [sl_elems / 2] BF16: peer's sums of its columns
+    float* sl_stage = nullptr;              ///< host memory only: [sl_elems / 2] FP32 in VRAM, this rank's columns of
+                                            ///< my_recv_sl brought over by the copy engine before the sum reads them
+    uint16_t* my_recv_ag = nullptr;         ///< [sl_elems / 2] BF16: the peer's sums of its columns (packed [rows][h])
     uint16_t* peer_recv_ag = nullptr;       ///< the peer's my_recv_ag
-    float* my_recv_ag_f32 = nullptr;        ///< optional [sl_elems / 2] FP32 all-gather inbox (allocated iff sliced_f32)
+    float* my_recv_ag_f32 = nullptr;        ///< [sl_elems / 2] FP32 all-gather inbox (allocated iff sliced_f32; then
+                                            ///< my_recv_ag aliases it)
     float* peer_recv_ag_f32 = nullptr;      ///< the peer's my_recv_ag_f32
     int64_t sl_elems = 0;
     static constexpr int kMaxSlices = 8;
     mutable uint64_t sl_epoch = 0;          ///< host epoch of the sliced all-reduces
     void* sl_copy = nullptr;                ///< local cudaStream_t of this rank's sends
     void* sl_sum = nullptr;                 ///< local cudaStream_t of this rank's sums
-    void* sl_ag = nullptr;                  ///< local cudaStream_t of the copies of the peer's sums into output
+    void* sl_ag = nullptr;                  ///< local cudaStream_t of the copies of the peer's sums into `out16`
     void* sl_push = nullptr;                ///< local cudaStream_t of the copies of this rank's sums to the peer
-    void* sl_in_ev[kMaxSlices] = {};        ///< local: slice s of the partial is written
+    void* sl_in_ev[kMaxSlices] = {};        ///< local: slice s of the partial is written (recorded on the caller's stream)
     void* sl_sent_ev[kMaxSlices] = {};      ///< local: slice s of this rank's partial has landed in the peer's area
     void* peer_sl_sent_ev[kMaxSlices] = {}; ///< the peer's sl_sent_ev
-    void* sl_sum_ev[kMaxSlices] = {};       ///< local: slice s's sums of this rank's columns are in output
+    void* sl_sum_ev[kMaxSlices] = {};       ///< local: slice s's sums of this rank's columns are in `out16`
     void* sl_push_ev[kMaxSlices] = {};      ///< local: those sums have landed in the peer's area
     void* peer_sl_push_ev[kMaxSlices] = {}; ///< the peer's sl_push_ev
-    void* sl_ag_ev[kMaxSlices] = {};        ///< local: slice s of output holds both ranks' sums
+    void* sl_ag_ev[kMaxSlices] = {};        ///< local: slice s of `out16` holds both ranks' sums
     void* sl_used_ev = nullptr;             ///< local: this rank no longer reads its receive areas
     void* peer_sl_used_ev = nullptr;        ///< the peer's sl_used_ev
 
@@ -91,7 +94,7 @@ struct TpSync {
 
 /// Allocates paired TP=2 sync buffers for dev0 (rank 0) and dev1 (rank 1) over `link`: all-reduce inboxes of
 /// `max_f32_elems` a slot and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
-/// streams and events (and FP32 all-gather receive area when `sliced_f32` is true, instead of BF16); a decode pair of
+/// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
 /// 65536 or more a slot also has rank 0's head top-k inbox.
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
                    std::string& err, bool sliced_f32 = false);
@@ -105,7 +108,10 @@ void tp_sync_abort(const TpSync& sync);
 /// True if a wait of the pair timed out or the abort word is up: the window that ran it failed.
 bool tp_sync_timed_out(const TpSync& sync);
 
-/// After a failed window: raises the abort word, drains both cards within `wait_ms`, and resets all counters/flags.
+/// After a failed window: raises the abort word (so no wait of the pair still spins), waits up to `wait_ms` for both
+/// cards to finish their work, then zeroes the pair's counters, flags and host epochs and clears the abort and timeout
+/// words, so the next all-reduce starts as the first did.  Nothing to do (true) when the pair did not fail.  False with
+/// `err` when a card did not finish in time or reports an error: the cards no longer agree, and the engine ends.
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 
 /// Deterministic 2-GPU FP32 All-Reduce (`out = rank0_in + rank1_in`, in-place safe). n_elems must be divisible by 4;
@@ -119,7 +125,24 @@ inline constexpr int kTpAllmaxMax = 64;
 /// ranks, for 1..kTpAllmaxMax floats (one warp, one epoch of the all-reduce ring; capture-safe like tp_allreduce_f32).
 void tp_allmax_f32(float* buf, int n_elems, const TpSync& sync, void* stream);
 
-/// Sliced prompt all-reduce (FP32 reduce-scatter + BF16 all-gather).
+/// The prompt path's all-reduce in row slices, so the caller's per-row work on the slices already summed runs while
+/// the later slices are still on the link (both ranks call the same sequence, from their own host threads).  The
+/// partials are FP32 and their sum is rounded to BF16 once, the one card's rounding of the whole product.  Rank r
+/// sums columns [r h, (r + 1) h) of every row (h = row_elems / 2): it sends the peer the FP32 half of its partial the
+/// peer sums, then the BF16 sums of its own half (3 bytes an element each way instead of 4):
+///   tp_sliced_begin   the FP32 partial `in_local` [rows][row_elems] is complete on `stream`: its slices' halves go
+///                     to the peer on this rank's copy stream.  With `produce`, the partial is written here instead:
+///                     produce(r0, nr) queues slice [r0, r0 + nr)'s rows on `stream`, slice by slice, and each slice's
+///                     send starts as its rows are written
+///                     (`out16`, a [rows][row_elems] BF16 area, takes the sums); on this rank's sum stream, as the
+///                     peer's half of each slice lands, this rank's columns are summed, rounded to BF16 and written
+///                     into `out16`, and this rank's push stream copies them into the peer's receive area; on this
+///                     rank's all-gather stream the peer's sums of each slice are copied into `out16` as they land
+///   tp_sliced_slice   `stream` waits until slice s of `out16` holds both ranks' sums; returns the slice's rows
+///   tp_sliced_end     after the caller's last read: the receive area is free for the peer's next send, and the next
+///                     write of `in_local` or `out16` on `stream` waits for this rank's sends
+/// The sum is rank 0's partial plus rank 1's on both ranks.  `in_local` is not written.  tp_sliced_fits says whether
+/// the receive area holds `rows` rows; tp_sliced_count is the slice count the begin call uses for them.
 struct TpSliced {
     const float* in = nullptr;
     uint16_t* out16 = nullptr;
@@ -246,7 +269,11 @@ void tp_sp_end(const TpSp& p, const TpSync& sync, void* stream);
 
 namespace detail {
 /// Internal 2-rank host rendezvous helper shared by sliced all-reduce implementations (0=sent, 1=posted, 2=summed).
+/// `posted` counts in slice steps: epoch `ep`'s slice s posts ep * TpSync::kMaxSlices + s + 1.
 bool tp_dma_rendezvous(const TpSync& sync, int which, uint64_t ep) noexcept;
+/// The slice count of the FP32 all-gather, BF16 and INT8 sliced variants: up to TpSync::kMaxSlices slices of at least
+/// 1024 rows (tp_sliced_count, the BF16-output variant's, stops at four).
+int tp_sliced_count_wide(int rows) noexcept;
 }  // namespace detail
 
 /// Striped 128-row head shards: each 256 vocabulary ids split 128 / 128, ids [256 b, 256 b + 128) on rank 0 and

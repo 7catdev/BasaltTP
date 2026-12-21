@@ -1,12 +1,12 @@
-// src/models/mistral5/kernels/gdp_scan_tc.cu - 2-Stage Chunk-16 BF16 Tensor-Core WY DeltaProduct prompt scan (sm_120a).
+// src/models/mistral5/kernels/gdp_scan_tc.cu - 2-Stage Chunk-16 BF16 Tensor-Core WY DeltaProduct prompt scan.
 //
-// Exact chunked WY reformulation for N=3 Householder steps/token, K=128, V=64, C=16 tokens/chunk (M=48 steps/chunk):
+// Chunked BF16 WY reformulation for N=3 Householder steps/token, K=128, V=64, C=16 tokens/chunk (M=48 steps/chunk):
 //   Stage A (parallel across all (head, chunk) blocks):
 //     - Loads Q[16][128], K[48][128], ab[16][4] from `conv`/`ab`, converts Q/K -> XOR-swizzled BF16.
 //     - Log-domain cumulative decays gamma_t = sum_{u<=t} log(g_u) with exact zero-count tracking.
 //     - Computes KK^T (48x48) and QK^T (16x48) via BF16 mma.m16n8k16 + ldmatrix.
-//     - Computes the EXACT full 48x48 unit lower-triangular inverse T^{-1} via:
-//         * Exact FP32 16-step forward substitution on the 3 diagonal 16x16 blocks.
+//     - Computes the full 48x48 unit lower-triangular inverse T^{-1} via:
+//         * FP32 16-step forward substitution on the 3 diagonal 16x16 blocks.
 //         * Block Schur off-diagonal assembly: B10 = -L1 T10 L0, B21 = -L2 T21 L1, B20 = L2 P2 + B21 P0.
 //     - Pre-folds T_s = diag(eg_end) * T^{-1} and Q_tilde = M_QK * T^{-1}.
 //     - Writes PackedPre (21264 B/chunk: Q_b, K_b, 6 lower-triangular 16x16 blocks of T_s, Q_tilde, eg, beta, g_end)
@@ -26,7 +26,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -634,23 +633,6 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
     }
 }
 
-PackedPre* get_workspace(int dev, size_t need_chunks) {
-    static std::mutex mu;
-    static PackedPre* ptrs[16] = {};
-    static size_t caps[16] = {};
-    const int di = (dev >= 0 && dev < 16) ? dev : 0;
-    std::lock_guard<std::mutex> lk(mu);
-    if (need_chunks > caps[di]) {
-        if (ptrs[di]) cudaFree(ptrs[di]);
-        PackedPre* p = nullptr;
-        if (const cudaError_t e = cudaMalloc(&p, need_chunks * sizeof(PackedPre)); e != cudaSuccess)
-            throw std::runtime_error(std::string("mistral5 gdp_scan_tc_tp2 workspace: ") + cudaGetErrorString(e));
-        ptrs[di] = p;
-        caps[di] = need_chunks;
-    }
-    return ptrs[di];
-}
-
 }  // namespace
 
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
@@ -661,31 +643,21 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                          ((reinterpret_cast<uintptr_t>(ab) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(state_out) & 15) == 0);
-    if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned) {
+    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
+    if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned || scratch == nullptr ||
+        (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
         gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
         return;
     }
     int dev = 0;
     cudaGetDevice(&dev);
-    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
-    int strip_rows = rows;
-    PackedPre* ws = nullptr;
-    if (scratch != nullptr) {
-        if ((reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
-            gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
-            return;
-        }
-        const size_t max_chunks = scratch_bytes / chunk_row_bytes;
-        strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
-        ws = reinterpret_cast<PackedPre*>(scratch);
-    } else {
-        const int n_chunks = (rows + kTcC - 1) / kTcC;
-        ws = get_workspace(dev, (size_t) s.heads * (size_t) n_chunks);
-    }
+    const size_t max_chunks = scratch_bytes / chunk_row_bytes;
+    const int strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
+    PackedPre* ws = reinterpret_cast<PackedPre*>(scratch);
 
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kSmemB = sizeof(StageBSmem);
-    static_assert(kSmemB <= 101376, "StageBSmem exceeds SM120 dynamic SMEM limit");
+    static_assert(kSmemB <= 101376, "StageBSmem exceeds dynamic shared memory cap");
     static std::atomic<int> set_smem[64];
     const int64_t conv_cols = s.conv_cols();
     const int64_t out_cols = s.out_cols();

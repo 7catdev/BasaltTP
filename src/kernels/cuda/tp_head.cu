@@ -128,6 +128,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
             if (lane == 0) st_wt_u64(peer_topk_slot + (size_t) t * TpSync::kHeadSub + sub, wv);
         }
     } else {
+        // Pass 1: per-thread maximum key across the slice (guarantees every top-keep element >= keep-th thread max).
         uint64_t tmax = 0ull;
         for (int i = v_lo + tid; i < v_hi; i += 256) {
             const float4 v = src[i];
@@ -144,6 +145,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
         __syncthreads();
         const uint64_t eff_cut = s_cut == 0ull ? 1ull : s_cut;
 
+        // Pass 2: only the <= keep threads with tmax >= eff_cut scan their L1-cached slice elements.
         if (tmax >= eff_cut) {
             for (int i = v_lo + tid; i < v_hi; i += 256) {
                 const float4 v = src[i];
@@ -175,6 +177,7 @@ tp_head_push_kernel(const float* __restrict__ local_y, float* __restrict__ peer_
             if (2 * tid < keep) st_wt_u64(dst_k + 2 * tid, items2[0]);
             if (2 * tid + 1 < keep) st_wt_u64(dst_k + 2 * tid + 1, items2[1]);
         } else {
+            // Exact fallback for pathological inputs where >512 elements exceed the keep-th thread max.
             uint64_t prev = 0xffffffffffffffffull;
             for (int r = 0; r < keep; ++r) {
                 uint64_t best = 0ull;
@@ -325,6 +328,7 @@ tp_head_finish_kernel(float* __restrict__ head_logits, int32_t* __restrict__ m_o
             }
         }
     } else {
+        // Full logits mode: scan Rank 0's slice first (overlapped with Rank 1's P2P push), wait, then scan Rank 1's slice.
         const int v0_lo = (int) (((int64_t) sub * r0_vec) / TpSync::kHeadSub);
         const int v0_hi = (int) (((int64_t) (sub + 1) * r0_vec) / TpSync::kHeadSub);
         uint64_t best = 0ull;

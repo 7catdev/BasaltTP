@@ -57,6 +57,8 @@ bool run_tp_prompt_pair(const std::function<bool()>& stop_fn, SpawnR1&& spawn_r1
                         RunR1&& run_r1, AbortAux&& abort_aux, AbortLink&& abort_link, DrainBoth&& drain_both,
                         std::string& e) {
     TpChunkBarrier barrier;
+    // Running the auxiliary abort when a coordinated stop fires ensures a rank that already launched work waiting on
+    // the peer (e.g. a host gather for the next chunk) cannot deadlock waiting for a peer that has stopped.
     auto sync_stop = [&barrier, &stop_fn, &abort_aux] {
         const bool stop = barrier.check(stop_fn);
         if (stop) abort_aux();
@@ -92,6 +94,8 @@ bool run_tp_prompt_pair(const std::function<bool()>& stop_fn, SpawnR1&& spawn_r1
         }
         return false;
     }
+    // Any non-coordinated exit (including a real error on one rank while the other returned "cancelled") aborts the
+    // link and surfaces the real error rather than masking it as a clean cancel.
     abort_link(0);
     abort_link(1);
     if (ok0 || (e == "cancelled" && !ok1 && !e1.empty() && e1 != "cancelled"))

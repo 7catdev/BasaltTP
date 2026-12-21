@@ -1,21 +1,18 @@
 #pragma once
 // include/basalt/models/qwen4exp/kernels/tp_allreduce.hpp - Qwen4 TP=2 kernel declarations.
 //
-// Model-agnostic TP=2 sync, all-reduce, sliced prompt all-reduce, and distributed LM-head primitives live in
-// include/basalt/kernels/tp_allreduce.hpp; this header re-exports them and adds the Qwen4-specific fused MoE
-// combine+AR, int8 bit-plane row gather, and DFlash2 top-k merge kernels.
+// The model-agnostic TP=2 sync, all-reduce, sliced prompt all-reduce and distributed LM-head primitives live in
+// include/basalt/kernels/tp_allreduce.hpp; this header re-exports them and adds the Qwen4-specific int8 bit-plane
+// head row gather and DFlash 2 top-k push/merge kernels.
 #include "basalt/kernels/tp_allreduce.hpp"
 
 namespace basalt::kernels {
 
-/// Fused decode MoE combine + 2-GPU FP32 All-Reduce: computes each rank's weighted routed-expert sum plus optional
-/// `shared` in native_moe_combine_multi's exact FP32 arithmetic order, pushes float4s directly to the peer inbox, and
-/// sums `rank0 + rank1` into `out` (eliminating the intermediate `out` round-trip and launch).
-void tp_moe_combine_allreduce_f32(const float* parts, const float* weights, const float* shared, float* out,
-                                  int64_t n_embd, int64_t k, int n_tok, const TpSync& sync, void* stream);
+/// Maximum verify window width on Qwen4's distributed head top-k path (bounded by the shared head inbox).
+inline constexpr int kQwenHeadKeepMaxT = 16;
+static_assert(kQwenHeadKeepMaxT <= TpSync::kHeadMaxT, "Qwen4 head keep width exceeds shared head inbox");
 
-/// One-time P2P gather of `n_rows` listed int8 bit-plane head rows (`row_ids[0..n_rows)`) into contiguous
-/// `dst_planes`/`dst_scales`.
+/// One-time P2P gather of `n_rows` listed int8 bit-plane head rows (`row_ids[0..n_rows)`) into contiguous `dst_planes`/`dst_scales`.
 void tp_gather_i8_rows(const uint8_t* src_planes, const float* src_scales, const int32_t* row_ids,
                        int n_rows, int hidden, uint8_t* dst_planes, float* dst_scales, void* stream);
 

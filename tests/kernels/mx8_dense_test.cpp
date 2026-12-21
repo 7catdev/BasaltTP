@@ -1,12 +1,13 @@
 // tests/kernels/mx8_dense_test.cpp - prefill::mxfp8::dense (TMA 192-token 12-warp MXFP8 dense GEMM)
-// against moe_mxfp8::run n = 1 on all Mistral 5 Nano TP=2 dense shapes plus multi-output and edge cases:
-//   - dense_fits contract including K=768 refusal for (3072, 768) and all other 7 TP=2 shapes accepted;
+// against moe_mxfp8::run n = 1 on representative dense shapes (including multi-output, fused relu2, and paired):
+//   - dense_fits contract including K=768 refusal for (3072, 768) and all fitting shapes accepted;
 //   - bitwise equality (FP32 and host-RNE BF16, wide 16B & pairwise N+2 pitches) at M = 1857, 2048, 14856, 16384
 //     and ragged M = 1, 13;
 //   - row invariance (M=1857 and shifted slice starting at token 100 vs M=16384);
 //   - NaN/inf activation isolation (bitwise equal vs moe_mxfp8 n=1, clean rows untouched);
 //   - sampled rows vs FP64 CPU reference on the quantized MXFP8 planes;
-//   - compact microbench timing comparison (moe_mxfp8 n=1 vs TMA mx8_dense) printed directly (full sweep with --bench).
+//   - fused dense_relu2_mxfp8 and 3D+2D TMA dense_paired parity against moe_mxfp8::run (and unpaired dense when K%512==0);
+//   - compact microbench timing comparison printed directly (full sweep with --bench).
 // Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
@@ -28,6 +29,8 @@
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
+inline size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "mx8_dense_test: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
@@ -41,16 +44,16 @@ struct Shape {
     std::vector<int64_t> N;
 };
 
-// All fitting Mistral 5 Nano TP=2 dense shapes ((3072, 768) is explicitly tested in fits_cases() as refused)
+// Fitting dense shapes ((3072, 768) is explicitly tested in fits_cases() as refused)
 // plus a 5-output (kDenseMaxOut) multi-output fusion case.
 const std::vector<Shape> kShapes = {
-    {"tp2 gdp in", 3072, {9216}},
-    {"tp2 qkv", 3072, {2560}},
-    {"tp2 out", 2048, {3072}},
-    {"tp2 ffn up", 3072, {6144}},
-    {"tp2 down", 6144, {3072}},
-    {"tp2 idx q", 3072, {512}},
-    {"tp2 K512", 512, {3072}},
+    {"gdp in", 3072, {9216}},
+    {"qkv", 3072, {2560}},
+    {"out", 2048, {3072}},
+    {"ffn up", 3072, {6144}},
+    {"down", 6144, {3072}},
+    {"idx q", 3072, {512}},
+    {"K512", 512, {3072}},
     {"5 outputs", 2048, {2048, 512, 512, 1024, 256}},
 };
 
@@ -170,7 +173,7 @@ bool reference_fp64(const Shape& s, const std::vector<std::vector<uint8_t>>& hw,
     for (int64_t i = 0; i < 32; ++i) toks.push_back(i * (T - 1) / 31);
     std::vector<uint8_t> act(mx::act_bytes(T, K));
     ck(cudaMemcpy(act.data(), b.act, act.size(), cudaMemcpyDeviceToHost), "act");
-    const size_t soff = mx::scale_off(T, K);
+    const size_t soff = scale_off(T, K);
     std::vector<double> xq((size_t) toks.size() * K);
     for (size_t i = 0; i < toks.size(); ++i)
         for (int64_t k = 0; k < K; ++k) {
@@ -215,14 +218,14 @@ int fits_cases() {
         const char* what;
         bool got, want;
     } cs[] = {
-        {"tp2 (9216,3072)", one(3072, 9216, w, y, 9216), true},
-        {"tp2 (3072,768) K%512!=0", one(768, 3072, w, y, 3072), false},
-        {"tp2 (2560,3072)", one(3072, 2560, w, y, 2560), true},
-        {"tp2 (3072,2048)", one(2048, 3072, w, y, 3072), true},
-        {"tp2 (6144,3072)", one(3072, 6144, w, y, 6144), true},
-        {"tp2 (3072,6144)", one(6144, 3072, w, y, 3072), true},
-        {"tp2 (512,3072)", one(3072, 512, w, y, 512), true},
-        {"tp2 (3072,512)", one(512, 3072, w, y, 3072), true},
+        {"(9216,3072)", one(3072, 9216, w, y, 9216), true},
+        {"(3072,768) K%512!=0", one(768, 3072, w, y, 3072), false},
+        {"(2560,3072)", one(3072, 2560, w, y, 2560), true},
+        {"(3072,2048)", one(2048, 3072, w, y, 3072), true},
+        {"(6144,3072)", one(3072, 6144, w, y, 6144), true},
+        {"(3072,6144)", one(6144, 3072, w, y, 3072), true},
+        {"(512,3072)", one(3072, 512, w, y, 512), true},
+        {"(3072,512)", one(512, 3072, w, y, 3072), true},
         {"K 640 (not mult 512)", one(640, 2048, w, y, 2048), false},
         {"N 200 (not mult 128)", one(2048, 200, w, y, 200), false},
         {"w 8 bytes off 16", one(2048, 2048, w + 8, y, 2048), false},
@@ -430,8 +433,8 @@ int run(bool bench_full) {
         cudaFree(b.bounds);
     }
     if (g_new > 0.0)
-        std::printf("\nTotal TP=2 BF16 dense time: moe n=1 %.1f us -> TMA %.1f us (%.2fx speedup)\n", g_old, g_new,
-                    g_old / g_new);
+        std::printf("\nTotal single-output BF16 dense time: moe n=1 %.1f us -> TMA %.1f us (%.2fx speedup)\n", g_old,
+                    g_new, g_old / g_new);
     return fails;
 }
 
@@ -505,7 +508,7 @@ int run_relu2_tests(bool bench_full) {
         };
         auto check_eq = [&](const char* tag, int64_t T) {
             const size_t nbytes = mx::act_bytes(T, s.N);
-            const size_t soff = mx::scale_off(T, s.N);
+            const size_t soff = scale_off(T, s.N);
             const size_t sbytes = (size_t) T * (s.N / 32);
             std::vector<uint8_t> hr(nbytes), hg(nbytes);
             ck(cudaMemcpy(hr.data(), d_ref, nbytes, cudaMemcpyDeviceToHost), "r2 d2h ref");
@@ -545,7 +548,6 @@ int run_relu2_tests(bool bench_full) {
                 if (t < 32) fill = 0;                          // zero
                 else if (t < 96) fill = (t & 1) ? h_neg : h_pos;  // neg/pos alternating
                 else if (t < 160) fill = h_big;                // huge -> saturates tanh
-                else fill = hx[(size_t) t * s.K];
                 for (int64_t k = 0; k < s.K; ++k) he[(size_t) t * s.K + k] = (t >= 160) ? hx[(size_t) t * s.K + k] : fill;
             }
             he[(size_t) 160 * s.K + 7] = h_nan;
@@ -640,16 +642,16 @@ int run_paired_tests(bool bench_full) {
         int64_t N, K;
     };
     const std::vector<PShape> shapes = {
-        {"tp2 sh_down", 3072, 2048},
-        {"tp2 mlp.dn", 3072, 6144},
-        {"1gpu sh_dn", 3072, 4096},
-        {"tp2 K768", 3072, 768},
+        {"sh_down", 3072, 2048},
+        {"mlp.dn", 3072, 6144},
+        {"sh_dn full", 3072, 4096},
+        {"K768", 3072, 768},
     };
     const std::vector<int64_t> parity_m = {1, 17, 192, 1857};
     const std::vector<int64_t> bench_m = bench_full ? std::vector<int64_t>{2048, 14856, 16384}
                                                     : std::vector<int64_t>{2048, 14856};
     const int64_t max_m = 16384;
-    std::printf("\n| paired shape |   N  |   K  |   M   | moe_pairs us | TMA_pairs us | speedup |\n"
+    std::printf("\n| paired shape |   N  |   K  |   M   | moe_n1 us    | TMA_pairs us | speedup |\n"
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for (const PShape& s : shapes) {
         const size_t wbytes = (size_t) s.N * (size_t) (s.K / 128) * 132;
@@ -674,13 +676,12 @@ int run_paired_tests(bool bench_full) {
         ck(cudaMemcpy(dwp, hwp.data(), wbytes, cudaMemcpyHostToDevice), "p h2d wp");
         ck(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "p h2d x");
 
-        auto run_moe_pairs = [&](int64_t T) {
+        auto run_moe_ref = [&](int64_t T) {
             mx::Product pr;
-            pr.base = dwp;
+            pr.base = dw;
             pr.w_rows = s.N;
             pr.w_cols = s.K;
             pr.n = 1;
-            pr.pairs = true;
             pr.act = d_act;
             pr.act_rows = T;
             pr.bounds = d_bounds;
@@ -698,7 +699,7 @@ int run_paired_tests(bool bench_full) {
                 mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr);
                 ck(cudaMemset(y_ref, 0xA5, (size_t) T * (size_t) s.N * 4), "p clr0");
                 ck(cudaMemset(y_got, 0x5A, (size_t) T * (size_t) s.N * 4), "p clr1");
-                run_moe_pairs(T);
+                run_moe_ref(T);
                 const mx::DenseOut out{dwp, s.N, y_got, s.N};
                 mx::dense_paired(out, s.K, d_act, T, false, nullptr);
                 ck(cudaDeviceSynchronize(), "p sync");
@@ -708,7 +709,7 @@ int run_paired_tests(bool bench_full) {
                 int64_t bad = 0;
                 for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
                 fails += bad != 0;
-                std::printf("paired %-11s T=%5lld FP32 vs moe_pairs: %lld/%zu diff %s\n", s.name, (long long) T,
+                std::printf("paired %-11s T=%5lld FP32 vs moe_n1:   %lld/%zu diff %s\n", s.name, (long long) T,
                             (long long) bad, a.size(), bad == 0 ? "OK" : "FAIL");
                 // Also verify bit-exact equality against unpaired dense() when K % 512 == 0.
                 if (s.K % 512 == 0 && T == 1857) {
@@ -719,7 +720,7 @@ int run_paired_tests(bool bench_full) {
                     int64_t ubad = 0;
                     for (size_t i = 0; i < a.size(); ++i) ubad += a[i] != b[i];
                     fails += ubad != 0;
-                    std::printf("paired %-11s T=%5lld FP32 vs unpaired:  %lld/%zu diff %s\n", s.name, (long long) T,
+                    std::printf("paired %-11s T=%5lld FP32 vs unpaired: %lld/%zu diff %s\n", s.name, (long long) T,
                                 (long long) ubad, a.size(), ubad == 0 ? "OK" : "FAIL");
                 }
             }
@@ -743,7 +744,7 @@ int run_paired_tests(bool bench_full) {
                 ck(cudaEventElapsedTime(&ms, e0, e1), "pel");
                 return 1000.0 * ms / reps;
             };
-            const double us_old = time_us([&] { run_moe_pairs(T); });
+            const double us_old = time_us([&] { run_moe_ref(T); });
             const mx::DenseOut out{dwp, s.N, y_got, s.N};
             const double us_new = time_us([&] { mx::dense_paired(out, s.K, d_act, T, false, nullptr); });
             std::printf("| %-12s | %4lld | %4lld | %5lld | %12.1f | %12.1f | %6.2fx |\n", s.name, (long long) s.N,

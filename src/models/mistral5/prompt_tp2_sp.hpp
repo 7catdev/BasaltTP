@@ -47,6 +47,9 @@ inline void sp_init_peer_ab(const Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1
         });
 }
 
+// Where the UE8M0 scales start in MXFP8 activation planes of rows x cols (after the E4M3 codes, 16-byte aligned).
+inline size_t mx8_scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
+
 inline size_t sp_plane_off(const bk::TpSpPlan& pl, int s) {
     size_t o = 0;
     for (int i = 0; i < s; ++i) o += align256(mx::act_bytes(pl.nr[i], pl.row_elems));
@@ -56,7 +59,7 @@ inline size_t sp_plane_off(const bk::TpSpPlan& pl, int s) {
 inline int sp_slice_of(const bk::TpSpPlan& pl, int r0) {
     for (int s = 0; s < pl.slices; ++s)
         if (pl.r0[s] == r0) return s;
-    throw std::runtime_error("mistral5 TP=2 SP: produce rows off the plan");
+    throw std::runtime_error("mistral5 tensor-mode SP: produce rows off the plan");
 }
 
 /// What the step on a rank's own rows emits: the next block's attention (and router) inputs, or one read into an MXFP8
@@ -126,23 +129,23 @@ inline int sp_reads(SpCtx& c, const SpNext& nx, int s, PfStreamRead (&rd)[2]) {
     const int64_t E = c.m.local_geo().n_embd, r0 = c.plan.r0[s];
     if (nx.skip) return 0;
     if (nx.final) {
-        rd[0] = {{c.m.readout(c.rank), c.m.output_norm(c.rank), w.hn + r0 * E, nullptr, nullptr}, nullptr};
+        rd[0] = {{c.m.readout(c.rank), c.m.output_norm(c.rank), w.hn + r0 * E, nullptr, nullptr, nullptr}, nullptr};
         return 1;
     }
     void* pl = sp_plane(c.p, c.cur ^ 1, c.plan, s);
     if (!nx.nb) {
-        rd[0] = {{nx.logit, nx.norm, nullptr, nullptr, nullptr}, pl};
+        rd[0] = {{nx.logit, nx.norm, nullptr, nullptr, nullptr, nullptr}, pl};
         return 1;
     }
     const BlockWeights& nb = *nx.nb;
     const bool sdsa = nb.b.kind == Kind::Sdsa;
     // 1-slice scratch (w.xr/w.xa/p.xb/p.xb_slice): consumed immediately by sp_post on the same slice before the next.
-    const PfStreamRead at{{nb.attn.read, nb.attn_norm, sdsa ? w.xa : nullptr, nullptr, c.p.xb_slice}, pl};
+    const PfStreamRead at{{nb.attn.read, nb.attn_norm, sdsa ? w.xa : nullptr, nullptr, nullptr, c.p.xb_slice}, pl};
     if (nb.moe.layer < 0) {
         rd[0] = at;
         return 1;
     }
-    rd[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, c.p.xb}, nullptr};
+    rd[0] = {{nb.moe.read, nb.moe.norm, w.xr, nullptr, nullptr, c.p.xb}, nullptr};
     rd[1] = at;
     return 2;
 }
@@ -178,8 +181,8 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
-        if (g.idx_heads > 4) throw std::runtime_error("mistral5 TP=2 SP: idx_heads > 4");
-        if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 TP=2 SP: idx_q rows");
+        if (g.idx_heads > 4) throw std::runtime_error("mistral5 tensor-mode SP: idx_heads > 4");
+        if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 tensor-mode SP: idx_q rows");
         bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
         mx8_pf(p, sw.idx_q, w.xln, sn, p.sp_iq, st);
@@ -200,9 +203,9 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         mx::quantize_tokens(w.lat + r0 * LT, sn, LT, LT, scr, st);
         uint8_t* xl = static_cast<uint8_t*>(p.xq_lat);
         uint8_t* xl_q = static_cast<uint8_t*>(q.xq_lat);
-        const size_t c_off = (size_t) r0 * LT, s_off = mx::scale_off(nr, LT) + (size_t) r0 * (LT / 32);
+        const size_t c_off = (size_t) r0 * LT, s_off = mx8_scale_off(nr, LT) + (size_t) r0 * (LT / 32);
         cudaMemcpyAsync(xl + c_off, scr, (size_t) sn * LT, cudaMemcpyDeviceToDevice, st);
-        cudaMemcpyAsync(xl + s_off, scr + mx::scale_off(sn, LT), (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice,
+        cudaMemcpyAsync(xl + s_off, scr + mx8_scale_off(sn, LT), (size_t) sn * (LT / 32), cudaMemcpyDeviceToDevice,
                         st);
         add(xl_q + c_off, xl + c_off, (size_t) sn * LT);
         add(xl_q + s_off, xl + s_off, (size_t) sn * (LT / 32));
@@ -426,7 +429,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             mx8_pf_act(p, b.gdp.out, p.xq, sn, w.upd + (size_t) r0 * E, st);
         };
         if (defer_gdp_moe) {
-            // #3388: routed experts on p.moe_st beside gdp_scan_tc_tp2; w.proj holds xq_h (conv is done, gate is in w.routed)
+            // Routed experts on p.moe_st beside gdp_scan_tc_tp2; w.proj holds xq_h (conv is done, gate is in w.routed)
             // and W_down scatters directly into w.lat, freeing ~500 MiB/card vs dead_pool aliases.
             cudaEventRecord(p.fork_ev, st);
             cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);

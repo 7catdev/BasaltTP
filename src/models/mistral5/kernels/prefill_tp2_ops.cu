@@ -64,14 +64,10 @@ __device__ __forceinline__ float4 q8x4_to_f32x4(uint32_t packed, float scale) {
 
 // ---- SM-balanced gdp_scan_prompt_tp2 --------------------------------------------------------------------------------
 // Hybrid-producer, batch-staged DeltaProduct prompt scan for TP=2 prefill (sm_120).
-// On RTX 5070 Ti (70 SMs, 4 SMSPs/SM):
-// - Baseline 6-TMA producer (lane 0 issuing 6 cp.async.bulk/row) hits a per-SM TMA serialization wall (~3.07 ms at
-//   rows=14856, heads=12, n=3, independent of warp count).
-// - Splitting the producer warp (lane 0: TMA q, lane 1: TMA k, lanes 2..1+RVA: cp.async.cg rec+v) drops TMA ops from
-//   6 -> 2/row and cuts producer-only time 3.07 ms -> 1.20 ms (2.56x), fully hidden behind consumer compute.
-// - Batching BatchRows=16 rows per mbarrier (Stages=2 double-buffered, 72 KiB SMEM for N=3) cuts mbarrier traffic 16x,
-//   and __launch_bounds__(..., 1) + #pragma unroll 8 lets ptxas software-pipeline SMEM loads across rows (0 spills,
-//   215 regs): 3.48 ms -> 2.11 ms (1.65x, +44 ms/32L), bit-exact (0.0e+00) for LanesRow=8.
+// Splitting the producer warp (lane 0: TMA q, lane 1: TMA k, lanes 2..1+RVA: cp.async.cg rec+v) drops TMA ops from
+// 6 -> 2/row so producer latency stays hidden behind consumer compute. Batching BatchRows=16 rows per mbarrier
+// (Stages=2 double-buffered) cuts mbarrier traffic 16x, and __launch_bounds__(..., 1) + #pragma unroll 8 lets ptxas
+// software-pipeline SMEM loads across rows. Bit-exact against gdp_scan_prompt for LanesRow=8.
 // Supports BlkWarps = 1, 2, 4 (LanesRow=8, RowsWarp=4) and BlkWarps = 8 (LanesRow=16, RowsWarp=2, BlkRows=16).
 constexpr int kScanStages = 2;
 constexpr int kScanBatchRows = 16;
@@ -489,10 +485,10 @@ void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
                          ((reinterpret_cast<uintptr_t>(conv) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(ab) & 15) == 0);
     if (!aligned) {
-        gdp_scan_prompt(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
+        gdp_scan_prompt(conv, s.conv_cols(), ab, ld_ab, state, state_out, rows, s, out, stream);
         return;
     }
-    // At most one CTA an SM with one consumer warp an SMSP: two warps a block when the heads' blocks fit 70 SMs.
+    // One CTA per SM with one consumer warp per sub-partition: two warps per block when the blocks fit a single wave.
     const cudaStream_t st = (cudaStream_t) stream;
     if (s.heads * (kGdpV / 8) <= 70) launch_gdp_scan_tp2<2, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
     else launch_gdp_scan_tp2<4, 8>(conv, ab, ld_ab, state, state_out, rows, s, out, st);
@@ -543,8 +539,7 @@ namespace {
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 // ---- Fused gdp_conv_prep_gram_prompt (TAPS == 4, N == 3) ------------------------------------------------------------
-// On sm_120 (RTX 5070 Ti, 70 SMs, 48 MiB L2), 4 rows/CTA + float4 V CTAs keeps consecutive row-groups hot in L2 so
-// halo rows hit L2 while GDDR7 streams in-order at ~860 GB/s (99.5% of raw cudaMemcpy D2D, vs 1.254->1.188 ms).
+// 4 rows/CTA + float4 V CTAs keeps consecutive row-groups hot in L2 so halo rows reuse cached inputs while streaming.
 constexpr int kConvGramRows = 4;
 
 template <bool Aligned>
@@ -899,7 +894,7 @@ void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, co
     if (rows <= 0 || s.heads <= 0) return;
     if (s.conv != 4 || s.n != 3 || ld_ab < (int64_t) s.heads * (1 + s.n + s.rec_n())) {
         gdp_conv_prep(proj, ld, w, state, rows, s, out, in_copy, ab, ld_ab, a_log, dt_bias, stream);
-        gdp_gram(out, ab, ld_ab, rows, s, stream);
+        gdp_gram(out, s.conv_cols(), ab, ld_ab, rows, s, stream);
         return;
     }
     const int cols = s.conv_cols();
