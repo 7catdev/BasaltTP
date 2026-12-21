@@ -282,6 +282,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // Cap PCIe miss share so H2D DMA does not starve the CPU pool on dual-channel DDR5 (measured 0.35 optimal:
+    // CPU pool 45.2 -> 50.1 GB/s, tg struct 184 -> 189 t/s, whereas 0.70 collapses CPU pool to 41.2 GB/s).
+    s.bus_share_max = 0.35f;
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);

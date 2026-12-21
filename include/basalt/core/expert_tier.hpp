@@ -127,6 +127,9 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Upper cap on adaptive PCIe bus miss share (defaults to core::policy::kBusShareMax = 0.95f).
+    /// On dual-channel DDR5 systems where CPU pool and PCIe DMA contend for the same IMC, capping avoids starving CPU.
+    float bus_share_max = core::policy::kBusShareMax;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
