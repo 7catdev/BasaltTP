@@ -102,7 +102,7 @@ void test_moe_plan_q8(cudaStream_t st) {
         const int pairs = rows * kTop;
         const size_t qbytes = (size_t) rows * (kLat / 32) * 36;
         std::vector<int32_t> ids(pairs);
-        for (int i = 0; i < pairs; ++i) ids[i] = (i == pairs - 1 && rows == 7) ? -1 : (int32_t) g.below(rows <= 4 ? 20 : kExp);
+        for (int i = 0; i < pairs; ++i) ids[i] = (int32_t) g.below(rows <= 4 ? 20 : kExp);
         std::vector<float> lat((size_t) rows * kLat);
         for (float& v : lat) v = g.uni(-4.f, 4.f);
         DBuf<int32_t> d_ids(0, pairs);
@@ -138,6 +138,46 @@ void test_moe_plan_q8(cudaStream_t st) {
                    "moe_plan_q8 rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d",
                    rows, all_off, qd, hng0, hng1, pd, sd, dd, td);
         }
+    }
+    // Invalid IDs (-1) alongside resident expert 0 in both narrow (rows=4) and wide (rows=7) kernels: checked
+    // against a safe CPU reference without invoking bk::moe_plan on negative indices.
+    auto tab0 = tab;
+    tab0[0] = 0x10000000ULL;
+    d_tab.up(tab0);
+    for (int rows : {4, 7}) {
+        const int pairs = rows * kTop;
+        std::vector<int32_t> ids(pairs, 0);
+        for (int i = 0; i < pairs; ++i) ids[i] = (i % 7 == 0) ? -1 : (i % 5 == 0 ? 0 : (int32_t) g.below(32));
+        DBuf<int32_t> d_ids(0, pairs), st1(0, pairs + 2), ng1(0, 1), dst1(0, pairs), tok1(0, pairs);
+        DBuf<float> d_lat(0, (size_t) rows * kLat);
+        DBuf<uint8_t> q1(0, (size_t) rows * (kLat / 32) * 36);
+        DBuf<unsigned long long> ptr1(0, pairs);
+        d_ids.up(ids);
+        d_lat.up(std::vector<float>((size_t) rows * kLat, 0.f));
+        CK(cudaSetDevice(0));
+        m5::moe_plan_q8(d_ids.p, rows, d_tab.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<std::vector<int>> by_exp(kExp);
+        for (int i = 0; i < pairs; ++i)
+            if (ids[i] >= 0 && ids[i] < kExp && tab0[(size_t) ids[i]] != 0) by_exp[(size_t) ids[i]].push_back(i);
+        std::vector<unsigned long long> exp_ptr;
+        std::vector<int32_t> exp_st, exp_dst, exp_tok;
+        for (int e = 0; e < kExp; ++e) {
+            if (by_exp[(size_t) e].empty()) continue;
+            exp_ptr.push_back(tab0[(size_t) e]);
+            exp_st.push_back((int32_t) exp_dst.size());
+            for (int idx : by_exp[(size_t) e]) { exp_dst.push_back(idx); exp_tok.push_back(idx / kTop); }
+        }
+        exp_st.push_back((int32_t) exp_dst.size());
+        exp_st.push_back((int32_t) exp_dst.size());
+        const int hng = ng1.down()[0];
+        const auto hptr = ptr1.down();
+        const auto hst = st1.down(), hdst = dst1.down(), htok = tok1.down();
+        int bad = hng != (int) exp_ptr.size();
+        for (size_t i = 0; !bad && i < exp_ptr.size(); ++i) bad += hptr[i] != exp_ptr[i];
+        for (size_t i = 0; !bad && i < exp_st.size(); ++i) bad += hst[i] != exp_st[i];
+        for (size_t i = 0; !bad && i < exp_dst.size(); ++i) bad += hdst[i] != exp_dst[i] || htok[i] != exp_tok[i];
+        expect(bad == 0, "moe_plan_q8 invalid-id rows=%d: bad=%d ng=%d/%zu", rows, bad, hng, exp_ptr.size());
     }
 }
 

@@ -34,7 +34,6 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
-struct ConversationPrefix;
 struct ConversationKvReuse;
 class ConversationSegmentPool;
 struct ConversationKvSource;
@@ -161,23 +160,11 @@ struct PrefillImageSpan {
     ImageGrid grid{};
 };
 
-/// An intermediate state on a solo text read. Positions are exclusive.
-/// Three optional preceding states can be captured in order in the same read.
-/// The model may leave the view empty. A complete view is valid only after the
-/// full request succeeds and until the next operation on this session.
-struct PrefillCheckpoint {
-    int64_t pos;
-    core::RunningState& view;
-    PrefillCheckpoint* earlier = nullptr;   ///< optional preceding point, one level only
-    PrefillCheckpoint* nearby = nullptr;    ///< optional point strictly between earlier and pos
-    PrefillCheckpoint* interior = nullptr;  ///< optional position strictly before earlier
-};
-
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
-    /// Positions between these tokens and the read's stop, -1 unknown. Outside an explicit complete view, state is saved only there: a model
+    /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
     std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
@@ -195,9 +182,6 @@ struct PrefillRequest {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
-    PrefillCheckpoint* checkpoint = nullptr;
-    bool adaptive_copies = false;        ///< a solo text prompt may continue pending decode transfers
-    bool resumed_text = false;           ///< a plain solo suffix of a complete cached text prefix
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -206,10 +190,6 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// Allow extra splits of repeated text documents in a single-session prompt cache.
-    virtual bool document_checkpoints() const { return false; }
-    /// Can this solo text read offer a checkpoint inside the staged pass?
-    virtual bool prefill_checkpoint(int64_t, int64_t) const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
@@ -420,15 +400,6 @@ public:
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
     }
-    /// Only for an untiered, single-slot branch. The session may share a
-    /// resident prefix if it saves the affected bytes before any overwrite.
-    virtual Result save_branch_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
-                                     core::ConversationSegmentPool* pool, int64_t, bool) {
-        return save_park_cells(kv, positions, pool);
-    }
-    /// Already accounted full segments that can pass directly between
-    /// two consecutive images, over and above the optional warm reserve.
-    virtual size_t replaceable_segments(int64_t) const { return 0; }
     virtual bool reuses_restored_cells() const { return false; }
     /// Reuse only buffers physically restored into this session, bounded by the first subsequent rewrite.
     virtual Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
@@ -473,6 +444,10 @@ public:
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
     /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
     virtual double off_card_expert_share() const { return 0.0; }
+    /// Maximum window width for wide copied-draft forecasts (defaults to 16 when over 25% of experts sit off-card, else 32).
+    virtual int wide_verify_cap() const {
+        return off_card_expert_share() > 0.25 ? std::min(16, max_window()) : std::min(32, max_window());
+    }
     /// The VRAM the session's KV cache maps now on each card it uses (CUDA ordinal, bytes); empty when the session does
     /// not say.
     struct CardKv { int device = 0; uint64_t bytes = 0; };

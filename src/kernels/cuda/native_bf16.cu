@@ -495,10 +495,10 @@ int sm_count() {
     return sms[dev];
 }
 
-// bf16_f32_mmvf_xs_kernel for n_in 384 or 3072 and a window of up to 16 tokens (false: another shape, or x/w not
-// aligned for its pair loads).  Tile width NT and rows a block R as measured on sm_120 (70 SMs, weights cold): one
-// token a row a block; few rows (<= sm_count): two-token tiles of four rows, more blocks for the same x; then wider
-// tiles as the rows grow, and nine tokens as one tile where a second tile would read the weights again.
+// bf16_f32_mmvf_xs_kernel for n_in 384, 768 or 3072 and a window of up to 32 tokens (false: another shape, or x/w not
+// aligned for its pair loads). Tile width NT and rows a block R: one token a row a block; few rows (<= sm_count):
+// two-token tiles of four rows, more blocks for the same x; then wider tiles as the rows grow, and nine tokens as one
+// tile where a second tile would read the weights again.
 bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int n0, const uint16_t* w1,
              float* y1, int64_t ldy1, int n1, int64_t n_in, int n_tok, cudaStream_t st) {
     if ((n_in != 384 && n_in != 768 && n_in != 3072) || n_tok < 1 || n_tok > 32 || (ldx & 1) != 0 || !x || !w0 || !y0 ||

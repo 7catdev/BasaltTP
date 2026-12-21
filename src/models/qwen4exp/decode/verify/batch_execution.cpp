@@ -465,7 +465,8 @@ bool Verifier::commit_slots_end(std::string& err) {
 
 int Verifier::batch_head_keep(int S) const {
     using namespace basalt::kernels;
-    if (S <= 0 || last_cap_ > TpSync::kHeadMaxT) return 0;
+    constexpr int kQwenHeadKeepMaxT = 16;
+    if (S <= 0 || last_cap_ > kQwenHeadKeepMaxT) return 0;
     bool all_greedy = true;
     bool any_greedy = false;
     int max_k = 1;

@@ -190,13 +190,13 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     return p;
 }
 
-// One-window hysteresis on a timed three-draft chain (windows of at most four rows: --spec 4). Tiny rate differences
-// are below the noise of recent measurements, so the last measured width wins within 1.5%. The same factor applies to
-// the early-stop bound (may_verify); lookup comparisons and reported timing estimates stay unbiased. The chain's own
-// bound (`most`), not max_t_, gates it: a session may verify wider windows (copied drafts) than its drafter makes.
+// One-window hysteresis on any timed three-draft chain (most == 4, including --spec 4 when max_t_ is wider for copied
+// drafts): tiny rate differences fall below measurement noise, so the last measured width keeps a small tie-break edge.
+// The same factor applies to the early-stop bound (may_verify); lookup comparisons and timing estimates stay unbiased.
 double DraftPolicy::neural_rate(int t, double expected, int most) const {
+    constexpr double kHysteresisFactor = 1.015;
     const double rate = expected / cost_ms(t);
-    return wide_verify_ && timed_ && most == 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
+    return wide_verify_ && timed_ && most == 4 && round_ >= 8 && seen_[t] == round_ ? rate * kHysteresisFactor : rate;
 }
 
 int DraftPolicy::window(const float* chance, int n) const {

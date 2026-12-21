@@ -336,7 +336,7 @@ public:
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                       std::vector<ImgKey> imgs, ConvCheckpoint& c, const basalt::core::RunningState* ready = nullptr);
+                       std::vector<ImgKey> imgs, ConvCheckpoint& c);
     /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
     /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
     /// failing the request, and the conversation is read again when it returns.
@@ -499,6 +499,9 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
+        int32_t forecast[basalt::spec::DraftPolicy::kMaxT] = {};
+        int n_forecast = 0;
+        int64_t forecast_pos = -1;
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE

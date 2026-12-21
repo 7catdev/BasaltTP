@@ -60,7 +60,9 @@ struct FixtureResult {
 struct ParityStats {
     double max_abs = 0.0;
     double cosine = 0.0;
+    double kl_div = 0.0;
     int top1_match = 0;
+    int top8_overlap = 0;
     int tok_matches = 0;
     int tok_total = 0;
     int nan_count = 0;
@@ -85,6 +87,37 @@ ParityStats compare_fixture(const FixtureResult& ref, const FixtureResult& got) 
     }
     st.cosine = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
     st.top1_match = (r_arg == g_arg) ? 1 : 0;
+    if (n > 0 && st.nan_count == 0) {
+        double zr = 0.0, zg = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            zr += std::exp((double) ref.logits0[i] - (double) r_max);
+            zg += std::exp((double) got.logits0[i] - (double) g_max);
+        }
+        const double lzr = std::log(zr), lzg = std::log(zg);
+        double kl = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double lpr = (double) ref.logits0[i] - (double) r_max - lzr;
+            const double lpg = (double) got.logits0[i] - (double) g_max - lzg;
+            const double pr = std::exp(lpr);
+            if (pr > 0.0) kl += pr * (lpr - lpg);
+        }
+        st.kl_div = std::max(0.0, kl);
+        auto top8 = [&](const std::vector<float>& v) {
+            std::vector<std::pair<float, int>> t(8, {-1e30f, -1});
+            for (size_t i = 0; i < n; ++i) {
+                if (v[i] > t.back().first) {
+                    t.back() = {v[i], (int) i};
+                    for (int j = 7; j > 0 && t[(size_t) j].first > t[(size_t) (j - 1)].first; --j)
+                        std::swap(t[(size_t) j], t[(size_t) (j - 1)]);
+                }
+            }
+            return t;
+        };
+        const auto rt = top8(ref.logits0), gt = top8(got.logits0);
+        for (const auto& a : rt)
+            for (const auto& b : gt)
+                if (a.second >= 0 && a.second == b.second) { ++st.top8_overlap; break; }
+    }
     const size_t nt = std::min(ref.tokens.size(), got.tokens.size());
     st.tok_total = (int) nt;
     for (size_t i = 0; i < nt; ++i)
@@ -544,16 +577,19 @@ int main(int argc, char** argv) {
 
     // Across multi-token 512-expert top-10 prompts, K-split / fused-AR 1-ULP rounding and 1-GPU vs 2-GPU expert
     // residency differences can occasionally flip a boundary router slot or near-tied logit (Audit H8 & Phase 3 M4).
-    // Exact arithmetic parity is gated tightly on one-token (cos >= 0.9999, max_abs <= 0.25) and spec8 vs plain (100%
-    // exact); multi-token fixtures gate zero NaNs, strong cosine >= 0.985, and top-1 agreement on short prompts.
+    // Exact arithmetic parity is gated tightly on one-token (cos >= 0.9999, max_abs <= 0.25) and spec8/s32 vs plain
+    // (100% exact). Short prompts gate cosine >= 0.985 + top1 == 1; pp16384 gates distribution parity on logits0
+    // (top1, top8 overlap, KL(softmax_ref || softmax_tp)) so negative-tail logit noise cannot mask real regressions.
     const char* names[4] = {"conv", "struct", "prose", "pp16384"};
     for (int i = 0; i < 4; ++i) {
         const ParityStats s = compare_fixture(ref_res[(size_t) i], tp_frozen[(size_t) i]);
         const bool is_pp = (i == 3);
-        const bool pass = s.nan_count == 0 && s.cosine >= 0.985 && s.max_abs <= 3.75 &&
-                          (is_pp ? true : (s.top1_match == 1));
-        std::printf("  frozen %-7s: cosine=%.7f max_abs=%.5f top1=%d greedy=%d/%d -> %s\n",
-                    names[i], s.cosine, s.max_abs, s.top1_match, s.tok_matches, s.tok_total,
+        const bool pass = is_pp
+                              ? (s.nan_count == 0 && s.max_abs <= 3.75 && s.top1_match == 1 &&
+                                 s.top8_overlap >= 6 && s.kl_div <= 0.20)
+                              : (s.nan_count == 0 && s.cosine >= 0.985 && s.max_abs <= 3.75 && s.top1_match == 1);
+        std::printf("  frozen %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d greedy=%d/%d -> %s\n",
+                    names[i], s.cosine, s.kl_div, s.top8_overlap, s.max_abs, s.top1_match, s.tok_matches, s.tok_total,
                     pass ? "PASS" : "FAIL");
         if (!pass) {
             for (size_t t = 0; t < ref_res[(size_t) i].tokens.size(); ++t) {
@@ -608,8 +644,8 @@ int main(int argc, char** argv) {
         const double min_cos = is_pp ? 0.975 : 0.980;
         const bool pass = s.nan_count == 0 && s.cosine >= min_cos && s.max_abs <= 4.0 &&
                           (is_pp ? true : (s.top1_match == 1));
-        std::printf("  live   %-7s: cosine=%.7f max_abs=%.5f top1=%d greedy=%d/%d -> %s\n",
-                    names[i], s.cosine, s.max_abs, s.top1_match, s.tok_matches, s.tok_total,
+        std::printf("  live   %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d greedy=%d/%d -> %s\n",
+                    names[i], s.cosine, s.kl_div, s.top8_overlap, s.max_abs, s.top1_match, s.tok_matches, s.tok_total,
                     pass ? "PASS" : "FAIL");
         if (!pass) all_ok = false;
     }

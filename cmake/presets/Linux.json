@@ -10,7 +10,7 @@
     },
     {
       "name": "release-znver5-lto",
-      "displayName": "Release Zen 5 + LTO (opt-in, non-portable)",
+      "displayName": "Release Zen 5 + LTO (opt-in, non-portable; compiles all host TUs with -march=znver5, skips ISA isolation)",
       "inherits": "release",
       "binaryDir": "${sourceDir}/build-znver5-lto",
       "cacheVariables": {

@@ -440,8 +440,8 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
 }
 
 // Gateless MXFP4 up + capped ReLU^2 + q8_1 (+ optional col-major sparse act_mask) fused into one kernel:
-// 768 = 24 blocks split across two 16-lane half-warps in 3 passes of 8 blocks (100% lane utilization), using register
-// prmt.b32 unpack and preserving the exact original XOR-16 reduction order bit-for-bit.
+// 768 = 24 blocks split across two 16-lane half-warps in 3 passes of 8 blocks, using register prmt.b32 unpack and
+// preserving the original XOR-16 reduction order bit-for-bit.
 template<bool MASK>
 __global__ void __launch_bounds__(256, 4)
 native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,

@@ -54,14 +54,17 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
         return;
     }
     const int lane = t & 31, warp = t >> 5;
-    const int a_raw = lane < pairs ? ids[lane] : 0;
-    const int b_raw = lane + 32 < pairs ? ids[lane + 32] : 0;
-    const int a = (a_raw >= 0 && a_raw < 512) ? a_raw : 0;
-    const int b = (b_raw >= 0 && b_raw < 512) ? b_raw : 0;
+    const int a_raw = lane < pairs ? ids[lane] : -1;
+    const int b_raw = lane + 32 < pairs ? ids[lane + 32] : -1;
+    const bool a_ok = a_raw >= 0 && a_raw < 512;
+    const bool b_ok = b_raw >= 0 && b_raw < 512;
+    const int a = a_ok ? a_raw : 0;
+    const int b = b_ok ? b_raw : 0;
     const int raw = warp ? b_raw : a_raw;
     const int id = warp ? b : a;
     const unsigned long long blob = (t < pairs && raw >= 0 && raw < 512) ? tab[id] : 0;
-    unsigned lt0 = 0, lt1 = 0, eq0 = ~0u, eq1 = ~0u;
+    unsigned lt0 = 0, lt1 = 0;
+    unsigned eq0 = __ballot_sync(~0u, a_ok), eq1 = __ballot_sync(~0u, b_ok);
 #pragma unroll
     for (int bit = 256; bit; bit >>= 1) {
         const unsigned u = __ballot_sync(~0u, a & bit), v = __ballot_sync(~0u, b & bit);

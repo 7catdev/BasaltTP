@@ -95,7 +95,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
     }
     bool appended = false;
-    const int wide_cap = s.off_card_expert_share() > 0.25 ? std::min(16, s.max_window()) : std::min(32, s.max_window());
+    const int wide_cap = s.wide_verify_cap();
     const bool solo_plain = lone_round && bs.size() == 1 && !o.reproducible && sl.sfx && sl.imgs.empty() &&
                             sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && s.max_window() >= 16 &&
                             s.copy_drafts();
@@ -139,7 +139,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (!sl.n_dr && T < 8 && solo_plain && sl.produced >= 24 && verify_plain_ids(sl, sp)) {
         const int cap = (int) std::min<int64_t>({wide_cap, limit, own_limit > 0 ? own_limit : wide_cap,
                                                  slot_context(b) - sl.p, sl.max_new - sl.produced});
-        const int n = row_forecast(*this, sl, cap, sl.sbuf);
+        int n = 0;
+        if (sl.n_forecast > 0 && sl.forecast_pos == sl.p && cap > 1) {
+            n = std::min(sl.n_forecast, cap - 1);
+            std::copy_n(sl.forecast, n, sl.sbuf);
+        } else {
+            n = row_forecast(*this, sl, cap, sl.sbuf);
+        }
+        sl.n_forecast = 0;
         if (n) {
             w.win.resize(1);
             w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
@@ -149,6 +156,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             std::fill_n(w.chance, n, 0.0f);
             appended = true;
         }
+    } else {
+        sl.n_forecast = 0;
     }
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
@@ -370,14 +379,19 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.sfx_skip_k = k;
         }
     }
+    sl.n_forecast = 0;
     if (w.want > 0 && lone_round && bs.size() == 1 && !o.reproducible && sl.sfx && sl.produced >= 24 &&
         sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && s.max_window() >= 16 &&
         s.copy_drafts() && verify_plain_ids(sl, slot_sampling[(size_t) b])) {
-        const int wide_cap = s.off_card_expert_share() > 0.25 ? std::min(16, s.max_window()) : std::min(32, s.max_window());
+        const int wide_cap = s.wide_verify_cap();
         const int bound = s.window_limit(sl.p);
         const int cap = (int) std::min<int64_t>({wide_cap, bound > 0 ? bound : wide_cap, slot_context(b) - sl.p,
                                                  sl.max_new - sl.produced});
-        if (row_forecast(*this, sl, cap, sl.sbuf)) w.want = 0;
+        if (const int nf = row_forecast(*this, sl, cap, sl.forecast)) {
+            sl.n_forecast = nf;
+            sl.forecast_pos = sl.p;
+            w.want = 0;
+        }
     }
     w.drafting = false;
     return true;

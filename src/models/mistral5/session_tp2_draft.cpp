@@ -220,13 +220,12 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         if ((!cap0 && gr0.status() == cudaErrorMemoryAllocation) || (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {
             (void) cudaGetLastError();
             m_.tp_worker().run([&] { (void) cudaGetLastError(); r1_.ds.graphs.clear(); r1_.graphs.clear(); });
-            ds_.graphs.clear(); graphs_.clear(); gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
+            ds_.graphs.clear(); graphs_.clear(); graph_lru_.clear(); gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
             m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
         }
         capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
             ds_.graphs.emplace(key, std::move(gr0)); r1_.ds.graphs.emplace(key, std::move(gr1));
-            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
             mode = Mode::Replay;
         } else if ((!cap0 && gr0.status() == cudaErrorMemoryAllocation) ||
                    (!cap1 && gr1.status() == cudaErrorMemoryAllocation)) {

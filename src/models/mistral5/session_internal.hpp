@@ -25,6 +25,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -131,6 +133,7 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
+    int wide_verify_cap() const override;
     int max_window() const override { return m_.drafts() > 0 ? kRows : 1; }
     int max_verify_window() const override { return kRows; }
     bool window_cold() const override { return window_cold_; }
@@ -314,7 +317,9 @@ private:
     bool head_exact_ = true;                 // false when mx_vhead ran (lazy exact mmvq on copy_logits/logprobs/resample)
     bool last_tp_greedy_ = false;            // true when tp_head_finish already wrote greedy argmax into pick_
     void* vhead_scr_[2] = {};                // zeroed once per rank for mx_vhead (#3508)
-    bool tp_warmed_[4] = {};                 // TP=2 kernel variants loaded per row-bucket (1, 2..8, 9..16, 17..32)
+    std::unordered_set<uint32_t> tp_warmed_; // TP=2 kernel-instantiation shapes successfully captured
+    std::unordered_map<uint64_t, uint64_t> graph_lru_;
+    uint64_t graph_use_ = 0;
     bool window_cold_ = false;               // the last decode_window ran uncaptured (window_cold)
     double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
     std::set<uint64_t> ds_nocapture_;        // Phase 3 H2: drafter shapes that OOM'd capture even after clearing pools

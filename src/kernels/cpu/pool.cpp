@@ -716,20 +716,6 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     batch_gate_.release();
 }
 
-bool ExpertPool::idle_finish(const void* ctx) {
-    // A driver changing the batch first drains the claimed jobs under this gate.
-    batch_gate_.acquire();
-    const bool ours = idle_live_ && idle_ctx_ == ctx;
-    if (ours) {
-        wait_done(njobs_);
-        idle_stop();
-        hstate_.store(kIdle, std::memory_order_relaxed);
-        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    }
-    batch_gate_.release();
-    return ours;
-}
-
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);

@@ -44,8 +44,9 @@ public:
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    /// `wide_verify`: the session verifies wide windows (32 rows) of copied drafts; a timed three-draft chain then keeps
-    /// the width it measured last when another is within 1.5% (neural_rate), so --spec 4 does not flip between 3 and 4.
+    /// `wide_verify`: the session verifies wide windows of copied drafts; any timed three-draft chain (most == 4,
+    /// including --spec 4 when max_t_ is 32) then applies a small one-window hysteresis toward the width it measured
+    /// last (neural_rate) so narrow chains do not flip between 3 and 4 on noise.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
                          bool wide_verify = false);
 

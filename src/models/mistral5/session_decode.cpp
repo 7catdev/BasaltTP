@@ -231,11 +231,26 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 }
 
 double Session::off_card_expert_share() const {
-    if (m_.tp2()) return 0.0;   // TP=2 holds ~50% of experts across two cards (~98%+ of decode lookups hit VRAM)
     const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
+    if (total <= 0) return 0.0;
+    if (m_.tp2()) {
+        const TpExpertStore* t = m_.tp_experts();
+        if (!t) return 0.0;
+        return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+    }
     const core::ExpertTier* t = m_.tier();
-    if (!t || total <= 0) return 0.0;
+    if (!t) return 0.0;
     return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+}
+
+int Session::wide_verify_cap() const {
+    if (m_.tp2()) {
+        const TpExpertStore* t = m_.tp_experts();
+        const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
+        if (!t || !t->off_card() || t->gpu_slots() * 3 >= total) return std::min(32, max_window());
+        return std::min(16, max_window());
+    }
+    return ModelSession::wide_verify_cap();
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

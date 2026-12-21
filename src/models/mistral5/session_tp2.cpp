@@ -258,6 +258,7 @@ void Session::destroy_tp2() {
     for (cudaEvent_t& e : mtp_io_ev_[0])
         if (e) cudaEventDestroy(e);
     graphs_.clear();
+    graph_lru_.clear();
     ds_.graphs.clear();
     settle_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -664,8 +665,8 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
             if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
-                // Wide windows (16/32 rows): mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits
-                // (preserving 32/32 bit-exact verify-vs-1-row parity) while cutting 32-row cost 1.21x (-333 us/win).
+                // Wide windows: mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits so 16/32-row
+                // verify stays bit-exact with 1-row decode while fusing top-10 selection with lat_down.
                 bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, E, g_.n_expert, rows, st);
                 bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
                                          w.lat, st);
@@ -792,28 +793,56 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
                          ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
-    // Eagerly capture the first window of each kernel-instantiation row bucket (1, 2..8, 9..16, 17..32) so CUDA lazy
-    // kernel loading completes inside cudaStreamBeginCapture before any spinning TP=2 all-reduce runs; once a bucket is
-    // warm, skip capturing one-off intermediate suffix lengths and prefill tails (head == 0) on first hit.
-    const int wb = rows == 1 ? 0 : rows <= 8 ? 1 : rows <= 16 ? 2 : 3;
-    const bool skip_first = tp_warmed_[wb] && (head == 0 || (rows > m_.drafts() + 1 && rows < kRows));
+    // Eagerly capture each distinct kernel-instantiation shape (rows, head, vhead, div, and SDSA key-regime switches)
+    // once so CUDA lazy module loading completes inside cudaStreamBeginCapture before any spinning TP=2 all-reduce runs;
+    // once that exact shape has been captured, skip capturing one-off intermediate suffix lengths and head == 0 tails.
+    const uint32_t warm_key = (uint32_t) (key & 0x1FFFFu) |
+                              ((uint32_t) (keys > g_.top_k) << 17) |
+                              ((uint32_t) (keys >= 16384) << 18) |
+                              ((uint32_t) (keys >= 65536) << 19) |
+                              ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
+    const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < kRows));
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) mode = Mode::Replay;
-    else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) mode = Mode::Direct;
+    if (graphs_.count(key) && r1_.graphs.count(key)) {
+        mode = Mode::Replay;
+        graph_lru_[key] = ++graph_use_;
+    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
+        mode = Mode::Direct;
+    }
 
-    // Keep VRAM bounded at 64K context: prune graphs from older keys buckets and retry once on OOM before nocapture_.
+    // Keep VRAM bounded: prune graphs from older keys buckets, cap per-bucket cache via LRU, and retry once on OOM.
+    constexpr size_t kMaxTpGraphs = 16;
     if (mode == Mode::Capture) {
         const auto cap_t0 = std::chrono::steady_clock::now();
         if (graphs_.size() >= 8) {
             bool pruned = false;
             for (auto it = graphs_.begin(); it != graphs_.end();)
-                if ((it->first >> 17) != (uint64_t) keys) { it = graphs_.erase(it); pruned = true; } else ++it;
+                if ((it->first >> 17) != (uint64_t) keys) {
+                    graph_lru_.erase(it->first);
+                    it = graphs_.erase(it);
+                    pruned = true;
+                } else ++it;
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = r1_.graphs.begin(); it != r1_.graphs.end();)
                         if ((it->first >> 17) != (uint64_t) keys) it = r1_.graphs.erase(it); else ++it;
                 });
+        }
+        if (graphs_.size() >= kMaxTpGraphs) {
+            std::vector<uint64_t> evict;
+            while (graphs_.size() >= kMaxTpGraphs) {
+                auto best = graphs_.begin();
+                uint64_t best_use = graph_lru_.count(best->first) ? graph_lru_[best->first] : 0;
+                for (auto it = std::next(best); it != graphs_.end(); ++it) {
+                    const uint64_t u = graph_lru_.count(it->first) ? graph_lru_[it->first] : 0;
+                    if (u < best_use) { best = it; best_use = u; }
+                }
+                evict.push_back(best->first);
+                graph_lru_.erase(best->first);
+                graphs_.erase(best);
+            }
+            m_.tp_worker().run([&] { for (uint64_t k_ev : evict) r1_.graphs.erase(k_ev); });
         }
         auto try_cap = [&](core::CapturedGraph& gr0, core::CapturedGraph& gr1, bool& cap0, bool& cap1, std::string& e0,
                            std::string& e1) {
@@ -835,7 +864,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         bool cap0 = false, cap1 = false;
         std::string e0, e1;
         try_cap(gr0, gr1, cap0, cap1, e0, e1);
-        tp_warmed_[wb] = true;
         const auto is_oom = [&] {
             return (!cap0 && gr0.status() == cudaErrorMemoryAllocation) || (!cap1 && gr1.status() == cudaErrorMemoryAllocation);
         };
@@ -843,19 +871,22 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             (void) cudaGetLastError();
             m_.tp_worker().run([&] { (void) cudaGetLastError(); r1_.graphs.clear(); });
             graphs_.clear();
+            graph_lru_.clear();
             gr0 = {}; gr1 = {}; e0.clear(); e1.clear();
             try_cap(gr0, gr1, cap0, cap1, e0, e1);
         }
         capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
         if (cap0 && cap1) {
+            tp_warmed_.insert(warm_key);
             graphs_.emplace(key, std::move(gr0));
             r1_.graphs.emplace(key, std::move(gr1));
-            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+            graph_lru_[key] = ++graph_use_;
             mode = Mode::Replay;
         } else if (is_oom()) {
             (void) cudaGetLastError();
             m_.tp_worker().run([&] { (void) cudaGetLastError(); r1_.graphs.clear(); });
             graphs_.clear();
+            graph_lru_.clear();
             nocapture_.insert(key);
             mode = Mode::Direct;
         } else { err = !cap0 ? e0 : e1; return false; }
