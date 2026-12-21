@@ -24,6 +24,7 @@
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
 #include "exl3_band_pair.cuh"
+#include "exl3_band_mul1.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -165,6 +166,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
     if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
+                            (long long) cap_entries, 2, ne, nf, s) &&
+        !try_launch_mul1_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
                             (long long) cap_entries, 2, ne, nf, s)) {
         for (int bi = 0; bi < n_gu_buckets; ++bi) {
             const Exl3RateBucket& b = gu_buckets[bi];
@@ -179,6 +182,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
+                            (long long) cap_entries, 1, nf, ne, s) &&
+        !try_launch_mul1_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {
             const Exl3RateBucket& b = d_buckets[bi];
@@ -280,6 +285,78 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");
+}
+
+size_t exl3_mul1_dev_plan_bytes(int64_t cap_entries) {
+    const size_t c = (size_t) cap_entries;
+    return al256(c * sizeof(unsigned long long)) + al256((c + 1) * sizeof(int32_t)) + al256(sizeof(int32_t)) +
+           3 * al256(c * sizeof(int32_t));
+}
+
+void exl3_mul1_expert_grouped_dev(int64_t n_embd, int64_t n_ff, const unsigned long long* expert_ptrs,
+                                  const Exl3ExpertDesc* expert_descs, int n_experts, const int32_t* ids,
+                                  int n_tokens, int k_used, const int32_t* live, int live_stride,
+                                  void* plan_ws, const float* x, void* scratch, float* out, void* stream,
+                                  float swiglu_limit) {
+    const int pairs = n_tokens * k_used;
+    if (pairs <= 0) return;
+    if (pairs > 256 || n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 ||
+        n_embd % 32 != 0 || n_ff % 32 != 0 || !expert_ptrs || !expert_descs || !plan_ws) {
+        basalt::log::error("basalt", "exl3_mul1_expert_grouped_dev: bad geometry %lld x %lld, pairs %d",
+                           (long long) n_embd, (long long) n_ff, pairs);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_embd, nf = (int) n_ff;
+    const size_t c = (size_t) pairs;
+    uint8_t* pp = (uint8_t*) plan_ws;
+    auto take_p = [&](size_t bytes) { uint8_t* r = pp; pp += al256(bytes); return r; };
+    auto* grp_ptr = (unsigned long long*) take_p(c * sizeof(unsigned long long));
+    auto* grp_start = (int32_t*) take_p((c + 1) * sizeof(int32_t));
+    auto* n_groups = (int32_t*) take_p(sizeof(int32_t));
+    auto* ent_dst = (int32_t*) take_p(c * sizeof(int32_t));
+    auto* ent_tok = (int32_t*) take_p(c * sizeof(int32_t));
+    auto* ent_exp = (int32_t*) take_p(c * sizeof(int32_t));
+
+    exl3_mul1_dev_plan_kernel<<<1, 32, 0, s>>>(expert_ptrs, n_experts, ids, pairs, k_used, live, live_stride,
+                                               grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_exp);
+
+    uint8_t* p = (uint8_t*) scratch;
+    auto take = [&](size_t bytes) { uint8_t* r = p; p += al256(bytes); return r; };
+    ActRef xa{(__half*) take(2 * c * (size_t) ne * 2), (__half*) take(2 * c * (size_t) ne * 2),
+              (float*) take(2 * c * (size_t) (ne / kHad) * sizeof(float))};
+    float* gu = (float*) take(2 * c * (size_t) nf * sizeof(float));
+    ActRef ha{(__half*) take(c * (size_t) nf * 2), (__half*) take(c * (size_t) nf * 2),
+              (float*) take(c * (size_t) (nf / kHad) * sizeof(float))};
+    float* dn = (float*) take(c * (size_t) ne * sizeof(float));
+    const unsigned ce = (unsigned) pairs;
+
+    PdlScope pdl(true);
+    exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_exp, expert_descs, x, xa, ne, nf, (long long) pairs);
+    {
+        Mul1DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_exp, expert_descs, xa, gu,
+                      (long long) pairs, 2, ne, nf, 0};
+        const dim3 grid((unsigned) (2 * (nf / 32)), ce);
+        const int nb = ne / kHad;
+        if (nb % 5 == 0) launch_pdl(exl3_mul1_bands_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
+        else if (nb % 6 == 0) launch_pdl(exl3_mul1_bands_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, a);
+        else launch_pdl(exl3_mul1_bands_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+    }
+    launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+               ent_dst, ent_exp, expert_descs, (const float*) gu, ha, ne, nf, (long long) pairs, swiglu_limit);
+    {
+        Mul1DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_exp, expert_descs, ha, dn,
+                      (long long) pairs, 1, nf, ne, 1};
+        const dim3 grid((unsigned) (ne / 32), ce);
+        const int nb = nf / kHad;
+        if (nb % 5 == 0) launch_pdl(exl3_mul1_bands_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
+        else if (nb % 6 == 0) launch_pdl(exl3_mul1_bands_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
+        else launch_pdl(exl3_mul1_bands_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+    }
+    launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+               ent_dst, ent_exp, expert_descs, (const float*) dn, out, ne, nf);
+    check("exl3_mul1_expert_grouped_dev");
 }
 
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {

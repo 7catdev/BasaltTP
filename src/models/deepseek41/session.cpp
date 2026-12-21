@@ -274,8 +274,7 @@ bool Session::init_drafter(std::string& err) {
         if (!drafter_) return false;
         m_.shared_drafter() = drafter_;
         basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,
-                          (double) drafter_->device_bytes() / (1ull << 30), drafter_->kept().c_str(),
-                          std::min(max_window(), kDsparkBlock + 1));
+                          (double) drafter_->device_bytes() / (1ull << 30), drafter_->kept().c_str(), max_window());
     }
     dwin_ = drafter_->open_window();
     if (dwin_ < 0) {

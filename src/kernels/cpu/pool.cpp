@@ -29,6 +29,12 @@ struct ExpertPool::Exl3PoolBuf {
     std::atomic<uint8_t> u_state[MAXT];
 };
 
+struct alignas(64) ExpertPool::FusedBlocks {
+    std::atomic<int> blocks_left{0};
+    std::atomic<int> rows_left[kNativeMaxFF / kExl3Had];   // gate and up rows (2 * kExl3Had per block)
+    std::atomic<int> out_left[kExl3MaxN / kExl3Had];       // down rows (kExl3Had per block)
+};
+
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
@@ -149,8 +155,9 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
-        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
-                                                basalt::platform::cpu_l3_groups(), allowed);
+        const auto l3 = basalt::platform::cpu_l3_groups();
+        auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core, l3, allowed);
+        if (plan.empty()) plan = plan_l3_smt_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core, l3);
         for (size_t i = 0; i < plan.size(); ++i)
             (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
     }
@@ -527,13 +534,13 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
-                FusedExpert& fe = fused_[(size_t) e];
-                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    native_quantize(e);
-                    fe.ready.store(1, std::memory_order_release);
-                }
+                // a fused_exl3_ batch: part 2k is the gate rows of cut k, part 2k+1 its up rows
+                const int k = fused_exl3_ ? part / 2 : part, cuts = fused_exl3_ ? pg / 2 : pg;
+                const int which = fused_exl3_ ? part % 2 : -1;
+                const int r0 = part_row_gran(k, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
+                const int r1 = part_row_gran(k + 1, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
+                native_gu_range(e, r0, r1, which);
+                gu_rows_done(e, r0, r1, which);
             } else {
                 const int k = (int) i - n * pg, e = k / pd, part = k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
@@ -585,7 +592,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
 }
 
-void ExpertPool::native_gu_range(int e, int r0, int r1) {
+void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
@@ -647,10 +654,11 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
             (void) prep_one(e, true, t);
         }
         int help_e = e + 1;
+        const bool need_g = which != 1, need_u = which != 0;
         for (int t = 0; t < j.nt; ++t) {
             YieldSpin spin(kYieldEvery);
-            while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
-                   eb.u_state[t].load(std::memory_order_acquire) != 2) {
+            while ((need_g && eb.g_state[t].load(std::memory_order_acquire) != 2) ||
+                   (need_u && eb.u_state[t].load(std::memory_order_acquire) != 2)) {
                 bool helped = false;
                 while (help_e < fused_n_ && !helped) {
                     const int hnt = (std::min)(mjobs_[help_e].nt, MAXT);
@@ -661,7 +669,9 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                 if (!helped) spin();
             }
         }
-        if (stq_pair_supported(jf.gu_type))
+        if (which >= 0)
+            exl3_gu_rows_prepped_one(isa, jf, j.blob, which ? ua : ga, j.nt, which ? up : gp, r0, r1, which == 1);
+        else if (stq_pair_supported(jf.gu_type))
             stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
         else exl3_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
         return;
@@ -693,7 +703,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
         const Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
-        if (stq_pair_supported(jf.d_type))
+        if (fused_exl3_) {
+            exl3_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            down_rows_done(e, r0, r1);
+        } else if (stq_pair_supported(jf.d_type))
             stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         else exl3_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
         return;
@@ -701,6 +714,51 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+}
+
+void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
+    if (!fused_exl3_) {
+        FusedExpert& fe = fused_[(size_t) e];
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            native_quantize(e);
+            fe.ready.store(1, std::memory_order_release);
+        }
+        return;
+    }
+    FusedBlocks& fb = *fused_blocks_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+    r0 = (r0 + 15) & ~15;
+    r1 = (r1 + 15) & ~15;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        const int rows = ((std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had)) * (which < 0 ? 2 : 1);
+        if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
+        float* gp[MAXT];
+        float* up[MAXT];
+        Exl3Act* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; da[t] = &eb.d_act[t]; }
+        exl3_gu_finish_prep_blocks(exl3_isa(), jf, j.blob, j.nt, gp, up, da, b, b + 1);
+        if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            // Exact sequential block-order sum for EXL3 a.off (~20 ns) before waking down workers.
+            for (int t = 0; t < j.nt; ++t) exl3_prep_finish_off((int) jf.n_ff, eb.d_act[t]);
+            fused_[(size_t) e].ready.store(1, std::memory_order_release);
+        }
+    }
+}
+
+void ExpertPool::down_rows_done(int e, int r0, int r1) {
+    FusedBlocks& fb = *fused_blocks_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    r0 = (r0 + 15) & ~15;
+    r1 = (r1 + 15) & ~15;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+        if (fb.out_left[b].fetch_sub(rows, std::memory_order_acq_rel) == rows)
+            exl3_down_finish_blocks(exl3_isa(), jf, j.blob, j.nt, j.out, b, b + 1);
+    }
 }
 
 void ExpertPool::native_quantize(int e) {
@@ -891,6 +949,36 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+    }
+    // PR #3477 adapted bit-exactly for EXL3 mul1: split gate and up apart, finish/SwiGLU/prep each 128-row
+    // intermediate block as soon as its gate+up rows land (summing a.off in exact block order when blocks_left==1),
+    // and split down rows into 64-row parts (32-row tail granularity) with per-block Hadamard finish.
+    fused_exl3_ = (n_groups_ == 0) && nb > 0 && f.n_ff > 0 && f.n_embd > 0 &&
+                  (f.n_ff % kExl3Had == 0) && (f.n_embd % kExl3Had == 0) &&
+                  f.n_ff <= kNativeMaxFF && f.n_embd <= kExl3MaxN &&
+                  (f.n_embd % 64 == 0) && (2 * fused_gu_parts_ + (int) f.n_embd / 64) * nb <= 0xffff;
+    for (int e = 0; fused_exl3_ && e < nb; ++e) {
+        const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
+        fused_exl3_ = exl3_supported(jf.gu_type) && exl3_supported(jf.d_type) &&
+                      jf.n_ff == f.n_ff && jf.n_embd == f.n_embd && !jf.sparse_down;
+    }
+    if (fused_exl3_) {
+        if ((int) fused_blocks_.size() < nb) {
+            const size_t prev = fused_blocks_.size();
+            fused_blocks_.resize((size_t) nb);
+            for (size_t i = prev; i < (size_t) nb; ++i) fused_blocks_[i].reset(new FusedBlocks);
+        }
+        fused_gu_parts_ *= 2;
+        fused_d_gran_ = 32;
+        fused_d_parts_ = (int) f.n_embd / 64;
+        for (int e = 0; e < nb; ++e) {
+            FusedBlocks& fb = *fused_blocks_[(size_t) e];
+            fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b)
+                fb.rows_left[b].store(2 * kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_embd / kExl3Had; ++b)
+                fb.out_left[b].store(kExl3Had, std::memory_order_relaxed);
+        }
     }
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }

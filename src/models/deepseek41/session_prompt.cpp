@@ -281,7 +281,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+    // STQ/EXL3 packs do not allocate MMQ ahead_bytes, so a 512 MiB safety margin keeps module/KV room free
+    // while letting 16k-token prefill chunks fit on tight split cards (halving expert reads during prefill).
+    const uint64_t long_margin = d.stq_dq_bytes > 0 ? (512ull << 20) : prefillp::kMargin;
+    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : long_margin, floor_b);
     // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier

@@ -81,6 +81,10 @@ struct Exl3Act {
 /// qp slot -> the tile input it holds.
 extern const uint8_t kExl3Slot[32];
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+/// exl3_prep over the 128-element blocks [b0, b1) only (skips `a.off`, which exl3_prep_finish_off completes in exact
+/// block order once all blocks finish).
+void exl3_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
+void exl3_prep_finish_off(int n, Exl3Act& a) noexcept;
 /// STQ PAIR1 activation prep: quantizes H (suh * x) directly to signed 15-bit q15 (`|qi| <= 16384`, `d = amax / 16384`)
 /// and skips unused EXL3 `a.qp`/`qs`/`off`. Bit-exact across scalar, AVX2 and NEON.
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
@@ -171,8 +175,16 @@ void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, cons
 /// Same as exl3_gu_rows_raw / exl3_down_rows using caller-prepped Exl3Act arrays (avoids repeating exl3_prep per pool slice).
 void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
                           const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
+void exl3_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* act,
+                              int nt, float* const* out, int r0, int r1, bool is_up);
+void exl3_gu_finish_prep_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                                float* const* u_buf, Exl3Act* const* d_act, int b0, int b1);
 void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
                             float* const* out, int r0, int r1);
+void exl3_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act,
+                                int nt, float* const* out, int r0, int r1);
+void exl3_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out,
+                             int b0, int b1);
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the token's n_ff floats.
@@ -186,8 +198,12 @@ void rows_avx2_vnni(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a,
 void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_avx2_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
+void prep_avx512(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_avx512_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+void finish_avx512(float* v, const uint8_t* svh_f16, int r0, int r1);
 void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);

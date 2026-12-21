@@ -57,7 +57,7 @@ inline int32_t sum4(__m128i v) {
 
 }  // namespace
 
-void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+void prep_avx2_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
     // A tile's 16 int16 after the pack below are the input pairs (2 p, 2 p + 1) in the order 0 1 4 5 2 3 6 7; a
     // slot pair of qp holds one input pair, so each half of qp is a permutation of those eight 32-bit lanes.
     constexpr int kPackedAt[8] = {0, 1, 4, 5, 2, 3, 6, 7};
@@ -65,8 +65,7 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     for (int j = 0; j < 16; ++j) idx[j / 8][j % 8] = kPackedAt[kExl3Slot[2 * j] / 2];
     const __m256i ix0 = _mm256_load_si256((const __m256i*) idx[0]), ix1 = _mm256_load_si256((const __m256i*) idx[1]);
     const __m256 sign = _mm256_set1_ps(-0.0f);
-    float sum = 0.0f;
-    for (int b = 0; b < n / kExl3Had; ++b) {
+    for (int b = b0; b < b1; ++b) {
         __m256 r[16];
         for (int i = 0; i < 16; ++i)
             r[i] = _mm256_mul_ps(_mm256_loadu_ps(x + b * kExl3Had + 8 * i), f16x8(suh_f16 + 2 * (b * kExl3Had + 8 * i)));
@@ -91,9 +90,12 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
         }
         const int32_t qsum = sum4(_mm_add_epi32(_mm256_castsi256_si128(qs), _mm256_extracti128_si256(qs, 1)));
         a.qs[b] = qsum;
-        sum = std::fma((float) qsum, a.d[b], sum);
     }
-    a.off = sum * kExl3Offset;
+}
+
+void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    prep_avx2_blocks(x, suh_f16, 0, n / kExl3Had, a);
+    exl3_prep_finish_off(n, a);
 }
 
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {

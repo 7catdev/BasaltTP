@@ -18,6 +18,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/bf16_vhead.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"

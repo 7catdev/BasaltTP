@@ -16,6 +16,8 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/bf16_vhead.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -43,7 +45,7 @@ constexpr int kExperts = kDsparkExperts;
 constexpr int kUsed = 3;
 constexpr int kFF = 2304;
 constexpr int kMarkovR = 256;
-constexpr int kInjectRows = 8;       // rows of one inject launch, and of a staged verify window
+constexpr int kInjectRows = 16;      // rows of one inject launch, and of a staged verify window
 constexpr float kEps = 1e-20f;
 constexpr int kMxfp4 = 39;
 constexpr int kMetaUpload = 4 * kT + kT * kT + 2;   // pos, start, n, lim, sel, the rows the head reads, the anchor
@@ -56,6 +58,9 @@ struct W {
 
 struct Stage {
     W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+    unsigned long long* exl3_ptrs = nullptr;
+    kernels::Exl3ExpertDesc* exl3_descs = nullptr;
+    bool use_exl3 = false;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
@@ -90,6 +95,8 @@ struct DsparkDrafter::Impl {
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
+    uint8_t* w2_fp8 = nullptr;     // optional FP8 E4M3 markov_w2 (BASALT_DSPARK_MARKOV_FP8=1)
+    float* w2_sc = nullptr;        // per-row FP32 scale for w2_fp8
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -102,10 +109,11 @@ struct DsparkDrafter::Impl {
           *sh_out = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr, *rlogits = nullptr,
           *rw = nullptr, *kvraw = nullptr, *blockkv = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr,
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
-          *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
+          *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
-         *am_ws_batch = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
+         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr, *exl3_scr = nullptr, *exl3_plan = nullptr;
+    bool use_exl3 = false;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;

@@ -462,6 +462,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return false;
     }
     claim_cap_ = (int) kMaxPending;
+    const float bs_init = std::min(core::policy::kBusShareInit, std::clamp(s_.bus_share_max, core::policy::kBusShareMin, core::policy::kBusShareMax));
+    for (int r = 0; r < core::policy::kBusRegimes; ++r) bus_share_[r].store(bs_init, std::memory_order_relaxed);
     const size_t n_events = std::max(kEvents, (size_t) 2 * (size_t) std::max(s_.claims_per_row, 0) * kMaxWindow);
     for (size_t i = 0; i < n_events; ++i) {
         cudaEvent_t e, o;

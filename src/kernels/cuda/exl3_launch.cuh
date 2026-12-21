@@ -3,6 +3,7 @@
 #pragma once
 
 #include "exl3_band_pair.cuh"
+#include "exl3_band_mul1.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
 
@@ -46,6 +47,7 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
+    else if (nb % 6 == 0) launch_rows_w<6>(k2, grid, s, a);
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
@@ -103,6 +105,61 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
     if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair);
     else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair);
     else launch_pair_v8_w<8>(grid, s, a, use_band_pair);
+    return true;
+}
+
+template<int NWARP>
+void launch_mul1_v8_w(const dim3& grid, cudaStream_t s, const Mul1V8Args& a, bool use_band_pair, bool static_only) {
+    if (use_band_pair) {
+        if (static_only) launch_pdl(exl3_mul1_bands_v8_kernel<NWARP, true>, grid, dim3(32 * NWARP), 0, s, a);
+        else launch_pdl(exl3_mul1_bands_v8_kernel<NWARP, false>, grid, dim3(32 * NWARP), 0, s, a);
+    } else {
+        launch_pdl(exl3_mul1_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    }
+}
+
+bool try_launch_mul1_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
+                        const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
+                        float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
+    int n_active = 0, total = 0;
+    bool static_only = true;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        if (buckets[bi].count <= 0) continue;
+        const int k2 = cpu::exl3_k2(buckets[bi].type);
+        if (k2 <= 0 || k2 > 8) return false;
+        if (k2 < 2 || k2 > 5) static_only = false;
+        ++n_active;
+        total += buckets[bi].count;
+    }
+    if (n_active < 1 || n_active > kMaxMul1V8Buckets || total <= 0) return false;
+    Mul1V8Args a{};
+    a.grp_ptr = grp_ptr;
+    a.grp_start = grp_start;
+    a.grp_idx = grp_idx;
+    a.grp_mat_off = grp_mat_off;
+    a.x = x;
+    a.out = out;
+    a.cap = cap;
+    a.n_mat = n_mat;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    a.total_groups = total;
+    int pos = 0, out_bi = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        const Exl3RateBucket& b = buckets[bi];
+        if (b.count <= 0) continue;
+        a.buckets[out_bi++] = {pos, pos + b.count, b.off, cpu::exl3_k2(b.type), b.up_off};
+        pos += b.count;
+    }
+    a.n_buckets = out_bi;
+    // Match launch_rows's NWARP choice (5 if nb % 5 == 0, 6 if nb % 6 == 0, else 8) so output is bit-exact with exl3_rows_kernel.
+    const int gy = total > 65535 ? 65535 : total;
+    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 512);
+    const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
+    const int nb = n_in / kHad;
+    if (nb % 5 == 0) launch_mul1_v8_w<5>(grid, s, a, use_band_pair, static_only);
+    else if (nb % 6 == 0) launch_mul1_v8_w<6>(grid, s, a, use_band_pair, static_only);
+    else launch_mul1_v8_w<8>(grid, s, a, use_band_pair, static_only);
     return true;
 }
 

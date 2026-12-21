@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include <filesystem>
+
 namespace basalt::models::deepseek41 {
 namespace {
 
@@ -189,8 +191,84 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         }
         return upload_t(*t, bytes_of(*t), (void**) &p);
     };
+    // Optional opt-in EXL3 mul1 routed-expert sidecar (BASALT_DSPARK_EXL3=<path>, optional BASALT_DSPARK_EXL3_KEEP=<N>)
+    // generated from Mia's 1.50 bpw adaptive mtp-adaptive{0,1,2}.safetensors (keeps MXFP8 dense/BF16 native/bf16_vhead).
+    struct Exl3SidecarEntry {
+        uint64_t off, bytes;
+        uint32_t up_off, down_off, vec_off;
+        uint16_t gu_k2, d_k2;
+    };
+    const char* exl3_path = std::getenv("BASALT_DSPARK_EXL3");
+    use_exl3 = exl3_path != nullptr && exl3_path[0] != '\0';
+    int exl3_file = -1;
+    uint64_t exl3_data_off = 0;
+    std::vector<Exl3SidecarEntry> exl3_entries;
+    if (use_exl3) {
+        if (const char* kp_env = std::getenv("BASALT_DSPARK_EXL3_KEEP"); kp_env && kp_env[0]) {
+            const int raw = std::atoi(kp_env);
+            if (raw <= 0 || raw > kExperts || raw % 32 != 0) {
+                err = "dspark: BASALT_DSPARK_EXL3_KEEP must be 32, 64, 96, or 128";
+                return false;
+            }
+            keep_asked = raw;
+        }
+        std::error_code ec;
+        const uint64_t fsz = (uint64_t) std::filesystem::file_size(exl3_path, ec);
+        if (ec) {
+            err = std::string("dspark: cannot stat BASALT_DSPARK_EXL3: ") + exl3_path;
+            return false;
+        }
+        FILE* ef = std::fopen(exl3_path, "rb");
+        if (!ef) {
+            err = std::string("dspark: cannot open BASALT_DSPARK_EXL3: ") + exl3_path;
+            return false;
+        }
+        struct { char magic[8]; uint32_t ver, ns, ne, nemb, nff, doff; } hdr{};
+        const uint64_t table_end = sizeof(hdr) + (uint64_t) kStages * kExperts * sizeof(Exl3SidecarEntry);
+        const bool hok = std::fread(&hdr, sizeof(hdr), 1, ef) == 1 &&
+                         std::memcmp(hdr.magic, "DSPXEXL3", 8) == 0 && hdr.ver == 1 &&
+                         hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF &&
+                         hdr.doff >= table_end && hdr.doff <= fsz;
+        if (!hok) {
+            std::fclose(ef);
+            err = "dspark: invalid BASALT_DSPARK_EXL3 header";
+            return false;
+        }
+        exl3_data_off = hdr.doff;
+        exl3_entries.resize((size_t) kStages * kExperts);
+        const bool tok = std::fread(exl3_entries.data(), sizeof(Exl3SidecarEntry), exl3_entries.size(), ef) == exl3_entries.size();
+        std::fclose(ef);
+        if (!tok) {
+            err = "dspark: truncated BASALT_DSPARK_EXL3 table";
+            return false;
+        }
+        const uint64_t payload_sz = fsz - exl3_data_off;
+        const uint64_t tiles = (uint64_t) (kN / 16) * (uint64_t) (kFF / 16);
+        const uint64_t vec_bytes = 6ull * (uint64_t) (kN + kFF);
+        for (size_t i = 0; i < exl3_entries.size(); ++i) {
+            const Exl3SidecarEntry& en = exl3_entries[i];
+            const bool k2_ok = en.gu_k2 >= 2 && en.gu_k2 <= 5 && en.d_k2 >= 2 && en.d_k2 <= 5;
+            const uint64_t gu_b = k2_ok ? tiles * 16ull * en.gu_k2 : 0;
+            const uint64_t d_b = k2_ok ? tiles * 16ull * en.d_k2 : 0;
+            const bool layout_ok = k2_ok && (en.off & 255ull) == 0 && en.up_off == gu_b &&
+                                   en.down_off == 2ull * gu_b && en.vec_off == 2ull * gu_b + d_b &&
+                                   en.bytes == en.vec_off + vec_bytes &&
+                                   en.off <= payload_sz && en.bytes <= payload_sz - en.off;
+            if (!layout_ok) {
+                err = "dspark: invalid BASALT_DSPARK_EXL3 entry " + std::to_string(i);
+                return false;
+            }
+        }
+        exl3_file = reads->file(exl3_path);
+        if (exl3_file < 0) {
+            err = std::string("dspark: failed to register BASALT_DSPARK_EXL3 reader: ") + exl3_path;
+            return false;
+        }
+    }
+
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+    if (use_exl3) kept_note += " [EXL3 1.50bpw]";
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
@@ -220,9 +298,46 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         bool ok = wt(b + "attn_q_a.weight", s.wq_a) && wt(b + "attn_q_b.weight", s.wq_b) &&
                   wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                   wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
-                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down);
+        if (ok && use_exl3) {
+            s.use_exl3 = true;
+            uint64_t tot_b = 0;
+            std::vector<uint64_t> rel(kp.size());
+            std::vector<kernels::Exl3ExpertDesc> hdesc(kp.size());
+            for (size_t i = 0; i < kp.size(); ++i) {
+                const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                tot_b = (tot_b + 255ull) & ~255ull;
+                rel[i] = tot_b;
+                tot_b += en.bytes;
+                hdesc[i].vec_off = en.vec_off;
+                hdesc[i].up_off = en.up_off;
+                hdesc[i].down_off = en.down_off;
+                hdesc[i].gu_n = en.gu_k2;
+                hdesc[i].d_n = en.d_k2;
+            }
+            void* arena = nullptr;
+            ok = alloc(&arena, (size_t) tot_b) && alloc((void**) &s.exl3_ptrs, kp.size() * sizeof(unsigned long long)) &&
+                 alloc((void**) &s.exl3_descs, kp.size() * sizeof(kernels::Exl3ExpertDesc));
+            if (ok) {
+                std::vector<unsigned long long> hptrs(kp.size());
+                for (size_t i = 0; i < kp.size(); ++i) {
+                    const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                    hptrs[i] = (unsigned long long) ((uint8_t*) arena + rel[i]);
+                    core::LoadItem it;
+                    it.file = exl3_file;
+                    it.off = exl3_data_off + en.off;
+                    it.bytes = en.bytes;
+                    it.dev = (uint8_t*) arena + rel[i];
+                    it.device = dev;
+                    reads->add(it);
+                }
+                ok = basalt::core::device_copy(s.exl3_ptrs, hptrs.data(), hptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) == cudaSuccess &&
+                     basalt::core::device_copy(s.exl3_descs, hdesc.data(), hdesc.size() * sizeof(kernels::Exl3ExpertDesc), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+        } else if (ok) {
+            ok = experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
+                 experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+        }
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -234,7 +349,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
         }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
+        if (!use_exl3 && (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4)) {
             err = "dspark: the routed experts are not MXFP4";
             return false;
         }
@@ -254,7 +369,34 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1)) {
+        err = "dspark: out of device memory (Markov tables)";
+        return false;
+    }
+    const char* mfp8_env = std::getenv("BASALT_DSPARK_MARKOV_FP8");
+    if (mfp8_env && std::atoi(mfp8_env) != 0) {
+        const size_t w2_bytes = bytes_of(*t2);
+        const int n_vocab = (int) (w2_bytes / ((size_t) kMarkovR * 2));
+        std::vector<uint16_t> h_w2(w2_bytes / 2);
+        FILE* mf = std::fopen(section.path.c_str(), "rb");
+        const uint64_t foff = section.offset + g->data_start() + t2->offset;
+        const bool rok = mf && fseeko(mf, (off_t) foff, SEEK_SET) == 0 &&
+                         std::fread(h_w2.data(), 1, w2_bytes, mf) == w2_bytes;
+        if (mf) std::fclose(mf);
+        if (!rok) {
+            err = "dspark: cannot read markov_w2.weight for FP8 quantization";
+            return false;
+        }
+        std::vector<uint8_t> h_fp8((size_t) n_vocab * kMarkovR);
+        std::vector<float> h_sc((size_t) n_vocab);
+        dspark_markov_quant_w2_fp8_host(h_w2.data(), h_fp8.data(), h_sc.data(), n_vocab);
+        if (!upload(h_fp8.data(), h_fp8.size(), (void**) &w2_fp8) ||
+            !upload(h_sc.data(), h_sc.size() * sizeof(float), (void**) &w2_sc)) {
+            err = "dspark: out of device memory (FP8 Markov w2)";
+            return false;
+        }
+        kept_note += " [markov_w2 FP8]";
+    } else if (!upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
@@ -316,7 +458,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
               buf(sh_g, (size_t) cap_rows * kFF) && buf(sh_u, (size_t) cap_rows * kFF) &&
               buf(sh_h, (size_t) cap_rows * kFF) && buf(moe_d, (size_t) cap_rows * kUsed * kN) &&
               buf(logits, (size_t) cap_rows * V) && buf(col, (size_t) batch_cap * V) &&
-              buf(w1p, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
+              buf(conf_hp, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
               buf(feat, kInjectRows * ff) && buf(mainx, kInjectRows * (size_t) kN) &&
               buf(mainxn, kInjectRows * (size_t) kN);
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
@@ -326,15 +468,17 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
-         alloc(&am_ws, argmax_workspace_bytes()) &&
+         alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
+         (!use_exl3 || (alloc(&exl3_scr, kernels::exl3_expert_scratch_bytes((int64_t) cap_rows * kUsed, kN, kFF)) &&
+                        alloc(&exl3_plan, kernels::exl3_mul1_dev_plan_bytes((int64_t) cap_rows * kUsed)))) &&
+         alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
     if (batch_cap > 1) {
-        ok = ok && alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
-             buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
+        ok = ok && buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
              buf(dtok_b, (size_t) batch_cap * (kT + 1));
     }

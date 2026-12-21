@@ -56,7 +56,7 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
-    const size_t wsb = kernels::q6k_vhead_scratch_bytes();
+    const size_t wsb = d.head.type == 30 ? kernels::bf16_vhead_scratch_bytes() : kernels::q6k_vhead_scratch_bytes();
     if (d.head_on_main) {
         if (!d.main.vhead_proxy() || d.vhead_ws) return;
         if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {

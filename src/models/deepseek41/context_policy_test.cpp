@@ -136,12 +136,12 @@ int main() {
     // a pack that names no length is capped at the legacy maximum
     p = plan_context_f(kLegacyContext + 1, 0, 20 * GiB, ratios);
     CHECK(!p.error.empty());
-    // more than half of the free memory is refused, a quarter or more warns
+    // more than half of the free memory is refused, a quarter or more warns (need ~1.04 GiB with kMaxT=16)
     p = plan_context_f(kNative, kNative, 3 * GiB / 2, ratios);
     CHECK(!p.error.empty());
     p = plan_context_f(kNative, kNative, 3 * GiB, ratios);
     CHECK(p.error.empty() && !p.note.empty());
-    p = plan_context_f(kNative, kNative, 4 * GiB, ratios);
+    p = plan_context_f(kNative, kNative, 5 * GiB, ratios);
     CHECK(p.error.empty() && p.note.empty());
 
     if (g_fail == 0) std::printf("context_policy_test: ok\n");

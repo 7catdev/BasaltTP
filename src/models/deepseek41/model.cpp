@@ -18,6 +18,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/bf16_vhead.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -163,6 +164,29 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
+    // Pre-allocate the 2-bit BF16 verify-head proxy on head_card() before ExpertTier sizes VRAM slots so both the
+    // main head and DSpark (when head_on_main) share one ~197 MiB proxy without dipping into vram_reserve_mib.
+    const DevTensor* head_t = tensor("output.weight");
+    const bool allow_bf16_vh = [&] {
+        const char* v = std::getenv("BASALT_BF16_VHEAD");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (allow_bf16_vh && head_t && head_t->ptr && head_t->type == 30 &&
+        kernels::bf16_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1)) {
+        const size_t pb = kernels::bf16_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab);
+        const size_t wsb = kernels::bf16_vhead_scratch_bytes();
+        core::OnDevice here(head_t->device);
+        if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
+            cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
+            vhead_type_ = 30;
+        } else {
+            if (vhead_ws_) { cudaFree(vhead_ws_); vhead_ws_ = nullptr; }
+            if (vhead_proxy_) { cudaFree(vhead_proxy_); vhead_proxy_ = nullptr; }
+            vhead_type_ = 0;
+            cudaGetLastError();
+        }
+    }
+
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
@@ -282,6 +306,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // Cap PCIe miss share so H2D DMA does not starve the CPU pool on dual-channel DDR5 (measured 0.35 optimal:
+    // CPU pool 45.2 -> 50.1 GB/s, tg struct 184 -> 189 t/s, whereas 0.70 collapses CPU pool to 41.2 GB/s).
+    s.bus_share_max = 0.35f;
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
@@ -844,8 +871,8 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
+    // Pack pre-allocated BF16 verify-head proxy (allocated in load() before ExpertTier sizing), or allocate Q6_K proxy
+    // strictly after expert-tier attachment so zero expert slots are ever displaced.
     const DevTensor* head = tensor("output.weight");
     const bool q6k_head = head && head->ptr && head->type == 14 &&
                           kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
@@ -875,7 +902,24 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (q6k_head) {
+    if (vhead_type_ == 30 && vhead_proxy_ && vhead_ws_ && head && head->ptr) {
+        core::OnDevice here(head->device);
+        kernels::bf16_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+        if (cudaDeviceSynchronize() == cudaSuccess) {
+            const size_t bf16_pb = kernels::bf16_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab);
+            basalt::log::info("basalt deepseek41", "bf16_vhead proxy: %.0f MiB on GPU %d",
+                              (double) bf16_pb / (1024.0 * 1024.0), head->device);
+            for (auto& s : sessions)
+                if (s) attach_session_vhead(*s);
+        } else {
+            cudaFree(vhead_ws_);
+            cudaFree(vhead_proxy_);
+            vhead_ws_ = nullptr;
+            vhead_proxy_ = nullptr;
+            vhead_type_ = 0;
+            cudaGetLastError();
+        }
+    } else if (q6k_head) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
         if (can_fit_vhead(head_card(), need)) {
@@ -884,6 +928,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                 cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
                 kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
                 if (cudaDeviceSynchronize() == cudaSuccess) {
+                    vhead_type_ = 14;
                     basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
                                       (double) pb / (1024.0 * 1024.0), head->device);
                     for (auto& s : sessions)

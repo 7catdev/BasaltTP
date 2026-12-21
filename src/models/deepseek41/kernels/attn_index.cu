@@ -259,7 +259,8 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
             const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
             launch_idx_score_tc<4>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         } else {
-            const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
+            const int gy = (n_tokens + 7) / 8;
+            const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), gy);
             launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         }
     } else {
