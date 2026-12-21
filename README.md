@@ -19,7 +19,7 @@ With normal peer offload on two RTX 5070 Ti cards, the main GPU does most of the
 
 ## Benchmarks
 
-Tested on **2× RTX 5070 Ti (16 GiB each, PCIe 5.0 ×8 P2P, 330 W)** with a Ryzen 9 9900X and 123 GiB DDR5, running **Mistral 5 Nano Preview MXFP4** (`--kv int8 --max-context 65536 --spec 4 --seed 1`, Basalt **v0.10.0** base, portable Release build `d932a2f31`).
+Tested on **2× RTX 5070 Ti (16 GiB each, PCIe 5.0 ×8 P2P, 330 W)** with a Ryzen 9 9900X and 123 GiB DDR5, running **Mistral 5 Nano Preview MXFP4** (`--kv int8 --max-context 65536 --spec 4 --seed 1`, Basalt **v0.10.0** base, portable Release build `607bf38ec`).
 
 <p align="center">
   <img src="assets/benchmark-comparison.svg" alt="BasaltTP TP=2 vs peer offload and 1x RTX 5090 reference" width="100%" />
@@ -33,7 +33,7 @@ Tested on **2× RTX 5070 Ti (16 GiB each, PCIe 5.0 ×8 P2P, 330 W)** with a Ryze
 | `tg struct` | 393 / **638** tok/s (+62.4%) | 341.4 tok/s | **1,570 ± 28 tok/s** (`1,409` host link) | +359.9% (4.60×) | 447 tok/s |
 | `tg prose` | 125 / **167** tok/s (+33.1%) | 180.3 tok/s | **327 ± 0 tok/s** (`328` host link) | +81.4% (1.81×) | 268 tok/s |
 
-<sub>*The 1× RTX 5090 (400 W) numbers are for reference, taken from upstream `docs/models/mistral5.md` (`--kv int8 --spec 4`). Without drafting (`--spec 0`), TP=2 decodes **254 / 259 / 258 tok/s** and reads `pp16384` at **19,194 tok/s**. Full run log and milestone table: [docs/benchmarks/mistral5-tp2.md](docs/benchmarks/mistral5-tp2.md).</sub>
+<sub>*The 1× RTX 5090 (400 W) numbers are for reference, taken from upstream `docs/models/mistral5.md` (`--kv int8 --spec 4`). Without drafting (`--spec 0`), TP=2 decodes **254 / 259 / 258 tok/s** and reads `pp16384` at **19,194 tok/s**. With **v0.1.3.1** elastic 1M KV borrowing + split MTP arena (`--max-context 1048576`), TP=2 holds **7,484 GPU experts** (`3,728 + 3,756`) and runs at full speed (`pp16384` **18,758**, `pp65536` **20,716**, `pp131072` **19,162**, live decode **335–353 tok/s**). Full run log and milestone table: [docs/benchmarks/mistral5-tp2.md](docs/benchmarks/mistral5-tp2.md).</sub>
 
 ## How it works
 
@@ -50,12 +50,12 @@ Both cards hold half of every dense layer and their own disjoint set of MoE expe
 - **Sequence-parallel prefill (`prompt_tp2_sp.hpp`, `mx8_dense.cu`):** 3-stream residual sharded across ranks with pipelined per-slice `Q8_0` reduce-scatter waits, opt-in fused `W_down` scatter-add, 4× packed SDSA indexer gather, overlapped `qkv` projections across GDP and SDSA+MoE blocks, and persistent TMA `dense`, `dense_relu2_mxfp8`, and **3D+2D TMA `dense_paired`** wired into both TP=2 and 1-GPU prefill.
 - **Sparse attention (`sdsa_attend_tc.cuh`, `sdsa_panels.cuh`, `sdsa_sampled.cuh`):** SM120 `m16n8k32` INT8/FP8 Tensor Core `attend_rows_tc_h8_sel` (4-CTA), paired-head SM120 FP8 Tensor Core indexer panels (`idx_panels` / `idx_panel_scores`, zero extra VRAM), `uint4` decode `idx_scores`, and 1-pass sampled-threshold `idx_topk`.
 - **32-row lossless verification & decode kernels:** Widened 32-row verify window (`--spec 4` neural MTP + up to 31 copied drafts), sparse paired MXFP8 `pair_down` + single-pass `full32` GEMV, `prmt.b32` E2M1 unpack + fused half-warp `up+ReLU²+mask`, fused `moe_plan_q8`, `router_select_latent`, `native_mxfp8_mmvq_relu2_q8_1`, widened 32-row `mmvf_xs`, compact exact short-list sampler (`try_sample_compact`), side-stream overlapped latent AR + `lat_up` via `tp_lat`, `PackedPre` chunk-16 Tensor Core WY GDP scan (`gdp_scan_tc`, caller-owned scratch), and bounded LRU TP=2 graph caching.
-- **Disjoint MoE store (`TpExpertStore`):** Shared admission constants and `kLayerSlotWeights` (`pack.hpp`), single-`.sys`-fence 3-stripe `moe_ring` doorbell to the AVX-512 host tier (`decode_pair` + direct FP32 sparse `W_down` accumulation), early exit on TP sync abort, and unified column-major ReLU² sparse `W_down` across CPU, GPU decode, and GPU prefill (`colmajor_w4`).
+- **Disjoint MoE store (`TpExpertStore`):** Elastic KV borrowing of the unbacked KV tail past 32K (holding **7,484** GPU experts at 1M context instead of 3,508), split main-layer (`cache`) and drafter (`mtp_cache`) segmented arenas so prefill borrows idle MTP VRAM first while KV growth trims only cold main-layer depth (keeping all 512 MTP experts resident up to 1M), shared admission constants and `kLayerSlotWeights` (`pack.hpp`), single-`.sys`-fence 3-stripe `moe_ring` doorbell to the AVX-512 host tier (`decode_pair` + direct FP32 sparse `W_down` accumulation), early exit on TP sync abort, and unified column-major ReLU² sparse `W_down` across CPU, GPU decode, and GPU prefill (`colmajor_w4`).
 - **P2P & host-link collectives:** BF16 P2P / FP32 host decode wire with early `pdl_launch_dependents()` (`tp_ar_wire.cuh`), block-32 `Q8_0` (`INT8 + BF16`) sliced prefill all-reduce, striped block-128 LM head with `tp_allmax_f32` global top-64 cutoff sync, and greedy-only Draft-in-Verify.
 
 </details>
 
-**Qwen4-35B-A3B** TP=2 lives on the `qwen4exp-tp2-main` branch (open upstream PR [#2402](https://github.com/jesdga95/basalt/pull/2402)).
+**Upstream PRs on `jesdga95/basalt`:** Mistral 5 single-GPU kernels ([#3827](https://github.com/jesdga95/basalt/pull/3827)), Mistral 5 TP=2 ([#3828](https://github.com/jesdga95/basalt/pull/3828)), and **Qwen4-35B-A3B** TP=2 (merged in [#2402](https://github.com/jesdga95/basalt/pull/2402)).
 
 ## Quality
 
