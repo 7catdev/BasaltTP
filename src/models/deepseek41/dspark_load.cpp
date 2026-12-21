@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include <filesystem>
+
 namespace basalt::models::deepseek41 {
 namespace {
 
@@ -210,15 +212,23 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             }
             keep_asked = raw;
         }
+        std::error_code ec;
+        const uint64_t fsz = (uint64_t) std::filesystem::file_size(exl3_path, ec);
+        if (ec) {
+            err = std::string("dspark: cannot stat BASALT_DSPARK_EXL3: ") + exl3_path;
+            return false;
+        }
         FILE* ef = std::fopen(exl3_path, "rb");
         if (!ef) {
             err = std::string("dspark: cannot open BASALT_DSPARK_EXL3: ") + exl3_path;
             return false;
         }
         struct { char magic[8]; uint32_t ver, ns, ne, nemb, nff, doff; } hdr{};
+        const uint64_t table_end = sizeof(hdr) + (uint64_t) kStages * kExperts * sizeof(Exl3SidecarEntry);
         const bool hok = std::fread(&hdr, sizeof(hdr), 1, ef) == 1 &&
                          std::memcmp(hdr.magic, "DSPXEXL3", 8) == 0 && hdr.ver == 1 &&
-                         hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF;
+                         hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF &&
+                         hdr.doff >= table_end && hdr.doff <= fsz;
         if (!hok) {
             std::fclose(ef);
             err = "dspark: invalid BASALT_DSPARK_EXL3 header";
@@ -232,7 +242,28 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             err = "dspark: truncated BASALT_DSPARK_EXL3 table";
             return false;
         }
+        const uint64_t payload_sz = fsz - exl3_data_off;
+        const uint64_t tiles = (uint64_t) (kN / 16) * (uint64_t) (kFF / 16);
+        const uint64_t vec_bytes = 6ull * (uint64_t) (kN + kFF);
+        for (size_t i = 0; i < exl3_entries.size(); ++i) {
+            const Exl3SidecarEntry& en = exl3_entries[i];
+            const bool k2_ok = en.gu_k2 >= 2 && en.gu_k2 <= 5 && en.d_k2 >= 2 && en.d_k2 <= 5;
+            const uint64_t gu_b = k2_ok ? tiles * 16ull * en.gu_k2 : 0;
+            const uint64_t d_b = k2_ok ? tiles * 16ull * en.d_k2 : 0;
+            const bool layout_ok = k2_ok && (en.off & 255ull) == 0 && en.up_off == gu_b &&
+                                   en.down_off == 2ull * gu_b && en.vec_off == 2ull * gu_b + d_b &&
+                                   en.bytes == en.vec_off + vec_bytes &&
+                                   en.off <= payload_sz && en.bytes <= payload_sz - en.off;
+            if (!layout_ok) {
+                err = "dspark: invalid BASALT_DSPARK_EXL3 entry " + std::to_string(i);
+                return false;
+            }
+        }
         exl3_file = reads->file(exl3_path);
+        if (exl3_file < 0) {
+            err = std::string("dspark: failed to register BASALT_DSPARK_EXL3 reader: ") + exl3_path;
+            return false;
+        }
     }
 
     // a stage's kept experts, and their router rows and biases, in ascending order

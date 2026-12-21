@@ -33,7 +33,7 @@ inline uint64_t latent_row_bytes(CacheFormat f) { return (uint64_t) comp_row_byt
 inline uint64_t index_row_bytes(CacheFormat f) { return (uint64_t) idx_row_bytes(f); }
 /// The format tag of saved caches: 1 the packed rows, 0 fp16 rows.
 inline int cell_format(CacheFormat f) { return f == CacheFormat::Fp8 ? 1 : 0; }
-constexpr int kDecodeTokens = 8;                // tokens one decode call scores at once (indexer workspace rows)
+constexpr int kDecodeTokens = kMaxT;            // tokens one decode call scores at once (indexer workspace rows)
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
