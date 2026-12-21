@@ -280,6 +280,12 @@ __device__ __forceinline__ void mul1_pair_cpasync_wide_v2(
                     }
                     cp_async_commit();
                 }
+                uint2 hv[4], lv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    hv[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    lv[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                }
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -287,8 +293,6 @@ __device__ __forceinline__ void mul1_pair_cpasync_wide_v2(
                 const uint32_t* cur1 = cur0 + 16 * K2;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
                     const uint32_t* t0 = cur0 + i * W;
                     const uint32_t* t1 = cur1 + i * W;
                     uint32_t w0[LW::NW], w1[LW::NW], st[8], a[4];
@@ -296,12 +300,12 @@ __device__ __forceinline__ void mul1_pair_cpasync_wide_v2(
                     for (int j = 0; j < LW::NW; ++j) { w0[j] = t0[lw.idx[j]]; w1[j] = t1[lw.idx[j]]; }
                     lw.states(w0, st);
                     mul1_frag_from_states(st, a);
-                    mma16816(dh0, a, hv.x, hv.y);
-                    mma16816(dl0, a, lv.x, lv.y);
+                    mma16816(dh0, a, hv[i].x, hv[i].y);
+                    mma16816(dl0, a, lv[i].x, lv[i].y);
                     lw.states(w1, st);
                     mul1_frag_from_states(st, a);
-                    mma16816(dh1, a, hv.x, hv.y);
-                    mma16816(dl1, a, lv.x, lv.y);
+                    mma16816(dh1, a, hv[i].x, hv[i].y);
+                    mma16816(dl1, a, lv[i].x, lv[i].y);
                 }
                 __syncwarp();
                 stage ^= 1;
@@ -397,7 +401,7 @@ __device__ __forceinline__ void mul1_pair_cpasync_dyn2_v2(
     if (ec1 < nc) { part0[ec1][gid] = run0[1]; part0[ec1][gid + 8] = run0[3]; part1[ec1][gid] = run1[1]; part1[ec1][gid + 8] = run1[3]; }
 }
 
-template<int NWARP>
+template<int NWARP, bool STATIC_ONLY = false>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 8 ? 3 : 4)
 exl3_mul1_bands_v8_kernel(Mul1V8Args a) {
     __shared__ float part[2][NWARP][8][16];
@@ -447,7 +451,10 @@ exl3_mul1_bands_v8_kernel(Mul1V8Args a) {
                     case 3: mul1_pair_cpasync_narrow_v2<3>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
                     case 4: mul1_pair_cpasync_narrow_v2<4>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
                     case 5: mul1_pair_cpasync_narrow_v2<5>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
-                    default: mul1_pair_cpasync_dyn2_v2<true>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
+                    default:
+                        if constexpr (!STATIC_ONLY)
+                            mul1_pair_cpasync_dyn2_v2<true>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol);
+                        break;
                 }
             } else {
                 switch (k2) {
@@ -455,7 +462,10 @@ exl3_mul1_bands_v8_kernel(Mul1V8Args a) {
                     case 3: mul1_pair_cpasync_wide_v2<3>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
                     case 4: mul1_pair_cpasync_wide_v2<4>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
                     case 5: mul1_pair_cpasync_wide_v2<5>(tiles0, tiles1, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
-                    default: mul1_pair_cpasync_dyn2_v2<false>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol); break;
+                    default:
+                        if constexpr (!STATIC_ONLY)
+                            mul1_pair_cpasync_dyn2_v2<false>(tiles0, tiles1, k2, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre, pol);
+                        break;
                 }
             }
             __syncthreads();
