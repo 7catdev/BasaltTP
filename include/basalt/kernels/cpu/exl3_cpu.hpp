@@ -199,8 +199,11 @@ void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_avx2_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
+void prep_avx512(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_avx512_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+void finish_avx512(float* v, const uint8_t* svh_f16, int r0, int r1);
 void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);

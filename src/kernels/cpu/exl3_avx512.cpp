@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <immintrin.h>
 
@@ -44,16 +45,44 @@ inline __m256i fold512(__m512i v) {
 }
 
 inline void reduce8(const __m256i (&acc)[8], __m256i& lo, __m256i& hi) {
-    __m256i q[2];
-    for (int h = 0; h < 2; ++h) {
-        const __m256i* x = acc + 4 * h;
-        const __m256i b01 = _mm256_add_epi32(_mm256_unpacklo_epi32(x[0], x[1]), _mm256_unpackhi_epi32(x[0], x[1]));
-        const __m256i b23 = _mm256_add_epi32(_mm256_unpacklo_epi32(x[2], x[3]), _mm256_unpackhi_epi32(x[2], x[3]));
-        q[h] = _mm256_add_epi32(_mm256_unpacklo_epi64(b01, b23), _mm256_unpackhi_epi64(b01, b23));
-    }
-    lo = _mm256_permute2x128_si256(q[0], q[1], 0x20);
-    hi = _mm256_permute2x128_si256(q[0], q[1], 0x31);
+    // Pair groups (0..3) in low 256-bit lane and (4..7) in high 256-bit lane: exact same adds as AVX2 in half the ops.
+    const __m512i x0 = _mm512_inserti64x4(_mm512_castsi256_si512(acc[0]), acc[4], 1);
+    const __m512i x1 = _mm512_inserti64x4(_mm512_castsi256_si512(acc[1]), acc[5], 1);
+    const __m512i x2 = _mm512_inserti64x4(_mm512_castsi256_si512(acc[2]), acc[6], 1);
+    const __m512i x3 = _mm512_inserti64x4(_mm512_castsi256_si512(acc[3]), acc[7], 1);
+    const __m512i b01 = _mm512_add_epi32(_mm512_unpacklo_epi32(x0, x1), _mm512_unpackhi_epi32(x0, x1));
+    const __m512i b23 = _mm512_add_epi32(_mm512_unpacklo_epi32(x2, x3), _mm512_unpackhi_epi32(x2, x3));
+    const __m512i q = _mm512_add_epi32(_mm512_unpacklo_epi64(b01, b23), _mm512_unpackhi_epi64(b01, b23));
+    const __m256i q0 = _mm512_castsi512_si256(q);
+    const __m256i q1 = _mm512_extracti64x4_epi64(q, 1);
+    lo = _mm256_permute2x128_si256(q0, q1, 0x20);
+    hi = _mm256_permute2x128_si256(q0, q1, 0x31);
 }
+
+inline void fwht128_512(__m512 (&r)[8]) {
+    for (int i = 0; i < 8; ++i) {
+        __m512 v = r[i], b;
+        b = _mm512_permute_ps(v, 0xB1);
+        v = _mm512_mask_blend_ps(0xAAAAu, _mm512_add_ps(v, b), _mm512_sub_ps(b, v));
+        b = _mm512_permute_ps(v, 0x4E);
+        v = _mm512_mask_blend_ps(0xCCCCu, _mm512_add_ps(v, b), _mm512_sub_ps(b, v));
+        b = _mm512_shuffle_f32x4(v, v, 0xB1);
+        v = _mm512_mask_blend_ps(0xF0F0u, _mm512_add_ps(v, b), _mm512_sub_ps(b, v));
+        b = _mm512_shuffle_f32x4(v, v, 0x4E);
+        r[i] = _mm512_mask_blend_ps(0xFF00u, _mm512_add_ps(v, b), _mm512_sub_ps(b, v));
+    }
+    for (int len = 1; len < 8; len <<= 1)
+        for (int i = 0; i < 8; i += len << 1)
+            for (int j = i; j < i + len; ++j) {
+                const __m512 a = r[j], c = r[j + len];
+                r[j] = _mm512_add_ps(a, c);
+                r[j + len] = _mm512_sub_ps(a, c);
+            }
+    const __m512 scale = _mm512_set1_ps(1.0f / std::sqrt((float) kExl3Had));
+    for (int i = 0; i < 8; ++i) r[i] = _mm512_mul_ps(r[i], scale);
+}
+
+inline __m512 f16x16(const uint8_t* p) { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) p)); }
 
 inline void prefetch_t0(const uint8_t* pf, size_t bytes) {
     // Non-temporal prefetch avoids evicting qpb/vt tables in L1/L2 on streaming cold-DRAM experts
@@ -356,6 +385,55 @@ void rows_sh_512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
 }
 
 }  // namespace
+
+void prep_avx512_blocks(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
+    alignas(64) static const uint16_t kSlotIdx[32] = {
+        kExl3Slot[0],  kExl3Slot[1],  kExl3Slot[2],  kExl3Slot[3],  kExl3Slot[4],  kExl3Slot[5],  kExl3Slot[6],  kExl3Slot[7],
+        kExl3Slot[8],  kExl3Slot[9],  kExl3Slot[10], kExl3Slot[11], kExl3Slot[12], kExl3Slot[13], kExl3Slot[14], kExl3Slot[15],
+        kExl3Slot[16], kExl3Slot[17], kExl3Slot[18], kExl3Slot[19], kExl3Slot[20], kExl3Slot[21], kExl3Slot[22], kExl3Slot[23],
+        kExl3Slot[24], kExl3Slot[25], kExl3Slot[26], kExl3Slot[27], kExl3Slot[28], kExl3Slot[29], kExl3Slot[30], kExl3Slot[31],
+    };
+    const __m512i slot_ix = _mm512_load_si512((const __m512i*) kSlotIdx);
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    for (int b = b0; b < b1; ++b) {
+        __m512 r[8];
+        for (int i = 0; i < 8; ++i)
+            r[i] = _mm512_mul_ps(_mm512_loadu_ps(x + b * kExl3Had + 16 * i), f16x16(suh_f16 + 2 * (b * kExl3Had + 16 * i)));
+        fwht128_512(r);
+        __m512 m = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r[0]), abs_mask));
+        for (int i = 1; i < 8; ++i)
+            m = _mm512_max_ps(m, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(r[i]), abs_mask)));
+        const float amax = _mm512_reduce_max_ps(m);
+        const bool live = amax >= kExl3MinAmax;
+        const __m512 inv = _mm512_set1_ps(live ? 32767.0f / amax : 0.0f);
+        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        __m512i qs = _mm512_setzero_si512();
+        for (int kt = 0; kt < 8; ++kt) {
+            const __m512i q32 = _mm512_cvtps_epi32(_mm512_mul_ps(r[kt], inv));
+            qs = _mm512_add_epi32(qs, q32);
+            const __m256i q16 = _mm512_cvtepi32_epi16(q32);
+            _mm512_store_si512((__m512i*) a.qp[8 * b + kt],
+                               _mm512_permutexvar_epi16(slot_ix, _mm512_castsi256_si512(q16)));
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), q16);
+        }
+        a.qs[b] = _mm512_reduce_add_epi32(qs);
+    }
+}
+
+void prep_avx512(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    prep_avx512_blocks(x, suh_f16, 0, n / kExl3Had, a);
+    exl3_prep_finish_off(n, a);
+}
+
+void finish_avx512(float* v, const uint8_t* svh_f16, int r0, int r1) {
+    for (int b = r0; b < r1; b += kExl3Had) {
+        __m512 r[8];
+        for (int i = 0; i < 8; ++i) r[i] = _mm512_loadu_ps(v + b + 16 * i);
+        fwht128_512(r);
+        for (int i = 0; i < 8; ++i)
+            _mm512_storeu_ps(v + b + 16 * i, _mm512_mul_ps(r[i], f16x16(svh_f16 + 2 * (b + 16 * i))));
+    }
+}
 
 void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
 #if defined(__AVX512VNNI__) && defined(__AVX512VBMI__)

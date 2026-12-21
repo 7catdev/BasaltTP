@@ -182,7 +182,11 @@ void exl3_prep_finish_off(int n, Exl3Act& a) noexcept {
 
 void exl3_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
     if (b0 >= b1) return;
-    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+    if (isa == Exl3Isa::avx512) {
+        exl3_detail::prep_avx512_blocks(x, suh_f16, b0, b1, a);
+        return;
+    }
+    if (isa == Exl3Isa::avx2) {
         exl3_detail::prep_avx2_blocks(x, suh_f16, b0, b1, a);
         return;
     }
@@ -221,7 +225,11 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
             return;
         }
     }
-    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+    if (isa == Exl3Isa::avx512) {
+        exl3_detail::prep_avx512(x, suh_f16, n, a);
+        return;
+    }
+    if (isa == Exl3Isa::avx2) {
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
@@ -263,7 +271,11 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) 
             return;
         }
     }
-    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+    if (isa == Exl3Isa::avx512) {
+        exl3_detail::finish_avx512(v, svh_f16, r0, r1);
+        return;
+    }
+    if (isa == Exl3Isa::avx2) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
         return;
     }
