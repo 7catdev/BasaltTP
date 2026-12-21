@@ -398,7 +398,7 @@ __device__ __forceinline__ void mul1_pair_cpasync_dyn2_v2(
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 4 : 3)
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 8 ? 3 : 4)
 exl3_mul1_bands_v8_kernel(Mul1V8Args a) {
     __shared__ float part[2][NWARP][8][16];
     alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];
@@ -526,7 +526,7 @@ __device__ __forceinline__ void mul1_band_rows_dyn2(const uint32_t* __restrict__
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 6 : 4)
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 5 ? 6 : (NWARP == 6 ? 5 : 4))
 exl3_mul1_rows_v8_kernel(Mul1V8Args a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;

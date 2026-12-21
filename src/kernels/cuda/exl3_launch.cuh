@@ -47,6 +47,7 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
+    else if (nb % 6 == 0) launch_rows_w<6>(k2, grid, s, a);
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
@@ -145,12 +146,13 @@ bool try_launch_mul1_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         pos += b.count;
     }
     a.n_buckets = out_bi;
-    // Match launch_rows's NWARP choice (5 if nb % 5 == 0, else 8) so output is bit-exact with exl3_rows_kernel.
+    // Match launch_rows's NWARP choice (5 if nb % 5 == 0, 6 if nb % 6 == 0, else 8) so output is bit-exact with exl3_rows_kernel.
     const int gy = total > 65535 ? 65535 : total;
     const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 512);
     const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = n_in / kHad;
     if (nb % 5 == 0) launch_mul1_v8_w<5>(grid, s, a, use_band_pair);
+    else if (nb % 6 == 0) launch_mul1_v8_w<6>(grid, s, a, use_band_pair);
     else launch_mul1_v8_w<8>(grid, s, a, use_band_pair);
     return true;
 }
