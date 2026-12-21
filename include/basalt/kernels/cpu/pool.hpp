@@ -218,7 +218,9 @@ private:
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
-    void native_gu_range(int e, int r0, int r1);
+    void native_gu_range(int e, int r0, int r1, int which = -1);
+    void gu_rows_done(int e, int r0, int r1, int which = -1);
+    void down_rows_done(int e, int r0, int r1);
     void native_quantize(int e);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
@@ -334,6 +336,7 @@ private:
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
+    bool fused_exl3_ = false;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;
@@ -349,7 +352,9 @@ private:
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
+    struct FusedBlocks;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
+    std::vector<std::unique_ptr<FusedBlocks>> fused_blocks_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

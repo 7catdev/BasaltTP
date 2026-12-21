@@ -174,6 +174,46 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
         }
 }
 
+void exl3_prep_finish_off(int n, Exl3Act& a) noexcept {
+    float sum = 0.0f;
+    for (int b = 0; b < n / kExl3Had; ++b) sum = std::fma((float) a.qs[b], a.d[b], sum);
+    a.off = sum * kExl3Offset;
+}
+
+void exl3_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
+    if (b0 >= b1) return;
+    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+        exl3_detail::prep_avx2_blocks(x, suh_f16, b0, b1, a);
+        return;
+    }
+    alignas(64) float v[kExl3Had];
+    for (int b = b0; b < b1; ++b) {
+        const int off = b * kExl3Had;
+        for (int i = 0; i < kExl3Had; ++i) v[i] = x[off + i] * f16(suh_f16, off + i);
+        hadamard128(v, kExl3Had);
+        float amax = 0.0f;
+        for (int i = 0; i < kExl3Had; ++i) {
+            const float m = std::fabs(v[i]);
+            if (m > amax) amax = m;
+        }
+        const bool live = amax >= kExl3MinAmax;
+        const float inv = live ? 32767.0f / amax : 0.0f;
+        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        int32_t qs = 0;
+        for (int kt = 0; kt < 8; ++kt) {
+            int16_t q[16];
+            for (int i = 0; i < 16; ++i) {
+                q[i] = (int16_t) std::lrintf(v[16 * kt + i] * inv);
+                qs += q[i];
+            }
+            int16_t* qp = a.qp[8 * b + kt];
+            for (int s = 0; s < 32; ++s) qp[s] = q[kExl3Slot[s]];
+            std::memcpy(a.qi + 16 * (8 * b + kt), q, 32);
+        }
+        a.qs[b] = qs;
+    }
+}
+
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
     if constexpr (platform::kArm64) {
         if (isa == Exl3Isa::neon) {
@@ -185,34 +225,8 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
-    alignas(64) float vb[kExl3Had];
-    float sum = 0.0f;
-    for (int b = 0; b < n / kExl3Had; ++b) {
-        for (int i = 0; i < kExl3Had; ++i) vb[i] = x[b * kExl3Had + i] * f16(suh_f16, b * kExl3Had + i);
-        hadamard128(vb, kExl3Had);
-        float amax = 0.0f;
-        for (int i = 0; i < kExl3Had; ++i) {
-            const float m = std::fabs(vb[i]);
-            if (m > amax) amax = m;
-        }
-        const bool live = amax >= kExl3MinAmax;   // else exact zeros (32767 / amax may not be finite)
-        const float inv = live ? 32767.0f / amax : 0.0f;
-        a.d[b] = live ? amax / 32767.0f : 0.0f;
-        int32_t qs = 0;
-        for (int kt = 0; kt < 8; ++kt) {
-            int16_t q[16];
-            for (int i = 0; i < 16; ++i) {
-                q[i] = (int16_t) std::lrintf(vb[16 * kt + i] * inv);
-                qs += q[i];
-            }
-            int16_t* qp = a.qp[8 * b + kt];
-            for (int s = 0; s < 32; ++s) qp[s] = q[kExl3Slot[s]];
-            std::memcpy(a.qi + 16 * (8 * b + kt), q, 32);
-        }
-        a.qs[b] = qs;
-        sum = std::fma((float) qs, a.d[b], sum);
-    }
-    a.off = sum * kExl3Offset;
+    exl3_prep_blocks(isa, x, suh_f16, 0, n / kExl3Had, a);
+    exl3_prep_finish_off(n, a);
 }
 
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
@@ -372,6 +386,58 @@ void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
         exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
         exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
     }
+}
+
+void exl3_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* act,
+                              int nt, float* const* out, int r0, int r1, bool is_up) {
+    r0 = up16(r0);
+    r1 = up16(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd;
+    const uint8_t* w = blob + (is_up ? f.up_off : 0);
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.gu_type, w, ne, act + t0, n, out + t0, r0, r1);
+    }
+}
+
+void exl3_gu_finish_prep_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                                float* const* u_buf, Exl3Act* const* d_act, int b0, int b1) {
+    const int r0 = b0 * kExl3Had, r1 = b1 * kExl3Had;
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* svh_g = vec + 2 * ne;
+    const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    const uint8_t* suh_d = vec + 4 * (ne + nf);
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, g_buf[t], svh_g, r0, r1);
+        exl3_finish(isa, u_buf[t], svh_u, r0, r1);
+        for (int r = r0; r < r1; ++r) g_buf[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+        exl3_prep_blocks(isa, g_buf[t], suh_d, b0, b1, *d_act[t]);
+    }
+}
+
+void exl3_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act,
+                                int nt, float* const* out, int r0, int r1) {
+    r0 = up16(r0);
+    r1 = up16(r1);
+    if (r0 >= r1) return;
+    const int nf = (int) f.n_ff;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        exl3_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, n, out + t0, r0, r1);
+    }
+}
+
+void exl3_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out,
+                             int b0, int b1) {
+    const int r0 = b0 * kExl3Had, r1 = b1 * kExl3Had;
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    for (int t = 0; t < nt; ++t) exl3_finish(isa, out[t], svh_d, r0, r1);
 }
 
 void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
