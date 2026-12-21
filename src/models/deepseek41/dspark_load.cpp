@@ -338,7 +338,34 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1)) {
+        err = "dspark: out of device memory (Markov tables)";
+        return false;
+    }
+    const char* mfp8_env = std::getenv("BASALT_DSPARK_MARKOV_FP8");
+    if (mfp8_env && std::atoi(mfp8_env) != 0) {
+        const size_t w2_bytes = bytes_of(*t2);
+        const int n_vocab = (int) (w2_bytes / ((size_t) kMarkovR * 2));
+        std::vector<uint16_t> h_w2(w2_bytes / 2);
+        FILE* mf = std::fopen(section.path.c_str(), "rb");
+        const uint64_t foff = section.offset + g->data_start() + t2->offset;
+        const bool rok = mf && fseeko(mf, (off_t) foff, SEEK_SET) == 0 &&
+                         std::fread(h_w2.data(), 1, w2_bytes, mf) == w2_bytes;
+        if (mf) std::fclose(mf);
+        if (!rok) {
+            err = "dspark: cannot read markov_w2.weight for FP8 quantization";
+            return false;
+        }
+        std::vector<uint8_t> h_fp8((size_t) n_vocab * kMarkovR);
+        std::vector<float> h_sc((size_t) n_vocab);
+        dspark_markov_quant_w2_fp8_host(h_w2.data(), h_fp8.data(), h_sc.data(), n_vocab);
+        if (!upload(h_fp8.data(), h_fp8.size(), (void**) &w2_fp8) ||
+            !upload(h_sc.data(), h_sc.size() * sizeof(float), (void**) &w2_sc)) {
+            err = "dspark: out of device memory (FP8 Markov w2)";
+            return false;
+        }
+        kept_note += " [markov_w2 FP8]";
+    } else if (!upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }

@@ -112,13 +112,21 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     for (int i = 0; i < n; ++i) {
         const float* chp = conf_hp + (size_t) i * kMarkovR;
         if (draw_stochastic) {
-            dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
-                                    dconf + i, st);
+            if (w2_fp8)
+                dspark_markov_bias_conf_fp8(w1, w2_fp8, w2_sc, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i,
+                                            (int) V, col, dconf + i, st);
+            else
+                dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
+                                        dconf + i, st);
             dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                               d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
         } else {
-            dspark_markov_step_greedy(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V,
-                                      dtok + i + 1, dconf + i, markov_ws, st);
+            if (w2_fp8)
+                dspark_markov_step_greedy_fp8(w1, w2_fp8, w2_sc, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i,
+                                              (int) V, dtok + i + 1, dconf + i, markov_ws, st);
+            else
+                dspark_markov_step_greedy(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V,
+                                          dtok + i + 1, dconf + i, markov_ws, st);
         }
     }
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
@@ -272,12 +280,20 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     if (n > 0) after(br_st, st, ev_br[1]);
     for (int i = 0; i < n; ++i) {
         if (draw_stochastic) {
-            dspark_markov_bias_conf_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
-                                          col, dconf, st);
+            if (w2_fp8)
+                dspark_markov_bias_conf_batch_fp8(w1, w2_fp8, w2_sc, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i,
+                                                  (int) V, S, n, kT, col, dconf, st);
+            else
+                dspark_markov_bias_conf_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n,
+                                              kT, col, dconf, st);
             dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
         } else {
-            dspark_markov_step_greedy_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
-                                            dconf, markov_ws, st);
+            if (w2_fp8)
+                dspark_markov_step_greedy_batch_fp8(w1, w2_fp8, w2_sc, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i,
+                                                    (int) V, S, n, kT, dconf, markov_ws, st);
+            else
+                dspark_markov_step_greedy_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n,
+                                                kT, dconf, markov_ws, st);
         }
     }
     cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);

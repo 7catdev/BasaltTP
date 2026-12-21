@@ -2,12 +2,17 @@
 // DSpark drafter (see dspark_kernels.hpp).
 #include "models/deepseek41/dspark_kernels.hpp"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -74,6 +79,57 @@ __device__ __forceinline__ void unpack_bf16_u4(const uint4& q, float (&wv)[8]) {
     }
 }
 
+template <bool FP8>
+struct W2Vec {
+    using type = typename std::conditional<FP8, uint2, uint4>::type;
+};
+
+template <bool FP8>
+__device__ __forceinline__ typename W2Vec<FP8>::type load_w2_vec(const void* __restrict__ w2, int v, int lane) {
+    if constexpr (FP8) {
+        return __ldg(reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(w2) + (size_t) v * kMarkovRank + lane * 8));
+    } else {
+        return __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(w2) + (size_t) v * kMarkovRank + lane * 8));
+    }
+}
+
+template <bool FP8>
+__device__ __forceinline__ void unpack_w2_vec(const typename W2Vec<FP8>::type& q, float (&wv)[8]) {
+    if constexpr (FP8) {
+        const auto* p = reinterpret_cast<const __nv_fp8x2_storage_t*>(&q);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(p[j], __NV_E4M3);
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+            wv[2 * j] = f.x;
+            wv[2 * j + 1] = f.y;
+        }
+    } else {
+        unpack_bf16_u4(q, wv);
+    }
+}
+
+template <bool FP8>
+__device__ __forceinline__ float dot_w2_vec(const typename W2Vec<FP8>::type& q, const float (&pr)[8]) {
+    if constexpr (FP8) {
+        float wv[8];
+        unpack_w2_vec<true>(q, wv);
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s += wv[2 * j] * pr[2 * j];
+            s += wv[2 * j + 1] * pr[2 * j + 1];
+        }
+        return warp_sum(s);
+    } else {
+        return dot_bf16_u4(q, pr);
+    }
+}
+
+__device__ __forceinline__ float row_scale(const float* __restrict__ w2_sc, int v) {
+    return w2_sc ? __ldg(w2_sc + v) : 1.f;
+}
+
 __device__ __forceinline__ void finalize_batch_argmax(const float (&sv)[kDsparkMaxBatchSlots][8],
                                                       const int32_t (&si)[kDsparkMaxBatchSlots][8], int n_slots,
                                                       int warp, int lane, int32_t* __restrict__ dtok_batch,
@@ -136,8 +192,10 @@ __global__ void __launch_bounds__(256) k_conf_h(const float* __restrict__ w, con
     conf_hp[((size_t) s * conf_stride + i) * kMarkovRank + threadIdx.x] = acc;
 }
 
+template <bool FP8>
 __global__ void __launch_bounds__(256) k_markov_step_greedy(const uint16_t* __restrict__ w1,
-                                                            const uint16_t* __restrict__ w2,
+                                                            const void* __restrict__ w2,
+                                                            const float* __restrict__ w2_sc,
                                                             const float* __restrict__ logits,
                                                             const float* __restrict__ conf_w_tail,
                                                             const float* __restrict__ conf_hp_row,
@@ -173,11 +231,11 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy(const uint16_t* __re
     const int step_v = total_warps * kUnroll;
     const int limit_u = n_vocab - (kUnroll - 1);
     for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+        typename W2Vec<FP8>::type qs[kUnroll];
         float lv[kUnroll];
+        float sc[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+        for (int u = 0; u < kUnroll; ++u) qs[u] = load_w2_vec<FP8>(w2, v + u, lane);
         if (lane == 0) {
             if (aligned4) {
                 const float4 f4 = __ldg(reinterpret_cast<const float4*>(logits + v));
@@ -189,21 +247,30 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy(const uint16_t* __re
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(logits + v + u);
             }
+            if constexpr (FP8) {
+                const float4 s4 = aligned4 ? __ldg(reinterpret_cast<const float4*>(w2_sc + v))
+                                           : make_float4(__ldg(w2_sc + v), __ldg(w2_sc + v + 1),
+                                                         __ldg(w2_sc + v + 2), __ldg(w2_sc + v + 3));
+                sc[0] = s4.x;
+                sc[1] = s4.y;
+                sc[2] = s4.z;
+                sc[3] = s4.w;
+            }
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            const float s = dot_bf16_u4(qs[u], pr);
+            const float s = dot_w2_vec<FP8>(qs[u], pr);
             if (lane == 0) {
-                const float val = lv[u] + s;
+                const float val = FP8 ? (lv[u] + s * sc[u]) : (lv[u] + s);
                 if (argmax_better(val, v + u, bv, bi)) bv = val, bi = v + u;
             }
         }
     }
     for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
-        const float s = dot_bf16_u4(q, pr);
+        const typename W2Vec<FP8>::type q = load_w2_vec<FP8>(w2, v, lane);
+        const float s = dot_w2_vec<FP8>(q, pr);
         if (lane == 0) {
-            const float val = __ldg(logits + v) + s;
+            const float val = __ldg(logits + v) + (FP8 ? s * row_scale(w2_sc, v) : s);
             if (argmax_better(val, v, bv, bi)) bv = val, bi = v;
         }
     }
@@ -249,9 +316,10 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy(const uint16_t* __re
 }
 
 // Register-accumulated batched fused Markov + conf + argmax for small slot counts (NSLOTS in 2..4).
-template <int NSLOTS>
+template <int NSLOTS, bool FP8 = false>
 __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
-    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
+    const uint16_t* __restrict__ w1, const void* __restrict__ w2, const float* __restrict__ w2_sc,
+    const float* __restrict__ logits,
     const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, int32_t* __restrict__ dtok_batch,
     int tok_stride, int step_i, int n_vocab, int slot_logit_rows, int conf_stride, float* __restrict__ dconf_batch,
     FusedMarkovWs* __restrict__ ws) {
@@ -294,14 +362,14 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
     const int step_v = total_warps * kUnroll;
     const int limit_u = n_vocab - (kUnroll - 1);
     for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+        typename W2Vec<FP8>::type qs[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+        for (int u = 0; u < kUnroll; ++u) qs[u] = load_w2_vec<FP8>(w2, v + u, lane);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             float wv[8];
-            unpack_bf16_u4(qs[u], wv);
+            unpack_w2_vec<FP8>(qs[u], wv);
+            const float sc = FP8 ? row_scale(w2_sc, v + u) : 1.f;
             const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
 #pragma unroll
             for (int s = 0; s < NSLOTS; ++s) {
@@ -313,7 +381,7 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
                 }
                 acc = warp_sum(acc);
                 if (lane == 0) {
-                    const float val = __ldg(log_p) + acc;
+                    const float val = __ldg(log_p) + (FP8 ? acc * sc : acc);
                     if (argmax_better(val, v + u, bv[s], bi[s])) bv[s] = val, bi[s] = v + u;
                 }
                 log_p += log_stride;
@@ -321,9 +389,10 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
         }
     }
     for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
+        const typename W2Vec<FP8>::type q = load_w2_vec<FP8>(w2, v, lane);
         float wv[8];
-        unpack_bf16_u4(q, wv);
+        unpack_w2_vec<FP8>(q, wv);
+        const float sc = FP8 ? row_scale(w2_sc, v) : 1.f;
         const float* log_p = logits + ((size_t) step_i * n_vocab + v);
 #pragma unroll
         for (int s = 0; s < NSLOTS; ++s) {
@@ -335,7 +404,7 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
             }
             acc = warp_sum(acc);
             if (lane == 0) {
-                const float val = __ldg(log_p) + acc;
+                const float val = __ldg(log_p) + (FP8 ? acc * sc : acc);
                 if (argmax_better(val, v, bv[s], bi[s])) bv[s] = val, bi[s] = v;
             }
             log_p += log_stride;
@@ -355,8 +424,10 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
 
 // Lane-owned batched fused Markov + conf + argmax for n_slots in 5..8 (also handles 1..8): lane s holds (my_bv, my_bi)
 // for slot s, keeping register usage low and loading all slots' logits in parallel.
+template <bool FP8 = false>
 __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
-    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
+    const uint16_t* __restrict__ w1, const void* __restrict__ w2, const float* __restrict__ w2_sc,
+    const float* __restrict__ logits,
     const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, int32_t* __restrict__ dtok_batch,
     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride, bool aligned4,
     float* __restrict__ dconf_batch, FusedMarkovWs* __restrict__ ws) {
@@ -394,11 +465,10 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
     const int step_v = total_warps * kUnroll;
     const int limit_u = n_vocab - (kUnroll - 1);
     for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+        typename W2Vec<FP8>::type qs[kUnroll];
         float lv[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+        for (int u = 0; u < kUnroll; ++u) qs[u] = load_w2_vec<FP8>(w2, v + u, lane);
         if (my_log_base) {
             if (aligned4) {
                 const float4 f4 = __ldg(reinterpret_cast<const float4*>(my_log_base + v));
@@ -414,7 +484,8 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             float wv[8];
-            unpack_bf16_u4(qs[u], wv);
+            unpack_w2_vec<FP8>(qs[u], wv);
+            const float sc = FP8 ? row_scale(w2_sc, v + u) : 1.f;
             for (int s = 0; s < n_slots; ++s) {
                 float acc = 0.f;
 #pragma unroll
@@ -424,17 +495,18 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
                 }
                 acc = warp_sum(acc);
                 if (lane == s) {
-                    const float val = lv[u] + acc;
+                    const float val = lv[u] + (FP8 ? acc * sc : acc);
                     if (argmax_better(val, v + u, my_bv, my_bi)) my_bv = val, my_bi = v + u;
                 }
             }
         }
     }
     for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
+        const typename W2Vec<FP8>::type q = load_w2_vec<FP8>(w2, v, lane);
         const float lv0 = my_log_base ? __ldg(my_log_base + v) : 0.f;
         float wv[8];
-        unpack_bf16_u4(q, wv);
+        unpack_w2_vec<FP8>(q, wv);
+        const float sc = FP8 ? row_scale(w2_sc, v) : 1.f;
         for (int s = 0; s < n_slots; ++s) {
             float acc = 0.f;
 #pragma unroll
@@ -444,7 +516,7 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
             }
             acc = warp_sum(acc);
             if (lane == s) {
-                const float val = lv0 + acc;
+                const float val = lv0 + (FP8 ? acc * sc : acc);
                 if (argmax_better(val, v, my_bv, my_bi)) my_bv = val, my_bi = v;
             }
         }
@@ -459,8 +531,10 @@ __global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
 }
 
 // Fused gather + confidence + Markov bias writing `col` for stochastic sampling (solo).
+template <bool FP8 = false>
 __global__ void __launch_bounds__(256) k_markov_bias_conf(const uint16_t* __restrict__ w1,
-                                                          const uint16_t* __restrict__ w2,
+                                                          const void* __restrict__ w2,
+                                                          const float* __restrict__ w2_sc,
                                                           const float* __restrict__ logits,
                                                           const float* __restrict__ conf_w_tail,
                                                           const float* __restrict__ conf_hp_row,
@@ -488,11 +562,11 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf(const uint16_t* __rest
     const int step_v = total_warps * kUnroll;
     const int limit_u = n_vocab - (kUnroll - 1);
     for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+        typename W2Vec<FP8>::type qs[kUnroll];
         float lv[kUnroll];
+        float sc[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+        for (int u = 0; u < kUnroll; ++u) qs[u] = load_w2_vec<FP8>(w2, v + u, lane);
         if (lane == 0) {
             if (aligned4) {
                 const float4 f4 = __ldg(reinterpret_cast<const float4*>(logits + v));
@@ -504,23 +578,34 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf(const uint16_t* __rest
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(logits + v + u);
             }
+            if constexpr (FP8) {
+                const float4 s4 = aligned4 ? __ldg(reinterpret_cast<const float4*>(w2_sc + v))
+                                           : make_float4(__ldg(w2_sc + v), __ldg(w2_sc + v + 1),
+                                                         __ldg(w2_sc + v + 2), __ldg(w2_sc + v + 3));
+                sc[0] = s4.x;
+                sc[1] = s4.y;
+                sc[2] = s4.z;
+                sc[3] = s4.w;
+            }
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-            const float s = dot_bf16_u4(qs[u], pr);
-            if (lane == 0) col[v + u] = lv[u] + s;
+            const float s = dot_w2_vec<FP8>(qs[u], pr);
+            if (lane == 0) col[v + u] = lv[u] + (FP8 ? s * sc[u] : s);
         }
     }
     for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
-        const float s = dot_bf16_u4(q, pr);
-        if (lane == 0) col[v] = __ldg(logits + v) + s;
+        const typename W2Vec<FP8>::type q = load_w2_vec<FP8>(w2, v, lane);
+        const float s = dot_w2_vec<FP8>(q, pr);
+        if (lane == 0) col[v] = __ldg(logits + v) + (FP8 ? s * row_scale(w2_sc, v) : s);
     }
 }
 
 // Fused gather + confidence + Markov bias writing `col_batch` for stochastic sampling (batched).
+template <bool FP8 = false>
 __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
-    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
+    const uint16_t* __restrict__ w1, const void* __restrict__ w2, const float* __restrict__ w2_sc,
+    const float* __restrict__ logits,
     const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, const int32_t* __restrict__ dtok_batch,
     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride,
     float* __restrict__ col_batch, float* __restrict__ dconf_batch) {
@@ -551,14 +636,14 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
     const int step_v = total_warps * kUnroll;
     const int limit_u = n_vocab - (kUnroll - 1);
     for (; v < limit_u; v += step_v) {
-        uint4 qs[kUnroll];
+        typename W2Vec<FP8>::type qs[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u)
-            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
+        for (int u = 0; u < kUnroll; ++u) qs[u] = load_w2_vec<FP8>(w2, v + u, lane);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             float wv[8];
-            unpack_bf16_u4(qs[u], wv);
+            unpack_w2_vec<FP8>(qs[u], wv);
+            const float sc = FP8 ? row_scale(w2_sc, v + u) : 1.f;
             const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
             float* col_p = col_batch + (v + u);
             for (int s = 0; s < n_slots; ++s) {
@@ -569,16 +654,17 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
                     acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
                 }
                 acc = warp_sum(acc);
-                if (lane == 0) *col_p = __ldg(log_p) + acc;
+                if (lane == 0) *col_p = __ldg(log_p) + (FP8 ? acc * sc : acc);
                 log_p += log_stride;
                 col_p += (size_t) n_vocab;
             }
         }
     }
     for (; v < n_vocab; ++v) {
-        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
+        const typename W2Vec<FP8>::type q = load_w2_vec<FP8>(w2, v, lane);
         float wv[8];
-        unpack_bf16_u4(q, wv);
+        unpack_w2_vec<FP8>(q, wv);
+        const float sc = FP8 ? row_scale(w2_sc, v) : 1.f;
         const float* log_p = logits + ((size_t) step_i * n_vocab + v);
         float* col_p = col_batch + v;
         for (int s = 0; s < n_slots; ++s) {
@@ -589,7 +675,7 @@ __global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
                 acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
             }
             acc = warp_sum(acc);
-            if (lane == 0) *col_p = __ldg(log_p) + acc;
+            if (lane == 0) *col_p = __ldg(log_p) + (FP8 ? acc * sc : acc);
             log_p += log_stride;
             col_p += (size_t) n_vocab;
         }
@@ -608,46 +694,101 @@ void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int 
     check_cuda("dspark_conf_h");
 }
 
+void dspark_markov_quant_w2_fp8_host(const uint16_t* w2_bf16, uint8_t* w2_fp8, float* w2_sc, int n_vocab) {
+    for (int v = 0; v < n_vocab; ++v) {
+        const uint16_t* row = w2_bf16 + (size_t) v * kMarkovRank;
+        float amax = 0.f;
+        for (int k = 0; k < kMarkovRank; ++k) {
+            const uint32_t u = (uint32_t) row[k] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            amax = std::fmax(amax, std::fabs(f));
+        }
+        const float sc = amax > 0.f ? (amax / 448.f) : 0.f;
+        const float inv = sc > 0.f ? (1.f / sc) : 0.f;
+        w2_sc[v] = sc;
+        uint8_t* dst = w2_fp8 + (size_t) v * kMarkovRank;
+        for (int k = 0; k < kMarkovRank; ++k) {
+            const uint32_t u = (uint32_t) row[k] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            dst[k] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(f * inv, __NV_SATFINITE, __NV_E4M3));
+        }
+    }
+}
+
 void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                                const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream) {
     if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_step_greedy: empty vocab");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
     const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
-    k_markov_step_greedy<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        w1, w2, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, tok_out, conf_out,
+    k_markov_step_greedy<false><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2, nullptr, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, tok_out, conf_out,
         static_cast<FusedMarkovWs*>(workspace));
     check_cuda("dspark_markov_step_greedy");
 }
 
-void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
-                                     const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
-                                     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
-                                     int conf_stride, float* dconf_batch, void* workspace, void* stream) {
+void dspark_markov_step_greedy_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc, const float* logits,
+                                   const float* conf_w_tail, const float* conf_hp_row, const int32_t* tok_in,
+                                   int n_vocab, int32_t* tok_out, float* conf_out, void* workspace, void* stream) {
+    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_step_greedy_fp8: empty vocab");
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
+    k_markov_step_greedy<true><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2_fp8, w2_sc, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, tok_out, conf_out,
+        static_cast<FusedMarkovWs*>(workspace));
+    check_cuda("dspark_markov_step_greedy_fp8");
+}
+
+namespace {
+template <bool FP8>
+void launch_greedy_batch(const uint16_t* w1, const void* w2, const float* w2_sc, const float* logits,
+                         const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch, int tok_stride,
+                         int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride,
+                         float* dconf_batch, void* workspace, void* stream) {
     if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
         throw std::invalid_argument("dspark_markov_step_greedy_batch: shape");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
     auto* ws = static_cast<FusedMarkovWs*>(workspace);
     auto st = (cudaStream_t) stream;
     if (n_slots == 2) {
-        k_markov_step_greedy_batch_reg<2><<<(unsigned) blocks, 256, 0, st>>>(
-            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
+        k_markov_step_greedy_batch_reg<2, FP8><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
             conf_stride, dconf_batch, ws);
     } else if (n_slots == 3) {
-        k_markov_step_greedy_batch_reg<3><<<(unsigned) blocks, 256, 0, st>>>(
-            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
+        k_markov_step_greedy_batch_reg<3, FP8><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
             conf_stride, dconf_batch, ws);
     } else if (n_slots == 4) {
-        k_markov_step_greedy_batch_reg<4><<<(unsigned) blocks, 256, 0, st>>>(
-            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
+        k_markov_step_greedy_batch_reg<4, FP8><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
             conf_stride, dconf_batch, ws);
     } else {
         const bool aligned4 = (n_vocab % 4 == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
-        k_markov_step_greedy_batch_lane<<<(unsigned) blocks, 256, 0, st>>>(
-            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
-            conf_stride, aligned4, dconf_batch, ws);
+        k_markov_step_greedy_batch_lane<FP8><<<(unsigned) blocks, 256, 0, st>>>(
+            w1, w2, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots,
+            slot_logit_rows, conf_stride, aligned4, dconf_batch, ws);
     }
-    check_cuda("dspark_markov_step_greedy_batch");
+    check_cuda(FP8 ? "dspark_markov_step_greedy_batch_fp8" : "dspark_markov_step_greedy_batch");
+}
+}  // namespace
+
+void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
+                                     const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
+                                     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
+                                     int conf_stride, float* dconf_batch, void* workspace, void* stream) {
+    launch_greedy_batch<false>(w1, w2, nullptr, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab,
+                               n_slots, slot_logit_rows, conf_stride, dconf_batch, workspace, stream);
+}
+
+void dspark_markov_step_greedy_batch_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc,
+                                         const float* logits, const float* conf_w_tail, const float* conf_hp,
+                                         int32_t* dtok_batch, int tok_stride, int step_i, int n_vocab, int n_slots,
+                                         int slot_logit_rows, int conf_stride, float* dconf_batch, void* workspace,
+                                         void* stream) {
+    launch_greedy_batch<true>(w1, w2_fp8, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab,
+                              n_slots, slot_logit_rows, conf_stride, dconf_batch, workspace, stream);
 }
 
 void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
@@ -656,9 +797,20 @@ void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float
     if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_bias_conf: empty vocab");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
     const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
-    k_markov_bias_conf<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        w1, w2, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, col, conf_out);
+    k_markov_bias_conf<false><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2, nullptr, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, col, conf_out);
     check_cuda("dspark_markov_bias_conf");
+}
+
+void dspark_markov_bias_conf_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc, const float* logits,
+                                 const float* conf_w_tail, const float* conf_hp_row, const int32_t* tok_in,
+                                 int n_vocab, float* col, float* conf_out, void* stream) {
+    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_bias_conf_fp8: empty vocab");
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
+    k_markov_bias_conf<true><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2_fp8, w2_sc, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, col, conf_out);
+    check_cuda("dspark_markov_bias_conf_fp8");
 }
 
 void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
@@ -668,10 +820,24 @@ void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const
     if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
         throw std::invalid_argument("dspark_markov_bias_conf_batch: shape");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
-    k_markov_bias_conf_batch<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
-        conf_stride, col_batch, dconf_batch);
+    k_markov_bias_conf_batch<false><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2, nullptr, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots,
+        slot_logit_rows, conf_stride, col_batch, dconf_batch);
     check_cuda("dspark_markov_bias_conf_batch");
+}
+
+void dspark_markov_bias_conf_batch_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc,
+                                       const float* logits, const float* conf_w_tail, const float* conf_hp,
+                                       const int32_t* dtok_batch, int tok_stride, int step_i, int n_vocab, int n_slots,
+                                       int slot_logit_rows, int conf_stride, float* col_batch, float* dconf_batch,
+                                       void* stream) {
+    if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
+        throw std::invalid_argument("dspark_markov_bias_conf_batch_fp8: shape");
+    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
+    k_markov_bias_conf_batch<true><<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        w1, w2_fp8, w2_sc, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots,
+        slot_logit_rows, conf_stride, col_batch, dconf_batch);
+    check_cuda("dspark_markov_bias_conf_batch_fp8");
 }
 
 }  // namespace basalt::models::deepseek41

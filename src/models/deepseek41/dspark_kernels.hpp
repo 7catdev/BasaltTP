@@ -129,11 +129,18 @@ size_t dspark_markov_workspace_bytes();
 void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int n_steps, int n_hidden, int n_slots,
                    int conf_stride, float* conf_hp, void* stream);
 
+/// Quantizes BF16 `markov_w2` [n_vocab, 256] on host to FP8 E4M3 + per-row FP32 scale (`max_abs / 448.0f`).
+void dspark_markov_quant_w2_fp8_host(const uint16_t* w2_bf16, uint8_t* w2_fp8, float* w2_sc, int n_vocab);
+
 /// Fused solo Markov gather + confidence tail + Markov bias + greedy argmax. Writes `*tok_out` and (if non-null)
 /// `*conf_out`. Bitwise identical to `dspark_markov_gather` + `dspark_conf` + `dspark_markov_bias` + `argmax_index`.
 void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                                const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream);
+
+void dspark_markov_step_greedy_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc, const float* logits,
+                                   const float* conf_w_tail, const float* conf_hp_row, const int32_t* tok_in,
+                                   int n_vocab, int32_t* tok_out, float* conf_out, void* workspace, void* stream);
 
 /// Fused batched Markov gather + confidence tail + Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots.
 void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
@@ -141,16 +148,32 @@ void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, con
                                      int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                      int conf_stride, float* dconf_batch, void* workspace, void* stream);
 
+void dspark_markov_step_greedy_batch_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc,
+                                         const float* logits, const float* conf_w_tail, const float* conf_hp,
+                                         int32_t* dtok_batch, int tok_stride, int step_i, int n_vocab, int n_slots,
+                                         int slot_logit_rows, int conf_stride, float* dconf_batch, void* workspace,
+                                         void* stream);
+
 /// Fused solo Markov gather + confidence tail + Markov bias writing `col[0..n_vocab)` for stochastic sampling.
 void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                              const float* conf_hp_row, const int32_t* tok_in, int n_vocab, float* col, float* conf_out,
                              void* stream);
+
+void dspark_markov_bias_conf_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc, const float* logits,
+                                 const float* conf_w_tail, const float* conf_hp_row, const int32_t* tok_in,
+                                 int n_vocab, float* col, float* conf_out, void* stream);
 
 /// Fused batched Markov gather + confidence tail + Markov bias writing `col_batch[n_slots * n_vocab]` for sampling.
 void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
                                    const float* conf_w_tail, const float* conf_hp, const int32_t* dtok_batch,
                                    int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                    int conf_stride, float* col_batch, float* dconf_batch, void* stream);
+
+void dspark_markov_bias_conf_batch_fp8(const uint16_t* w1, const uint8_t* w2_fp8, const float* w2_sc,
+                                       const float* logits, const float* conf_w_tail, const float* conf_hp,
+                                       const int32_t* dtok_batch, int tok_stride, int step_i, int n_vocab, int n_slots,
+                                       int slot_logit_rows, int conf_stride, float* col_batch, float* dconf_batch,
+                                       void* stream);
 
 constexpr int kDsparkQMax = 64;   ///< maximum proposal support size (matches kernels::kSamplerNarrowMax)
 

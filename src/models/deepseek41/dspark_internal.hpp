@@ -95,6 +95,8 @@ struct DsparkDrafter::Impl {
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
+    uint8_t* w2_fp8 = nullptr;     // optional FP8 E4M3 markov_w2 (BASALT_DSPARK_MARKOV_FP8=1)
+    float* w2_sc = nullptr;        // per-row FP32 scale for w2_fp8
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
