@@ -43,25 +43,25 @@
 <text x="56" y="362" fill="#f0f3f6" font-size="16.5" font-weight="650">Paired KLD (lower is better)</text>
 <text x="864" y="361" text-anchor="end" fill="#57606e" font-size="13" class="mono">vs vLLM BF16</text>
 <line x1="32" y1="376" x2="888" y2="376" stroke="#262d38" stroke-width="1"/>
-<text x="56" y="404" fill="#f0f3f6" font-size="13.5" font-weight="650" class="mono">W5 smoke (21)</text>
+<text x="56" y="404" fill="#f0f3f6" font-size="13.5" font-weight="650" class="mono">v0.1.2 smoke</text>
 <rect x="220" y="392" width="548" height="14" rx="3" fill="#1d232c"/>
-<rect x="220" y="392" width="229.4" height="14" rx="3" fill="#e05a1e"/>
-<text x="782" y="404" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">0.004814</text>
-<text x="56" y="430" fill="#a7b0be" font-size="13.5" font-weight="450" class="mono">W4 smoke (21)</text>
+<rect x="220" y="392" width="226.0" height="14" rx="3" fill="#e05a1e"/>
+<text x="782" y="404" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">0.004743</text>
+<text x="56" y="430" fill="#a7b0be" font-size="13.5" font-weight="450" class="mono">v0.1.1 smoke</text>
 <rect x="220" y="418" width="548" height="14" rx="3" fill="#1d232c"/>
-<rect x="220" y="418" width="225.4" height="14" rx="3" fill="#c9d1d9"/>
-<text x="782" y="430" fill="#7a8494" font-size="13" font-weight="650" class="mono">0.004730</text>
-<text x="56" y="456" fill="#f0f3f6" font-size="13.5" font-weight="650" class="mono">W5 long (7)</text>
+<rect x="220" y="418" width="229.4" height="14" rx="3" fill="#c9d1d9"/>
+<text x="782" y="430" fill="#7a8494" font-size="13" font-weight="650" class="mono">0.004814</text>
+<text x="56" y="456" fill="#f0f3f6" font-size="13.5" font-weight="650" class="mono">v0.1.2 long (7)</text>
 <rect x="220" y="444" width="548" height="14" rx="3" fill="#1d232c"/>
-<rect x="220" y="444" width="437.9" height="14" rx="3" fill="#e05a1e"/>
-<text x="782" y="456" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">0.009190</text>
-<text x="56" y="482" fill="#a7b0be" font-size="13.5" font-weight="450" class="mono">W4 long (7)</text>
+<rect x="220" y="444" width="459.9" height="14" rx="3" fill="#e05a1e"/>
+<text x="782" y="456" fill="#f0f3f6" font-size="13" font-weight="650" class="mono">0.009651</text>
+<text x="56" y="482" fill="#a7b0be" font-size="13.5" font-weight="450" class="mono">v0.1.1 long (7)</text>
 <rect x="220" y="470" width="548" height="14" rx="3" fill="#1d232c"/>
-<rect x="220" y="470" width="455.6" height="14" rx="3" fill="#c9d1d9"/>
-<text x="782" y="482" fill="#7a8494" font-size="13" font-weight="650" class="mono">0.009560</text>
+<rect x="220" y="470" width="428.9" height="14" rx="3" fill="#c9d1d9"/>
+<text x="782" y="482" fill="#7a8494" font-size="13" font-weight="650" class="mono">0.009002</text>
 <text x="56" y="508" fill="#a7b0be" font-size="13.5" font-weight="450" class="mono">Upstream long*</text>
 <rect x="220" y="496" width="548" height="14" rx="3" fill="#1d232c"/>
 <rect x="220" y="496" width="476.5" height="14" rx="3" fill="#3b4350"/>
 <text x="782" y="508" fill="#7a8494" font-size="13" font-weight="650" class="mono">0.0100*</text>
-<text x="32" y="549" fill="#57606e" font-size="12" class="mono">Wave 5 (e48e585e0) --kv int8: 97.42% top-1 smoke, 96.85% long (cold). *Upstream --kv fp8 full long-cat ref.</text>
+<text x="32" y="549" fill="#57606e" font-size="12" class="mono">v0.1.2 (6d500ed60) --kv int8 --spec 4: 97.42% top-1 smoke (21), 96.75% long (7, live). *Upstream --kv fp8 ref.</text>
 </svg>
