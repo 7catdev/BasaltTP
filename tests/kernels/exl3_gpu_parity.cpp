@@ -843,6 +843,128 @@ int pair_v8_grouped_check(cudaStream_t s) {
     return (exact && exact_bp && exact_dev) ? 0 : 1;
 }
 
+// Multi-rate v8 bundled EXL3 mul1 dispatch: covers both band-pair cp.async (>= 512 blocks) and small-grid rows
+// fallback (< 512 blocks), all rates 2K in {2,3,4,5,6,7,8} (static 2..5 + dynamic 6..8), nc=1..10, NWARP=5/8,
+// and DS41 geometry (5120x2304). Must match separate per-expert exl3_expert_grouped calls bit-for-bit.
+int mul1_v8_grouped_check(cudaStream_t s) {
+    constexpr float kLim = 10.0f;
+    constexpr int kT = 6;
+    std::mt19937 rng(919);
+    const size_t cases[4][3] = {{5120, 2304, 8}, {2560, 640, 14}, {5120, 2304, 2}, {1024, 384, 3}};
+    constexpr int kMixK2[7] = {2, 3, 4, 5, 6, 7, 8};
+    bool all_ok = true;
+    for (int ci = 0; ci < 4; ++ci) {
+        const int gH = (int) cases[ci][0], gFF = (int) cases[ci][1], kG = (int) cases[ci][2];
+        const size_t vec_b = cpu::exl3_vec_bytes(gH, gFF);
+        std::vector<k::NativeExpertLayout> lays(kG);
+        std::vector<uint8_t*> blobs(kG, nullptr);
+        std::vector<unsigned long long> ptr(kG);
+        std::vector<int32_t> start(kG + 1), dst, tok, gui(kG), di(kG), gut(kG), dt(kG);
+        std::vector<uint32_t> vo(kG), doff(kG);
+        int ne = 0;
+        for (int g = 0; g < kG; ++g) {
+            const int gk = (ci == 0) ? kMixK2[g % 4] : kMixK2[g % 7];
+            const int dk = (ci == 0) ? kMixK2[(g + 1) % 4] : kMixK2[(g + 3) % 7];
+            gut[g] = cpu::kExl3TypeBase + gk;
+            dt[g] = cpu::kExl3TypeBase + dk;
+            lays[g] = k::exl3_expert_layout(gut[g], dt[g], gH, gFF);
+            std::vector<uint8_t> hb(lays[g].bytes);
+            const size_t tr = lays[g].bytes - vec_b;
+            for (size_t i = 0; i < tr; ++i) hb[i] = (uint8_t) rng();
+            uint8_t* vp = hb.data() + tr;
+            const int vn[6] = {gH, gFF, gH, gFF, gFF, gH};
+            std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.6f);
+            for (int m = 0; m < 6; ++m)
+                for (int i = 0; i < vn[m]; ++i, vp += 2)
+                    put_f16(vp, ((rng() & 1) ? -1.f : 1.f) * (m % 2 ? sv(rng) : su(rng)));
+            CK(cudaMalloc(&blobs[g], lays[g].bytes));
+            CK(cudaMemcpy(blobs[g], hb.data(), lays[g].bytes, cudaMemcpyHostToDevice));
+            ptr[g] = (unsigned long long) blobs[g];
+            start[g] = ne;
+            vo[g] = (uint32_t) (lays[g].bytes - vec_b);
+            doff[g] = (uint32_t) lays[g].down_off;
+            const int cnt = (g == 0 ? 8 : g == 1 ? 6 : g == 2 ? 9 : g == 3 ? 5 : g == 4 ? 7 : g == 5 ? 10 : (1 + (g % 4)));
+            for (int j = 0; j < cnt; ++j) { dst.push_back(0); tok.push_back(j % kT); ++ne; }
+        }
+        start[kG] = ne;
+        for (int i = 0; i < ne; ++i) dst[i] = ne - 1 - i;   // reversed dst rows
+        std::vector<k::Exl3RateBucket> gub, db;
+        std::vector<bool> gdone(kG, false), ddone(kG, false);
+        for (int g0 = 0, gp = 0, dp = 0; g0 < kG; ++g0) {
+            if (!gdone[g0]) {
+                const int off = gp;
+                for (int g = g0; g < kG; ++g) if (!gdone[g] && gut[g] == gut[g0]) { gdone[g] = true; gui[gp++] = g; }
+                gub.push_back({gut[g0], off, gp - off, lays[g0].up_off});
+            }
+            if (!ddone[g0]) {
+                const int off = dp;
+                for (int g = g0; g < kG; ++g) if (!ddone[g] && dt[g] == dt[g0]) { ddone[g] = true; di[dp++] = g; }
+                db.push_back({dt[g0], off, dp - off, 0});
+            }
+        }
+        float *dx = nullptr, *dref = nullptr, *dv8 = nullptr;
+        void* dscr = nullptr;
+        unsigned long long* dptr = nullptr;
+        int32_t *dst_st = nullptr, *dng = nullptr, *ddst = nullptr, *dtok = nullptr, *dgui = nullptr, *ddi = nullptr;
+        uint32_t *dvo = nullptr, *ddoff = nullptr;
+        CK(cudaMalloc(&dx, (size_t) kT * gH * 4));
+        CK(cudaMalloc(&dref, (size_t) ne * gH * 4));
+        CK(cudaMalloc(&dv8, (size_t) ne * gH * 4));
+        CK(cudaMalloc(&dscr, k::exl3_expert_scratch_bytes(ne, gH, gFF)));
+        CK(cudaMalloc(&dptr, (size_t) kG * sizeof(unsigned long long)));
+        CK(cudaMalloc(&dst_st, (size_t) (kG + 1) * 4));
+        CK(cudaMalloc(&dng, 4));
+        CK(cudaMalloc(&ddst, (size_t) ne * 4));
+        CK(cudaMalloc(&dtok, (size_t) ne * 4));
+        CK(cudaMalloc(&dvo, (size_t) kG * 4));
+        CK(cudaMalloc(&ddoff, (size_t) kG * 4));
+        CK(cudaMalloc(&dgui, (size_t) kG * 4));
+        CK(cudaMalloc(&ddi, (size_t) kG * 4));
+        std::vector<float> hx((size_t) kT * gH), href((size_t) ne * gH), hv8((size_t) ne * gH);
+        for (float& v : hx) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+        CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(dref, 0, href.size() * 4));
+        CK(cudaMemset(dv8, 0, hv8.size() * 4));
+        for (int g = 0; g < kG; ++g) {
+            const int cnt = start[g + 1] - start[g];
+            const int32_t st1[2] = {0, cnt}, ng1 = 1;
+            CK(cudaMemcpy(dptr, &ptr[g], sizeof(unsigned long long), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dst_st, st1, 8, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dng, &ng1, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(ddst, dst.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dtok, tok.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+            k::exl3_expert_grouped(lays[g], dptr, dst_st, dng, ddst, dtok, 1, cnt, dx, dscr, dref, s, 1, kLim);
+        }
+        const int32_t ng_all = kG;
+        auto h2d = [](void* d, const void* h, size_t n) { CK(cudaMemcpy(d, h, n, cudaMemcpyHostToDevice)); };
+        h2d(dptr, ptr.data(), (size_t) kG * sizeof(unsigned long long));
+        h2d(dst_st, start.data(), (size_t) (kG + 1) * 4);
+        h2d(dng, &ng_all, 4);
+        h2d(ddst, dst.data(), (size_t) ne * 4);
+        h2d(dtok, tok.data(), (size_t) ne * 4);
+        h2d(dvo, vo.data(), (size_t) kG * 4);
+        h2d(ddoff, doff.data(), (size_t) kG * 4);
+        h2d(dgui, gui.data(), (size_t) kG * 4);
+        h2d(ddi, di.data(), (size_t) kG * 4);
+        k::exl3_expert_grouped_v8(gH, gFF, dptr, dst_st, dng, ddst, dtok, dvo, ddoff, dgui, gub.data(), (int) gub.size(),
+                                  ddi, db.data(), (int) db.size(), ne, dx, dscr, dv8, s, kLim);
+        CK(cudaMemcpyAsync(href.data(), dref, href.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(hv8.data(), dv8, hv8.size() * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        const bool ok_c = std::memcmp(href.data(), hv8.data(), href.size() * 4) == 0;
+        all_ok = all_ok && ok_c;
+        const bool bp = (long long) 2 * (gFF / 32) * kG >= 512;
+        std::printf("EXL3 mul1 v8 %s (%dx%d, %d grp, %zu/%zu bkt) vs separate: %s\n",
+                    bp ? "band-pair cp.async" : "rows fallback", gH, gFF, kG, gub.size(), db.size(),
+                    ok_c ? "BIT-EXACT ok" : "DIFFER FAIL");
+        for (auto* p : blobs) cudaFree(p);
+        cudaFree(dx); cudaFree(dref); cudaFree(dv8); cudaFree(dscr);
+        cudaFree(dptr); cudaFree(dst_st); cudaFree(dng); cudaFree(ddst); cudaFree(dtok);
+        cudaFree(dvo); cudaFree(ddoff); cudaFree(dgui); cudaFree(ddi);
+    }
+    return all_ok ? 0 : 1;
+}
+
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):
 // spans KIND=1 (N<=42) and KIND=2 (N>=44) around ~3.00 bpw avg at geometry `h x ff`.
 void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
@@ -982,6 +1104,7 @@ int main(int argc, char** argv) {
     failures += pair_reference_checks();
     failures += pair_clamped_gpu_check(s);
     failures += pair_v8_grouped_check(s);
+    failures += mul1_v8_grouped_check(s);
     for (const int k2 : kRates) failures += gpu_parity(k2, k2, s);
     // gate/up and down at different bitrates (a down matrix decoded at the gate's rate would be wrong)
     for (const auto& [gk, dk] : {std::pair<int, int>{6, 7}, {7, 6}, {3, 8}, {8, 3}, {4, 10}, {14, 2}, {5, 12}})

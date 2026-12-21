@@ -24,6 +24,7 @@
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
 #include "exl3_band_pair.cuh"
+#include "exl3_band_mul1.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -165,6 +166,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
     if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
+                            (long long) cap_entries, 2, ne, nf, s) &&
+        !try_launch_mul1_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
                             (long long) cap_entries, 2, ne, nf, s)) {
         for (int bi = 0; bi < n_gu_buckets; ++bi) {
             const Exl3RateBucket& b = gu_buckets[bi];
@@ -179,6 +182,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
+                            (long long) cap_entries, 1, nf, ne, s) &&
+        !try_launch_mul1_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {
             const Exl3RateBucket& b = d_buckets[bi];
