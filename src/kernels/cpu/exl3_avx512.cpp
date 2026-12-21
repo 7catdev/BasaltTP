@@ -56,7 +56,9 @@ inline void reduce8(const __m256i (&acc)[8], __m256i& lo, __m256i& hi) {
 }
 
 inline void prefetch_t0(const uint8_t* pf, size_t bytes) {
-    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch((const char*) (pf + o), _MM_HINT_T0);
+    // Non-temporal prefetch avoids evicting qpb/vt tables in L1/L2 on streaming cold-DRAM experts
+    // (Zen 5 paired A/B: NTA beat T0 and no-SW-prefetch -> struct 195->198 t/s, conv 77->79, CPU pool 49.8 vs 48.1 GB/s).
+    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch((const char*) (pf + o), _MM_HINT_NTA);
 }
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
