@@ -27,6 +27,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/prompt_tp2_batch.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -142,18 +143,15 @@ public:
         if (g_.n_layers <= 0 || g_.n_embd != kAttnEmbd || g_.n_head != kAttnHeads || g_.head_dim != kAttnHeadDim ||
             g_.n_used <= 0 || g_.n_used > kMaxK || g_.n_expert <= 0 || g_.n_expert > core::ExpertTier::kMaxK ||
             cap_ <= 0 || cap_ > kMaxT || cap_ * g_.n_used > kWindowRowPtrs) {
-            err = "deepseek41/tp2: unsupported model/sub-chunk geometry for lockstep prefill";
-            return false;
+            err = "deepseek41/tp2: unsupported model/sub-chunk geometry for lockstep prefill"; return false;
         }
         if ((int) g_.compress_ratio.size() < g_.n_layers || (int) g_.clamp_exp.size() < g_.n_layers ||
             (int) g_.clamp_shexp.size() < g_.n_layers || (int) m_.pack().experts.size() < g_.n_layers) {
-            err = "deepseek41/tp2: model per-layer metadata is incomplete";
-            return false;
+            err = "deepseek41/tp2: model per-layer metadata is incomplete"; return false;
         }
         if ((g_.n_embd & 3) != 0 || !m_.tp_dec(0).valid() || !m_.tp_dec(1).valid() ||
             m_.tp_dec(0).max_f32_elems < 4 || m_.tp_dec(1).max_f32_elems < 4) {
-            err = "deepseek41/tp2: invalid TP=2 decode sync pair";
-            return false;
+            err = "deepseek41/tp2: invalid TP=2 decode sync pair"; return false;
         }
         const DsTpShardInfo& sh = m_.tp_shard();
         local_heads_ = sh.split_attn ? sh.local_heads : g_.n_head;
@@ -164,8 +162,7 @@ public:
         if (local_heads_ <= 0 || local_heads_ > kAttnHeads || (local_heads_ % 16) != 0 || local_groups_ <= 0 ||
             local_groups_ > kAttnGroups || local_heads_ * kAttnHeadDim != local_groups_ * kAttnGroupIn ||
             local_shexp_ff_ <= 0 || (!split_shexp_ && local_shexp_ff_ != full_shexp)) {
-            err = "deepseek41/tp2: invalid attention or shared-expert shard configuration";
-            return false;
+            err = "deepseek41/tp2: invalid attention or shared-expert shard configuration"; return false;
         }
         for (int r = 0; r < kTpRanks; ++r) {
             const Tp2RankCtx& c = ctx_[r];
@@ -174,17 +171,15 @@ public:
                 (int) c.comp_kv->size() < g_.n_layers || (int) c.comp_ik->size() < g_.n_layers ||
                 (int) c.st_kv->size() < g_.n_layers || (int) c.st_sc->size() < g_.n_layers ||
                 (int) c.cws_l->size() < g_.n_layers) {
-                err = "deepseek41/tp2: incomplete Tp2RankCtx for rank " + std::to_string(r);
-                return false;
+                err = "deepseek41/tp2: incomplete Tp2RankCtx for rank " + std::to_string(r); return false;
             }
             for (int il = 0; il < g_.n_layers; ++il) {
                 const bool need_comp = g_.compress_ratio[(size_t) il] && kv_source(il) == il;
-                if (!(*c.ring)[(size_t) il] ||
-                    (need_comp && (!(*c.comp_kv)[(size_t) il] || !(*c.comp_ik)[(size_t) il] ||
-                                   !(*c.st_kv)[(size_t) il] || !(*c.st_sc)[(size_t) il] || !(*c.cws_l)[(size_t) il]))) {
+                if (!(*c.ring)[(size_t) il] || (need_comp && (!(*c.comp_kv)[(size_t) il] ||
+                    !(*c.comp_ik)[(size_t) il] || !(*c.st_kv)[(size_t) il] || !(*c.st_sc)[(size_t) il] ||
+                    !(*c.cws_l)[(size_t) il]))) {
                     err = "deepseek41/tp2: missing cache state on rank " + std::to_string(r) +
-                          " layer " + std::to_string(il);
-                    return false;
+                          " layer " + std::to_string(il); return false;
                 }
             }
         }
@@ -201,8 +196,7 @@ public:
         if (has_engram_) {
             if (en.hash.n_gram < 1 || en.hash.n_gram > 9 || en.hash.n_cols() <= 0 || en.row_values != kEngramStride ||
                 en.row_bytes == 0) {
-                err = "deepseek41/tp2: invalid Engram table metadata";
-                return false;
+                err = "deepseek41/tp2: invalid Engram table metadata"; return false;
             }
             engram_at0_ = std::find(en.layers.begin(), en.layers.end(), 0) != en.layers.end();
         }
@@ -214,37 +208,26 @@ public:
         {
             core::OnDevice here(ctx_[0].dev);
             if (cudaHostAlloc((void**) &h_emb_, C * n * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
-                (void) cudaGetLastError();
-                err = "deepseek41/tp2: out of pinned memory for prefill embeddings";
-                return false;
+                (void) cudaGetLastError(); err = "deepseek41/tp2: out of pinned memory for prefill embeddings"; return false;
             }
             if (has_engram_) {
                 const size_t n_cols = (size_t) en.hash.n_cols(), n_eng = en.layers.size();
-                eids_.resize(C * n_cols);
-                erows_.resize(C * n_cols);
-                eraw_.resize(n_eng);
-                h_erow_.assign(n_eng, nullptr);
-                eread_.assign(n_eng, {});
+                eids_.resize(C * n_cols); erows_.resize(C * n_cols); eraw_.resize(n_eng);
+                h_erow_.assign(n_eng, nullptr); eread_.assign(n_eng, {});
                 for (size_t k = 0; k < n_eng; ++k) {
                     eraw_[k].resize(C * n_cols * (size_t) en.row_bytes);
                     if (cudaHostAlloc((void**) &h_erow_[k], C * n_cols * kEngramStride * sizeof(float),
                                       cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        err = "deepseek41/tp2: out of pinned memory for Engram rows";
-                        return false;
+                        (void) cudaGetLastError(); err = "deepseek41/tp2: out of pinned memory for Engram rows"; return false;
                     }
                 }
             }
         }
         for (int r = 0; r < kTpRanks; ++r) {
             lk_[r].resize((size_t) g_.n_layers);
-            bool ok = false;
-            std::string rerr;
+            bool ok = false; std::string rerr;
             on_rank(r, [&] { ok = init_rank(r, rerr); });
-            if (!ok) {
-                err = rerr.empty() ? "deepseek41/tp2: failed to initialize prefill buffers" : rerr;
-                return false;
-            }
+            if (!ok) { err = rerr.empty() ? "deepseek41/tp2: failed to initialize prefill buffers" : rerr; return false; }
         }
         return true;
     }
@@ -261,6 +244,13 @@ public:
         if (n == 0) return true;
         if (!ensure_positions_both(pos0 + n, err)) return false;
         if (pos0 == 0 && !reset_compressor_both(err)) return false;
+        if (n >= tp2_batch::kFastMinTokens && tp2_batch::fast_prefill_enabled()) {
+            bool fell_back = false;
+            if (tp2_batch::run_fast_tp2(m_, ctx_, layer_tap, drafter_rank_, local_heads_, local_groups_, split_shexp_,
+                                        local_shexp_ff_, ctx_len_, has_engram_, engram_at0_, tokens, n, pos0, hist,
+                                        callbacks, fell_back, err)) return true;
+            if (!fell_back) return false;
+        }
 
         const EngramInfo& en = m_.pack().engram;
         const size_t n_embd = (size_t) g_.n_embd;

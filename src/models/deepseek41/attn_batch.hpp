@@ -35,11 +35,20 @@ public:
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
 };
 
+/// Optional TP=2 sharding and workspace tuning for batched attention (defaults preserve single-GPU behavior).
+struct Tp2AttnBatchCfg {
+    int tp_rank = -1;            ///< -1: single-GPU (m.tensor); 0 or 1: TP=2 (m.tp_global)
+    int n_heads = kAttnHeads;    ///< local query heads (32 for TP=2, 64 single-GPU)
+    int n_groups = kAttnGroups;  ///< local output groups (4 for TP=2, 8 single-GPU)
+    int sub_tokens = 0;          ///< 0: default sub-chunk (1024); else 16..1024 (multiple of 16)
+    size_t index_budget = 0;     ///< 0: default indexer workspace (160 MiB); else bytes
+};
+
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
 /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err);
-uint64_t attn_batch_fixed_bytes(CacheFormat format);
+                                           std::string& err, const Tp2AttnBatchCfg& tp = {});
+uint64_t attn_batch_fixed_bytes(CacheFormat format, const Tp2AttnBatchCfg& tp = {});
 uint64_t attn_batch_token_bytes();
 
 }  // namespace basalt::models::deepseek41
