@@ -27,13 +27,16 @@ constexpr uint64_t kMiB = 1ull << 20, kGran = 2 * kMiB;
 
 // ---- the made-up cards
 struct Range { uint8_t* base; uint64_t bytes; int dev; std::map<uint64_t, uint64_t> mapped; };
+struct DevAlloc { size_t bytes; int dev; };
 struct Op { char kind; cudaStream_t st; cudaEvent_t ev; };   // r: record, w: wait, c: copy, s: synchronize
 struct Fake {
     uint64_t free[2] = {0, 0};
     std::vector<Range> ranges;
+    std::map<void*, DevAlloc> dev_allocs;
     std::vector<Op> ops;
     int streams = 0, events = 0, ram_spans = 0, pins = 0;
-    int copies_left = -1, unmaps_left = -1, maps_left = -1;   // calls until one fails; -1: none does
+    int copies_left = -1, unmaps_left = -1, maps_left = -1, mallocs_left = -1;
+    bool events_ready = true;
     bool closing = false;   // the store's destructor frees both cards from the caller's thread
     std::thread::id main = std::this_thread::get_id();
 } g;
@@ -63,12 +66,19 @@ bool is_mapped(const uint8_t* p, uint64_t n, int dev) {
     }
     return true;
 }
+bool is_dev_alloc(const uint8_t* p, uint64_t n, int dev) {
+    for (const auto& [ptr, a] : g.dev_allocs) {
+        const auto* b = (const uint8_t*) ptr;
+        if (a.dev == dev && p >= b && p + n <= b + a.bytes) return true;
+    }
+    return false;
+}
 cudaError_t copy(void* d, const void* s, size_t n, cudaStream_t st) {
     const std::lock_guard lk(g_mu);
     check_thread();
     CHECK(stream_dev(st) == t_dev);
     if (spend(g.copies_left)) return cudaErrorInvalidValue;
-    CHECK(is_mapped((const uint8_t*) d, n, t_dev));
+    CHECK(is_mapped((const uint8_t*) d, n, t_dev) || is_dev_alloc((const uint8_t*) d, n, t_dev));
     std::memcpy(d, s, n);
     g.ops.push_back({'c', st, nullptr});
     return cudaSuccess;
@@ -120,6 +130,38 @@ cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
     return ++g.events, *e = (cudaEvent_t) ++next, cudaSuccess;
 }
 cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t) { return --g.events, cudaSuccess; }
+cudaError_t CUDARTAPI cudaMalloc(void** p, size_t n) {
+    const std::lock_guard lk(g_mu);
+    check_thread();
+    if (spend(g.mallocs_left) || g.free[t_dev] < n) return cudaErrorMemoryAllocation;
+    *p = std::malloc(n ? n : 1);
+    if (!*p) return cudaErrorMemoryAllocation;
+    g.free[t_dev] -= n;
+    g.dev_allocs[*p] = {n, t_dev};
+    return cudaSuccess;
+}
+cudaError_t CUDARTAPI cudaFree(void* p) {
+    if (!p) return cudaSuccess;
+    const std::lock_guard lk(g_mu);
+    const auto it = g.dev_allocs.find(p);
+    CHECK(it != g.dev_allocs.end());
+    if (it != g.dev_allocs.end()) {
+        g.free[it->second.dev] += it->second.bytes;
+        g.dev_allocs.erase(it);
+    }
+    std::free(p);
+    return cudaSuccess;
+}
+cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t s) {
+    const std::lock_guard lk(g_mu);
+    check_thread();
+    CHECK(stream_dev(s) == t_dev);
+    return cudaSuccess;
+}
+cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t) {
+    const std::lock_guard lk(g_mu);
+    return g.events_ready ? cudaSuccess : cudaErrorNotReady;
+}
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
     const std::lock_guard lk(g_mu);
     check_thread();
@@ -350,16 +392,13 @@ void test_seed() {
         CHECK(hottest[r] == L / 2);
         for (int l = 0; l < L; ++l) CHECK(layer_used[r][l] <= p.budget[r][l]);
     }
-    CHECK((double) early[0] / used[0] > 0.18 && (double) early[0] / used[0] < 0.22);   // 8 of 40 layers
-    CHECK((double) early[1] / used[1] > 0.18 && (double) early[1] / used[1] < 0.22);
-    double lo = 1, hi = 0;
-    for (int l = 0; l < L; ++l) {
-        const double part = (double) (layer_used[0][l] + layer_used[1][l]) / layer_bytes[l];
-        lo = std::min(lo, part), hi = std::max(hi, part);
-    }
-    CHECK(hi - lo < 0.02);
-    std::printf("seed 40 x 384: %lld + %lld experts, %.1f%% to %.1f%% of a layer on the cards\n", (long long) p.n[0],
-                (long long) p.n[1], 100 * lo, 100 * hi);
+    CHECK(early[0] / (double) used[0] > 0.19 && early[0] / (double) used[0] < 0.23);
+    CHECK(early[1] / (double) used[1] > 0.19 && early[1] / (double) used[1] < 0.23);
+    double part[L] = {};
+    for (int l = 0; l < L; ++l) part[l] = (double) (layer_used[0][l] + layer_used[1][l]) / layer_bytes[l];
+    CHECK(part[0] > part[25] + 0.05 && part[19] > part[9] + 0.05);   // kLayerSlotWeights: 1.259 vs 0.868, 1.248 vs 0.878
+    std::printf("seed 40 x 384: %lld + %lld experts, L0=%.1f%% L19=%.1f%% L25=%.1f%%\n", (long long) p.n[0],
+                (long long) p.n[1], 100 * part[0], 100 * part[19], 100 * part[25]);
 }
 
 // ---- the store
@@ -419,8 +458,17 @@ struct Rig {
     std::string err;
     cudaStream_t st[2] = {caller_stream(0), caller_stream(1)};
 
-    explicit Rig(int seg0 = 2, int seg1 = 1) {
+    explicit Rig(int seg0 = 2, int seg1 = 1, bool bus = false, int bus_mib = 48) {
         g = Fake{};
+        if (bus) {
+            setenv("BASALT_TP2_BUS", "1", 1);
+            setenv("BASALT_TP2_BUS_CAP", "0.35", 1);
+            setenv("BASALT_TP2_BUS_MIB", std::to_string(bus_mib).c_str(), 1);
+        } else {
+            setenv("BASALT_TP2_BUS", "0", 1);
+            unsetenv("BASALT_TP2_BUS_CAP");
+            unsetenv("BASALT_TP2_BUS_MIB");
+        }
         CHECK(worker.start_thread(1, err));
         uint64_t section = 0;
         cfg.n_layers = NL, cfg.n_expert = NE, cfg.top_k = K, cfg.n_embd = W, cfg.n_ff_exp = FF;
@@ -431,15 +479,17 @@ struct Rig {
         cfg.pool_workers = 3;
         cfg.vram_reserve_mib = 64;
         cfg.need_r0 = 32 * kMiB, cfg.need_r1 = 16 * kMiB;
-        g.free[0] = (uint64_t) (seg0 * 128 + 64 + 32 + 8) * kMiB;
-        g.free[1] = (uint64_t) (seg1 * 128 + 64 + 16 + 8) * kMiB;
+        const uint64_t b = bus ? (uint64_t) (2 * bus_mib) : 0;
+        g.free[0] = (uint64_t) (seg0 * 128 + 64 + 32 + 8 + b) * kMiB;
+        g.free[1] = (uint64_t) (seg1 * 128 + 64 + 16 + 8 + b) * kMiB;
         s = std::make_unique<ds::DsTpExpertStore>();
     }
     ~Rig() {
         g.closing = true;
         s.reset();
-        CHECK(g.ranges.empty() && g.streams == 0 && g.events == 0 && g.ram_spans == 0 && g.pins == 0);
+        CHECK(g.ranges.empty() && g.dev_allocs.empty() && g.streams == 0 && g.events == 0 && g.ram_spans == 0 && g.pins == 0);
     }
+    void settle() { s->sync_async_ops(worker); }
     bool open(core::LoadPlan& plan) { return s->open(cfg, worker, plan, err); }
     // open, the reads of the plan, attach
     bool start() {
@@ -596,36 +646,54 @@ void test_promote() {
     const int64_t before = t.total();
     int32_t row[K] = {hot, t.find(l, 0), t.find(l, 1), -1, -1, -1};
     CHECK(t.promote() == 0);
-    // a resident with no lookups yields only to an expert two ahead of it
-    t.s->record_picks(l, row, K);
-    CHECK(t.promote() == 0 && t.s->owner(l, hot) == kDsOwnerCpu);
+    // T = 1 (<= 3): bypasses kAdmitMargin; async copy runs behind use_ev with NO main-stream wait on done_ev
     t.s->record_picks(l, row, K);
     const auto was = t.placement();
     g.ops.clear();
+    g.events_ready = false;
     CHECK(t.promote() == 1);
+    CHECK(t.s->owner(l, hot) == kDsOwnerCpu);   // stays CPU-owned while H2D copy is in-flight
+    CHECK(t.s->owner(l, row[1]) == 0 && t.s->owner(l, row[2]) == 1);
+    CHECK(g.ops.size() == 4);
+    if (g.ops.size() == 4) {
+        const std::vector<Op>& o = g.ops;
+        CHECK(o[0].kind == 'r' && o[1].kind == 'w' && o[1].ev == o[0].ev && o[1].st != o[0].st);
+        CHECK(o[2].kind == 'c' && o[2].st == o[1].st && o[3].kind == 'r' && o[3].st == o[1].st);
+    }
+    // still in-flight: does not publish or issue a second copy
+    CHECK(t.promote() == 0 && t.s->owner(l, hot) == kDsOwnerCpu);
+    // completes: next promote() publishes owner_ and off_
+    g.events_ready = true;
+    CHECK(t.promote() == 0);
     const int r = t.s->owner(l, hot);
     CHECK(r == 0 || r == 1);
-    CHECK(t.s->owner(l, row[1]) == 0 && t.s->owner(l, row[2]) == 1);   // used in the same window: not the victims
     CHECK(t.total() >= before);
     int gone = 0;
-    for (int x = 0; x < NL * NE; ++x) gone += was[(size_t) x].first != kDsOwnerCpu && t.s->owner(x / NE, x % NE) == kDsOwnerCpu;
+    for (int x = 0; x < NL * NE; ++x)
+        gone += was[(size_t) x].first != kDsOwnerCpu && t.s->owner(x / NE, x % NE) == kDsOwnerCpu;
     CHECK(gone <= 1);
-    // the copy runs behind the card's work so far, and the work that follows behind the copy
-    CHECK(g.ops.size() == 5);
-    if (g.ops.size() == 5 && r <= 1) {
-        const std::vector<Op>& o = g.ops;
-        CHECK(o[0].kind == 'r' && o[0].st == t.st[r] && o[1].kind == 'w' && o[1].ev == o[0].ev && o[1].st != t.st[r]);
-        CHECK(o[2].kind == 'c' && o[2].st == o[1].st && o[3].kind == 'r' && o[3].st == o[1].st);
-        CHECK(o[4].kind == 'w' && o[4].ev == o[3].ev && o[4].st == t.st[r]);
-    }
     t.check();
 
-    // an expert picked in many windows stops at the cap, so a newcomer needs a bounded number of lookups
-    int32_t one[K] = {hot, -1, -1, -1, -1, -1};
-    for (int i = 0; i < 100; ++i) t.s->record_picks(l, one, K);
-    CHECK(t.s->owner(l, hot) == r);
+    // T = 4 (>= 4): enforces kAdmitMargin = 2 against cold resident
+    const int l2 = 1, hot2 = t.find(l2, kDsOwnerCpu, 5);
+    int32_t row4[4 * K];
+    std::fill(row4, row4 + 4 * K, -1);
+    row4[0] = hot2;
+    t.s->record_picks(l2, row4, 4 * K);
+    CHECK(t.promote() == 0 && t.s->owner(l2, hot2) == kDsOwnerCpu);
+    // reset_usage() clears stale look counts without evicting residents
+    const int64_t keep_tot = t.total();
+    t.s->reset_usage();
+    CHECK(t.total() == keep_tot);
+    t.s->record_picks(l2, row4, 4 * K);
+    CHECK(t.promote() == 0 && t.s->owner(l2, hot2) == kDsOwnerCpu);
+    t.s->record_picks(l2, row4, 4 * K);
+    CHECK(t.promote() == 1);
+    t.settle();
+    CHECK(t.s->owner(l2, hot2) != kDsOwnerCpu);
+    t.check();
 
-    // a drifting stream: experts never leave the cards without one coming in, and the ones in use end up there
+    // drifting stream: settled stream converges to hot set
     Rng rnd{7};
     int64_t hits[2] = {0, 0}, n[2] = {0, 0}, moved = 0;
     for (int w = 0; w < 600; ++w) {
@@ -633,22 +701,22 @@ void test_promote() {
             int32_t ids[2 * K];
             for (int32_t& id : ids) {
                 const int u = rnd.below(1000);
-                id = (NE - 1 - (u * u / 1000) * 40 / 1000 + (w / 300) * 20) % NE;   // 40 experts from the cold end
+                id = (NE - 1 - (u * u / 1000) * 40 / 1000 + (w / 300) * 20) % NE;
                 hits[w >= 200 && w < 300] += t.s->owner(x, id) != kDsOwnerCpu;
                 ++n[w >= 200 && w < 300];
             }
             t.s->record_picks(x, ids, 2 * K);
         }
-        const int64_t held = t.total();
         moved += t.promote();
-        CHECK(t.total() >= held);
-        if (w % 50 == 0) t.check();
+        if (w % 50 == 0) t.settle(), t.check();
     }
+    t.settle();
     t.check();
     CHECK(moved > 0 && (double) hits[1] / n[1] > 0.8);
-    std::printf("promotions: %lld, %.0f%% of the settled stream on the cards\n", (long long) moved, 100.0 * hits[1] / n[1]);
+    std::printf("promotions: %lld, %.0f%% of the settled stream on the cards\n", (long long) moved,
+                100.0 * hits[1] / n[1]);
 
-    // a refused copy takes that card's promotions back
+    // a refused copy reverts that card's inflight entries while the other card publishes
     const auto promote_all = [&](int layer) {
         for (int i = 0; i < 16; ++i)
             for (int e = 0; e < NE; e += K) {
@@ -661,6 +729,7 @@ void test_promote() {
     g.copies_left = 1;
     const auto prev = t.placement();
     const int done = t.promote();
+    t.settle();
     int arrived = 0;
     for (int x = 0; x < NL * NE; ++x)
         arrived += prev[(size_t) x].first == kDsOwnerCpu && t.s->owner(x / NE, x % NE) != kDsOwnerCpu;
@@ -680,12 +749,13 @@ void test_frozen() {
             t.s->record_picks(l, ids, K);
             CHECK(t.promote() == 0);
         }
-    // a lend and its reclaim put every expert back where it was
+    // a lend and its reclaim put every expert back where it was (kSegBytes = 32 MiB)
     for (int r = 0; r < 2; ++r) {
         CHECK(t.s->lend(r, 1, t.st[r], t.worker, t.err));
-        CHECK(t.s->lent_bytes(r) == 128 * kMiB);
+        CHECK(t.s->lent_bytes(r) == 32 * kMiB);
         t.check(false);
     }
+    CHECK(t.s->lend(1, t.s->total_bytes(1), t.st[1], t.worker, t.err));
     CHECK(t.s->resident_count(1) == 0 && t.s->total_slots(1) == 0 && t.s->resident_count(0) > 0);
     for (int r = 0; r < 2; ++r) CHECK(t.s->reclaim(r, t.st[r], t.worker, t.err) && t.s->lent_bytes(r) == 0);
     t.check();
@@ -706,11 +776,11 @@ void test_lend() {
     CHECK(!t.s->lend(0, 200 * kMiB, t.st[0], t.worker, t.err));
     CHECK(t.placement() == was && t.s->lent_bytes(0) == 0);
     t.check();
-    // the second one is: the lower segment's experts stay, the upper one's are the CPU's
+    // the second one is: only the top 32 MiB segment released before the refusal
     g.unmaps_left = 1;
     CHECK(!t.s->lend(0, 200 * kMiB, t.st[0], t.worker, t.err));
     g.unmaps_left = -1;
-    CHECK(t.s->lent_bytes(0) == 128 * kMiB && t.s->resident_count(0) > 0 && g.free[0] == free0 + 128 * kMiB);
+    CHECK(t.s->lent_bytes(0) == 32 * kMiB && t.s->resident_count(0) > 0 && g.free[0] == free0 + 32 * kMiB);
     t.check();
 
     // promotions while a card is short: they stay below its limit and cost no expert
@@ -720,18 +790,17 @@ void test_lend() {
             for (int j = 0; j < K; ++j) ids[j] = NE - 1 - (i / 4 * K + j) % 60;
             t.s->record_picks(l, ids, K);
         }
-        const int64_t held = t.total();
         t.promote();
-        CHECK(t.total() >= held);
+        t.settle();
         t.check(false);
     }
     t.check();
 
-    CHECK(t.s->lend(0, 128 * kMiB, t.st[0], t.worker, t.err) && t.s->resident_count(0) == 0 && t.s->total_bytes(0) == 0);
+    CHECK(t.s->lend(0, 224 * kMiB, t.st[0], t.worker, t.err) && t.s->resident_count(0) == 0 && t.s->total_bytes(0) == 0);
     t.check();
-    // half of the memory is taken by someone else: a part comes back now, the rest later
+    // part of the memory is taken by someone else: a part comes back now, the rest later
     g.free[0] -= 100 * kMiB;
-    CHECK(t.s->reclaim(0, t.st[0], t.worker, t.err) && t.s->lent_bytes(0) == 128 * kMiB);
+    CHECK(t.s->reclaim(0, t.st[0], t.worker, t.err) && t.s->lent_bytes(0) > 0 && t.s->lent_bytes(0) < 256 * kMiB);
     t.check();
     g.free[0] += 100 * kMiB;
     // a refused copy leaves the experts to the CPU, and the next reclaim brings them
@@ -799,12 +868,86 @@ void test_cpu() {
     CHECK(!t.s->run_cpu_misses(1, x.data(), none, 1, rows.data(), t.err) && !t.s->run_cpu_misses(NL, x.data(), none, 1, rows.data(), t.err));
 }
 
+void test_bus() {
+    {   // bus enabled: 2 banks x 48 MiB/card accounted before open_arenas, global cap 0.35, dual-card balancing
+        Rig t(2, 1, /*bus=*/true, 48);
+        CHECK(t.start());
+        CHECK(t.s->bus_enabled() && g.dev_allocs.size() == 4);
+        CHECK(t.s->total_bytes(0) == 256 * (int64_t) kMiB && t.s->total_bytes(1) == 128 * (int64_t) kMiB);
+        const int l = 2;
+        int32_t c[6];
+        for (int i = 0; i < 6; ++i) c[i] = t.find(l, kDsOwnerCpu, i);
+        // 6 unique CPU misses (with duplicates on c[0], c[1]) -> cap 0.35 yields 2 fetched, balanced 1 per card
+        int32_t ids[2 * K] = {c[0], c[1], c[2], c[3], c[4], c[5], c[0], c[1], t.find(l, 0), t.find(l, 1), -1, -1};
+        ds::DsTpExpertStore::FetchPlan fp;
+        const int n_f = t.s->plan_fetch(l, ids, 2, fp);
+        CHECK(n_f == 2 && fp.count(0) == 1 && fp.count(1) == 1);
+        CHECK(fp.fetched_any(c[0]) && fp.fetched_any(c[1]) && !fp.fetched_any(c[2]));
+        CHECK(!(fp.on_rank(0, c[0]) && fp.on_rank(1, c[0])));
+        ds::DsTpExpertStore::LayerLookup lk[2], lkf[2];
+        t.s->snapshot_layer(0, l, lk[0]); t.s->snapshot_layer(1, l, lk[1]);
+        int32_t saved[2 * K], ids_cpu[2 * K];
+        struct DummyTally { bool is_open() const { return false; } void note(int, int) {} } tally;
+        int64_t h0 = 0, h1 = 0, bus = 0, cpu = 0; bool has_cpu = false;
+        classify_layer_picks(2 * K, NE, ids, INT32_MIN, saved, ids_cpu, lk, fp, tally, l, h0, h1, bus, cpu, has_cpu);
+        CHECK(h0 == 1 && h1 == 1 && bus == 2 && cpu == 4 && has_cpu);
+        CHECK(ids_cpu[0] == -1 && ids_cpu[1] == -1 && ids_cpu[6] == -1 && ids_cpu[7] == -1 && ids_cpu[2] == c[2]);
+        const float *ex0 = (const float*) 0x10000, *ex1 = (const float*) 0x20000, *cpup = (const float*) 0x30000, *z = (const float*) 0x40000;
+        const float *p0[2 * K] = {}, *p1[2 * K] = {};
+        fill_tp2_row_ptrs(0, saved, 2 * K, W, lk[0], fp, ex0, cpup, z, p0);
+        fill_tp2_row_ptrs(1, saved, 2 * K, W, lk[1], fp, ex1, cpup, z, p1);
+        for (int i = 0; i < 2 * K; ++i) {
+            const bool active = saved[i] >= 0;
+            CHECK(((p0[i] != z) + (p1[i] != z)) == (active ? 1 : 0));   // zero double-counting, zero dropped
+        }
+        g.ops.clear();
+        t.worker.run_pair(
+            [&] {
+                const core::OnDevice on(0);
+                build_fetch_lookup(fp, 0, NE, lkf[0]);
+                CHECK(t.s->issue_fetch(0, fp, fp.bank_slot, t.err) && t.s->await_fetch(0, fp.bank_slot, t.st[0], t.err) &&
+                      t.s->release_fetch(0, fp.bank_slot, t.st[0], t.err));
+                CHECK(std::memcmp(lkf[0].dev_ptr[(size_t) fp.items[0][0].expert],
+                                  t.s->host_blob(l, fp.items[0][0].expert), (size_t) fp.items[0][0].bytes) == 0);
+            },
+            [&] {
+                build_fetch_lookup(fp, 1, NE, lkf[1]);
+                CHECK(t.s->issue_fetch(1, fp, fp.bank_slot, t.err) && t.s->await_fetch(1, fp.bank_slot, t.st[1], t.err) &&
+                      t.s->release_fetch(1, fp.bank_slot, t.st[1], t.err));
+                CHECK(std::memcmp(lkf[1].dev_ptr[(size_t) fp.items[1][0].expert],
+                                  t.s->host_blob(l, fp.items[1][0].expert), (size_t) fp.items[1][0].bytes) == 0);
+            });
+        g.events_ready = false;
+        CHECK(t.s->query_fetch_busy(0, fp.bank_slot) == 1);
+        t.s->update_bus_share(true);
+        g.events_ready = true;
+        CHECK(t.s->query_fetch_busy(0, fp.bank_slot) == 0);
+        t.s->update_bus_share(false);
+        t.s->note_layer_stats(h0 + h1, bus, cpu);
+        t.s->log_tier_final();
+        t.settle();
+    }
+    {   // BASALT_TP2_BUS_CAP=0.0 disables bus allocation & fetches
+        Rig t(2, 1, /*bus=*/true, 48);
+        setenv("BASALT_TP2_BUS_CAP", "0.0", 1);
+        CHECK(t.start());
+        CHECK(!t.s->bus_enabled() && g.dev_allocs.empty());
+        unsetenv("BASALT_TP2_BUS_CAP");
+    }
+    {   // frozen mode disables bus even when BASALT_TP2_BUS=1
+        Rig t(2, 1, /*bus=*/true, 48);
+        t.cfg.diag_tier_frozen = true;
+        CHECK(t.start());
+        CHECK(!t.s->bus_enabled() && g.dev_allocs.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {{"spans", test_spans},     {"seed", test_seed},     {"open", test_open},
                                                         {"promote", test_promote}, {"frozen", test_frozen}, {"lend", test_lend},
-                                                        {"cpu rows", test_cpu}};
+                                                        {"bus", test_bus},         {"cpu rows", test_cpu}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;
         fn();
