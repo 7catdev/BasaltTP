@@ -97,9 +97,9 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         pos += b.count;
     }
     a.n_buckets = out_bi;
-    // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 512 blocks).
+    // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 256 blocks).
     const int gy = total > 65535 ? 65535 : total;
-    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 512);
+    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 256);
     const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = n_in / kHad;
     if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair);
@@ -153,8 +153,9 @@ bool try_launch_mul1_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
     }
     a.n_buckets = out_bi;
     // Match launch_rows's NWARP choice (5 if nb % 5 == 0, 6 if nb % 6 == 0, else 8) so output is bit-exact with exl3_rows_kernel.
+    // Unlock band-pair cp.async.cg + L2::evict_first at >= 256 blocks (TP=2 gy = 2..3 yields 288..480 blocks on 70 SMs).
     const int gy = total > 65535 ? 65535 : total;
-    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 512);
+    const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 256);
     const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = n_in / kHad;
     if (nb % 5 == 0) launch_mul1_v8_w<5>(grid, s, a, use_band_pair, static_only);

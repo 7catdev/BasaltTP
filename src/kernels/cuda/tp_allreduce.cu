@@ -123,7 +123,7 @@ tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, 
 }
 
 // Multi-block PUSH FP32 All-Reduce for larger payloads (and PDL-enabled small payloads with register caching).
-template <int kThreads>
+template <int kThreads, bool kP2P>
 __global__ void __launch_bounds__(kThreads)
 tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restrict__ out,
                               float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
@@ -158,6 +158,7 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     }
 
     __syncthreads();
+    pdl_launch_dependents();
     if (tid == 0) {
         __threadfence_system();
         const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
@@ -165,6 +166,11 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
             *arrive_cnt = 0u;
             *my_epoch = ep;
             st_release_sys_u64(peer_sig, ep);
+        }
+        if constexpr (kP2P) {
+            // P2P: my_sig is in local VRAM; every block waits on it directly (no GPU-scope local_ready hop).
+            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        } else if (arrived == (uint32_t) gridDim.x) {
             spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
             st_release_gpu_u64(local_ready, ep);
         } else {
@@ -175,7 +181,6 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
         }
     }
     __syncthreads();
-    pdl_launch_dependents();
 
     r_idx = 0;
     for (int i = gtid; i < n_vec; i += gstride) {
@@ -690,11 +695,19 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
                    sync.my_epoch, sync.my_sig, sync.peer_sig, sync.d_abort, sync.d_timeout);
     } else {
         const int blocks = n_elems >= 262144 ? 16 : 8;
-        launch_pdl(tp_allreduce_f32_multi_kernel<256>, dim3(blocks), dim3(256), 0, cs,
-                   in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
-                   n_elems, sync.max_f32_elems, sync.rank,
-                   sync.my_epoch, sync.my_sig, sync.peer_sig,
-                   sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+        if (sync.link == TpLink::P2P) {
+            launch_pdl(tp_allreduce_f32_multi_kernel<256, true>, dim3(blocks), dim3(256), 0, cs,
+                       in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
+                       n_elems, sync.max_f32_elems, sync.rank,
+                       sync.my_epoch, sync.my_sig, sync.peer_sig,
+                       sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+        } else {
+            launch_pdl(tp_allreduce_f32_multi_kernel<256, false>, dim3(blocks), dim3(256), 0, cs,
+                       in_local, out, sync.my_recv_f32, sync.peer_recv_f32,
+                       n_elems, sync.max_f32_elems, sync.rank,
+                       sync.my_epoch, sync.my_sig, sync.peer_sig,
+                       sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+        }
     }
 }
 
