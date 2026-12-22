@@ -46,7 +46,10 @@ inline bool tp2_env_off(const char* name) {
 }
 /// Env switches for Mode 1 fused AR/HC(/Norm), FG bus fetch (both default ON), and Mode 2 full-window graphs.
 inline bool tp2_fused_enabled() { return !tp2_env_off("BASALT_TP2_FUSED"); }
-inline bool tp2_fg_bus_enabled() { return !tp2_env_off("BASALT_TP2_FG_BUS"); }
+inline bool tp2_fg_bus_enabled() {
+    const char* s = std::getenv("BASALT_TP2_FG_BUS_UNSAFE");
+    return s && std::strcmp(s, "1") == 0;
+}
 inline bool tp2_full_graph_enabled() {
     const char* s = std::getenv("BASALT_TP2_FULL_GRAPH");
     return s && (std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "on") == 0);
@@ -180,8 +183,8 @@ public:
         if (!ex_) return disable("no tp expert store");
         if (!has_v8) return disable("model lacks per-expert v8 layout");
         if (has_gguf) return disable("contains non-EXL3 GGUF experts");
-        if (tp2_env_off("BASALT_TP2_FG_BUS") && !tp2_env_off("BASALT_TP2_BUS"))
-            return disable("bus fetch enabled with BASALT_TP2_FG_BUS=0");
+        if (!tp2_fg_bus_enabled() && !tp2_env_off("BASALT_TP2_BUS"))
+            return disable("bus fetch enabled while FG_BUS is guarded off (set BASALT_TP2_FG_BUS_UNSAFE=1 to test)");
         if (width_ != kDs41TpWidth || (width_ % 128) != 0 || (g_.n_ff_exp % 128) != 0)
             return disable("unsupported shape " + std::to_string(width_) + "x" + std::to_string(g_.n_ff_exp));
         if (nl_ < 1 || nl_ > 255 || ne_ < 1 || ne_ > kDs41TpMaxExperts || k_ < 1 || k_ > kDs41TpMaxK || kDs41TpMaxT * k_ > kDs41TpMaxPairs)
