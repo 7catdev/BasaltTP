@@ -7,6 +7,8 @@
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "test_util.hpp"
 
+#include <stdexcept>
+
 using namespace basalt::models::deepseek41;
 using dstest::Dev;
 using dstest::Round;
@@ -18,13 +20,14 @@ struct Case {
     bool masked_ids;
     std::vector<int> win_n;
     bool fp16 = false;   ///< the caches' fp16 rows instead of the packed ones
+    int n_heads = kAttnHeads;
 };
 
 std::vector<double> reference(const Case& c, const std::vector<float>& q, const std::vector<float>& win,
                               const std::vector<float>& comp, const std::vector<int32_t>& sel,
                               const std::vector<int32_t>& limit, const std::vector<int32_t>& wstart,
                               const std::vector<float>& sinks, const std::vector<int32_t>& pos, const RopeTable& rope) {
-    std::vector<double> out((size_t) c.T * 64 * 512);
+    std::vector<double> out((size_t) c.T * c.n_heads * 512);
     for (int t = 0; t < c.T; ++t) {
         std::vector<const float*> keys;
         for (int j = 0; j < c.win_n[t]; ++j) keys.push_back(&win[(size_t) ((wstart[t] + j) % c.win_cap) * 512]);
@@ -32,8 +35,8 @@ std::vector<double> reference(const Case& c, const std::vector<float>& q, const 
             const int id = sel[(size_t) t * c.n_sel + i];
             if (id >= 0 && id < limit[t]) keys.push_back(&comp[(size_t) id * 512]);
         }
-        for (int h = 0; h < 64; ++h) {
-            const float* qh = &q[((size_t) t * 64 + h) * 512];
+        for (int h = 0; h < c.n_heads; ++h) {
+            const float* qh = &q[((size_t) t * c.n_heads + h) * 512];
             std::vector<double> s(keys.size());
             double m = sinks[h];
             for (size_t k = 0; k < keys.size(); ++k) {
@@ -57,7 +60,7 @@ std::vector<double> reference(const Case& c, const std::vector<float>& q, const 
                 o[448 + 2 * i] = x0 * cs - x1 * sn;
                 o[449 + 2 * i] = x0 * sn + x1 * cs;
             }
-            std::copy(o.begin(), o.end(), out.begin() + ((size_t) t * 64 + h) * 512);
+            std::copy(o.begin(), o.end(), out.begin() + ((size_t) t * c.n_heads + h) * 512);
         }
     }
     return out;
@@ -92,10 +95,10 @@ struct Result {
 };
 
 Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
-    auto q = dstest::randn((size_t) c.T * 64 * 512, seed, 0.6f);
+    auto q = dstest::randn((size_t) c.T * c.n_heads * 512, seed, 0.6f);
     auto win = dstest::randn((size_t) c.win_cap * 512, seed + 1, 1.0f);
     auto comp = dstest::randn((size_t) c.n_comp * 512, seed + 2, 1.0f);
-    auto sinks = dstest::randn(64, seed + 3, 1.0f);
+    auto sinks = dstest::randn(c.n_heads, seed + 3, 1.0f);
     const auto wrows = packed(win, true, c.fp16), crows = packed(comp, false, c.fp16);
     std::mt19937 g(seed + 4);
     std::vector<int32_t> sel((size_t) c.T * std::max(c.n_sel, 1)), limit(c.T), wstart(c.T), pos(c.T), wn(c.win_n);
@@ -113,21 +116,21 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto ref = reference(c, q, win, comp, sel, limit, wstart, sinks, pos, rope);
 
     Dev<uint8_t> wdev(wrows), cdev(crows);
-    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(sparse_mqa_workspace_floats(c.T, c.n_sel));
+    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * c.n_heads * 512), dws(sparse_mqa_workspace_floats(c.T, c.n_sel));
     Dev<int32_t> dsel(sel), dlim(limit), dws0(wstart), dwn(wn), dpos(pos);
 
     MqaArgs a;
     a.n_tokens = c.T; a.q = dq.p; a.win = wdev.p; a.win_type = c.fp16 ? LatentType::F16 : LatentType::Fp8; a.win_cap = c.win_cap;
     a.win_start = dws0.p; a.win_n = dwn.p; a.comp = cdev.p; a.comp_type = c.fp16 ? LatentType::F16 : LatentType::Fp4;
     a.sel = c.n_sel ? dsel.p : nullptr; a.n_sel = c.n_sel; a.comp_limit = dlim.p; a.sinks = dsink.p;
-    a.pos = dpos.p; a.rope = rope; a.out = dout.p;
+    a.pos = dpos.p; a.rope = rope; a.out = dout.p; a.n_heads = c.n_heads;
     cudaStream_t s;
     cudaStreamCreate(&s);
     sparse_mqa_tc(a, dws.p, s);
     dstest::check(cudaStreamSynchronize(s), "run");
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
-    Dev<float> dscalar((size_t) c.T * 64 * 512);
+    Dev<float> dscalar((size_t) c.T * c.n_heads * 512);
     {
         MqaArgs b = a;
         b.out = dscalar.p;
@@ -140,24 +143,24 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     bool same = true;
     for (int t = 0; t < c.T && same; ++t) {
         MqaArgs b = a;
-        b.n_tokens = 1; b.q = dq.p + (size_t) t * 64 * 512; b.win_start = dws0.p + t; b.win_n = dwn.p + t;
+        b.n_tokens = 1; b.q = dq.p + (size_t) t * c.n_heads * 512; b.win_start = dws0.p + t; b.win_n = dwn.p + t;
         b.sel = c.n_sel ? dsel.p + (size_t) t * c.n_sel : nullptr; b.comp_limit = dlim.p + t; b.pos = dpos.p + t;
-        Dev<float> o1(64 * 512);
+        Dev<float> o1((size_t) c.n_heads * 512);
         b.out = o1.p;
         sparse_mqa_tc(b, dws.p, s);
         dstest::check(cudaStreamSynchronize(s), "run1");
         const auto v = o1.down();
-        same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
+        same = std::memcmp(v.data(), got.data() + (size_t) t * c.n_heads * 512, v.size() * sizeof(float)) == 0;
     }
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa_tc(a, dws.p, nullptr); });
         const double us0 = dstest::bench_us([&] { sparse_mqa(a, dws.p, nullptr); });
         std::printf("scalar sparse_mqa %.1f us, tensor-core %.1f us\n", us0, us);
         dstest::bench_line(name, us, ((double) c.win_n[0] * kWinRowBytes + (double) c.n_sel * kCompRowBytes) * c.T +
-                                         (double) c.T * 64 * 512 * 8);
+                                         (double) c.T * c.n_heads * 512 * 8);
     }
-    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e (vs scalar %.2e)  token-independent %s\n", name, c.T,
-                c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, es.rms_rel, same ? "yes" : "NO");
+    std::printf("%-26s h=%2d T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e (vs scalar %.2e)  token-independent %s\n",
+                name, c.n_heads, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, es.rms_rel, same ? "yes" : "NO");
     cudaStreamDestroy(s);
     return {e.max_abs, e.rms_rel, same};
 }
@@ -176,6 +179,13 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
+        {"full T1 h32", {1, 512, 130, 3000, true, {128}, false, kAttnHeads / 2}},
+        {"full T4 h32", {4, 512, 132, 3000, true, {128, 100, 128, 7}, false, kAttnHeads / 2}},
+        {"full T3 masked h32", {3, 512, 135, 4096, true, {128, 128, 64}, false, kAttnHeads / 2}},
+        {"full fp16 T4 h32", {4, 512, 132, 3000, true, {128, 100, 128, 7}, true, kAttnHeads / 2}},
+        {"window only fp16 T4 h32", {4, 0, 128, 10, false, {128, 5, 77, 1}, true, kAttnHeads / 2}},
+        {"window only T4 h32", {4, 0, 128, 10, false, {128, 5, 77, 1}, false, kAttnHeads / 2}},
+        {"nothing visible T2 h32", {2, 64, 128, 100, true, {0, 3}, false, kAttnHeads / 2}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
@@ -184,6 +194,15 @@ int main() {
     }
     run(rows[0].c, 7, true, "mqa_tc T1 sel512 win128");
     run(rows[1].c, 8, true, "mqa_tc T4 sel512 win128");
+    {
+        bool bad_ok = true;
+        for (int bad : {0, -1, 16, 48, kAttnHeads + 1}) {
+            MqaArgs a;
+            a.n_tokens = 1; a.win_type = LatentType::Fp8; a.comp_type = LatentType::Fp4; a.n_heads = bad;
+            try { sparse_mqa_tc(a, nullptr, nullptr); bad_ok = false; } catch (const std::invalid_argument&) {}
+        }
+        v.expect(bad_ok, "sparse_mqa_tc rejects invalid n_heads");
+    }
     std::printf(v.failures ? "FAILED\n" : "PASSED\n");
     return v.failures ? 1 : 0;
 }

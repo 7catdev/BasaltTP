@@ -66,8 +66,8 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 }
 
 // Single-pass fused Flash-MLA kernel for DeepSeek-V4.1 prompt chunks:
-// - 2 blocks per token (32 heads/block, 16 warps = 512 threads): eliminates o_part global write/read, mqa_tc_merge,
-//   and redundant Q reloads (1x Q load instead of 10x).
+// - n_heads / 32 blocks per token (32 heads/block, 16 warps = 512 threads): eliminates o_part global write/read,
+//   mqa_tc_merge, and redundant Q reloads (1x Q load instead of 10x).
 // - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
 // - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 32-key
 //   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const int c_load = tid >> 4, l16 = tid & 15;
 
     // Load scaled Q (32 x 512 floats = 4096 float4 = 8 float4/thread) -> FP16 in smem.
-    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + h0) * kAttnHeadDim);
+    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * a.n_heads + h0) * kAttnHeadDim);
     const float sc_q = a.scale;
 #pragma unroll
     for (int i = tid; i < M * (kAttnHeadDim / 4); i += kThreads) {
@@ -330,8 +330,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
             rotate_pair(y0, y1, pos_f, step, a.rope.mscale, true);
         }
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * a.n_heads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * a.n_heads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
     }
 }
 
@@ -349,7 +349,7 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
         cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
         if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    mqa_tc_fused_kernel<kPacked><<<dim3(a.n_heads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
     check("mqa_tc_fused");
 }
 
@@ -358,7 +358,8 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
 void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
     (void) workspace;
     const bool packed = a.win_type == LatentType::Fp8;
-    if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
+    if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || a.n_heads <= 0 || a.n_heads > kAttnHeads ||
+        (a.n_heads % kBlockHeads) != 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
         (a.sel && a.n_sel > 0 && a.comp_type != (packed ? LatentType::Fp4 : LatentType::F16)))
         throw std::invalid_argument("sparse_mqa_tc: arguments");
     cudaStream_t s = (cudaStream_t) stream;
