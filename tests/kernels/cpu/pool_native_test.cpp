@@ -125,6 +125,95 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
     }
 }
 
+// The PAIR1 experts through the pool, bit for bit the scalar kernels: every pack rate mixed in one batch (and EXL3 mul1
+// experts among them), 1 .. 16 tokens an expert (a second job above MAXT), 1 and 11 active workers, both entry points,
+// whole-row lists and L3-grouped ones.
+int pair_pool_checks() {
+    constexpr int NE = 640, NF = 384, kPer = 2 * MAXT;
+    const int types[] = {cpu::kStqPairTypeBase + 1, cpu::kStqPairTypeBase + 2, cpu::kStqPairTypeBase + 3, cpu::kStqPairTypeBase + 4,
+                         cpu::kStqPairTypeBase + 5, cpu::kStqPairTypeBase + 6, cpu::kStqPairTypeBase + 20, cpu::kExl3TypeBase + 3};
+    constexpr int kTypes = (int) (sizeof(types) / sizeof(types[0]));
+    std::mt19937 rng(0x9a12);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> vec(0.5f, 1.5f);
+    std::vector<std::vector<float>> x((size_t) kPer, std::vector<float>((size_t) NE));
+    for (auto& v : x) for (float& f : v) f = nd(rng);
+    cpu::NativeFmt fmt[kTypes];
+    std::vector<uint8_t> blob[kTypes];
+    std::vector<float> want[kTypes];
+    std::string err;
+    int bad = 0;
+    for (int k = 0; k < kTypes; ++k) {
+        if (!cpu::native_fmt(types[k], types[k], NE, NF, fmt[k], err, 10.f)) {
+            std::printf("FAIL: native_fmt(%d): %s\n", types[k], err.c_str());
+            return 1;
+        }
+        blob[k].resize(fmt[k].bytes);
+        for (uint8_t& b : blob[k]) b = (uint8_t) rng();
+        for (size_t o = fmt[k].bytes - fmt[k].tail; o < fmt[k].bytes; o += 2) {
+            const uint16_t h = basalt::kernels::f16_from_f32((rng() & 1 ? -1.f : 1.f) * vec(rng));
+            std::memcpy(blob[k].data() + o, &h, 2);
+        }
+        want[k].resize((size_t) kPer * NE);
+        for (int t = 0; t < kPer; ++t) {
+            std::vector<float> h((size_t) NF);
+            const float* xp = x[(size_t) t].data();
+            float* hp = h.data();
+            const float* hc = h.data();
+            float* op = want[k].data() + (size_t) t * NE;
+            if (cpu::stq_pair_supported(types[k])) {
+                cpu::stq_gu_rows(cpu::Exl3Isa::scalar, fmt[k], blob[k].data(), &xp, 1, &hp, 0, NF);
+                cpu::stq_down_rows(cpu::Exl3Isa::scalar, fmt[k], blob[k].data(), &hc, 1, &op, 0, NE);
+            } else {
+                cpu::exl3_gu_rows(cpu::Exl3Isa::scalar, fmt[k], blob[k].data(), &xp, 1, &hp, 0, NF);
+                cpu::exl3_down_rows(cpu::Exl3Isa::scalar, fmt[k], blob[k].data(), &hc, 1, &op, 0, NE);
+            }
+        }
+    }
+    int runs = 0;
+    const auto run = [&](cpu::ExpertPool& pool, int n, int nt, int kinds, bool halves) {
+        std::vector<float> got((size_t) n * (size_t) nt * NE, -1.f);
+        std::vector<cpu::ExpertJobMulti> jobs;
+        for (int e = 0; e < n; ++e)
+            for (int t = 0; t < nt; ++t) {
+                if (t % MAXT == 0) {
+                    jobs.emplace_back();
+                    jobs.back().blob = blob[e % kinds].data();
+                    jobs.back().fmt = &fmt[e % kinds];
+                }
+                cpu::ExpertJobMulti& j = jobs.back();
+                j.nact[j.nt] = x[(size_t) t].data();
+                j.out[j.nt++] = got.data() + ((size_t) e * (size_t) nt + (size_t) t) * NE;
+            }
+        if (!halves) pool.run_split_multi_native(fmt[0], jobs.data(), (int) jobs.size());
+        else if (pool.start_split_multi_native(fmt[0], jobs.data(), (int) jobs.size())) pool.finish_split_multi_native();
+        ++runs;
+        for (int e = 0; e < n; ++e)
+            for (int t = 0; t < nt; ++t)
+                if (std::memcmp(got.data() + ((size_t) e * (size_t) nt + (size_t) t) * NE,
+                                want[e % kinds].data() + (size_t) t * NE, NE * sizeof(float)) != 0) {
+                    std::printf("FAIL: PAIR1 pool: %d experts of %d kinds x %d tokens, %d active, groups %d, halves %d: expert %d "
+                                "token %d\n", n, kinds, nt, pool.active_workers(), pool.groups(), halves, e, t);
+                    ++bad;
+                    return;
+                }
+    };
+    cpu::ExpertPool pool(11);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int k : {1, 11}) {
+            pool.set_active_workers(k);
+            for (int kinds : {1, 6, kTypes}) {
+                for (int nt = 1; nt <= kPer; ++nt) run(pool, 7, nt, kinds, nt % 2 != 0);
+                for (int n : {1, 2, 3, 12, 48, 97}) run(pool, n, 1, kinds, false), run(pool, n, 2, kinds, true);
+            }
+        }
+        const std::vector<int> cores = cpu::detect_cpu_topology(false).worker_cores;
+        if (pass == 0 && (cores.size() < 2 || !pool.split_by_groups({{cores[0]}, {cores[1]}}))) break;
+    }
+    std::printf("PAIR1 pool: %d batches, %d mismatches\n", runs, bad);
+    return bad;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -242,6 +331,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    bad += pair_pool_checks();
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {

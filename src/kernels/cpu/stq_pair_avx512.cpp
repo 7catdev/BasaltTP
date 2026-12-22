@@ -393,17 +393,11 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
 
 template<int NT>
 STQ512_FORCEINLINE void prep_block_q512(const Exl3Act* const* a, int b, __m512i (&q512)[8][NT]) {
-    for (int k = 0; k < 8; ++k) {
-        const int base_i = 16 * (8 * b + k);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i q15 = _mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i));
-            const __m128i lo = _mm256_castsi256_si128(q15);
-            const __m128i hi = _mm256_extracti128_si256(q15, 1);
-            const __m256i qa = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(lo, hi));
-            const __m256i qb = _mm256_broadcastsi128_si256(_mm_unpackhi_epi64(lo, hi));
-            q512[k][t] = _mm512_inserti64x4(_mm512_castsi256_si512(qa), qb, 1);
-        }
-    }
+    const __m512i ix = _mm512_setr_epi64(0, 2, 0, 2, 1, 3, 1, 3);   // inputs 0-3, 8-11 for ch0, 4-7, 12-15 for ch1
+    for (int k = 0; k < 8; ++k)
+        for (int t = 0; t < NT; ++t)
+            q512[k][t] = _mm512_permutexvar_epi64(
+                ix, _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) (a[t]->qi + 16 * (8 * b + k)))));
 }
 
 template<int NT>
@@ -426,6 +420,202 @@ STQ512_FORCEINLINE void prep_block_q512_split(const Exl3Act* const* a, int b, __
         }
     }
 }
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
+// Table decode for the rates whose mask halves allow it (LutRate512::cls >= 0), the same integers as decode16_int_i16_512.
+// A masked half is sign, e (2 bits) and m (10 bits), of value sign * S(e) * (1024 [e > 0] + m), S = {1, 1, 2, 4}.  With
+// the low byte of m read apart (bits 0 .. 7, or 1 .. 8 where bit 8 is masked in and bit 0 out), the rest depends on
+// {sign, e, bit 9} alone, a 7-bit field of the product, and
+//     value = low8 * scale[field] + 128 * base[field]      with both factors in int8.
+// A codeword has four halves, so one dword holds its four fields, one its four low bytes, and two vpmaddubsw give the
+// packed pair (int16 w0, int16 w1).  A whole tile sits in one or two registers: vpermb gathers each window's bytes (the
+// tail-biting wrap is only an index) and vpmultishiftqb aligns it.
+struct LutRate512 {
+    alignas(64) uint8_t perm[8][64];    // [group] tile byte of each dword's window bytes
+    alignas(64) uint8_t align[8][64];   // [group] bit offset of the codeword's two bytes in its qword
+    alignas(64) uint8_t field[64];      // bit offsets of the 7-bit fields in the product: w0's halves, then w1's
+    alignas(64) uint8_t low[64];        // the same of the low bytes
+    alignas(64) uint8_t low_rot[64];    // cls 1: the low byte of w1's first half in the rotated product
+    alignas(64) int8_t scale[128];      // [sign | - | low byte at bit 1 | - | e | bit 9]
+    alignas(64) int8_t base[128];
+    uint32_t mult, low_and, field_and, field_or;
+    int cls;                            // 0: every low byte is a bit field of the product; 1: w1's first half is not
+                                        // (the rotation splits it); -1: no table form
+};
+
+inline LutRate512 make_lut_rate512(int n) {
+    LutRate512 r{};
+    const StqPair& p = stq_pair_row(n);
+    r.mult = p.mult;
+    const uint32_t m1 = p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
+    const uint32_t half[4] = {p.mask0 & 0xfffu, (p.mask0 >> 16) & 0xfffu, m1 & 0xfffu, (m1 >> 16) & 0xfffu};
+    constexpr int kAt[4] = {0, 16, 32 - 3, 16 - 3};   // each half's bit 0 in the product, w1's before the rotation by 3
+    int sh[4];
+    for (int h = 0; h < 4; ++h) {
+        sh[h] = (half[h] & 0x100u) ? 1 : 0;
+        if (sh[h] && (half[h] & 1u)) {
+            r.cls = -1;
+            return r;
+        }
+        const uint32_t low = (half[h] >> sh[h]) & 0xffu;
+        r.low_and |= low << (8 * h);
+        r.field_and |= (0x46u | ((half[h] >> 9) & 1u)) << (8 * h);   // sign, e, and bit 9 where the mask has it
+        r.field_or |= (sh[h] ? 0x10u : 0u) << (8 * h);
+        if (h == 2 && (low >> (3 - sh[h])) != 0) r.cls = 1;
+    }
+    for (int i = 0; i < 128; ++i) {
+        const int e = (i >> 1) & 3, s = (i & 0x40 ? -1 : 1) * (e == 3 ? 4 : e == 2 ? 2 : 1);
+        r.scale[i] = (int8_t) (s * ((i & 0x10) ? 2 : 1));
+        r.base[i] = (int8_t) (s * ((e ? 8 : 0) + 4 * (i & 1)));
+    }
+    for (int i = 0; i < 64; ++i) {
+        const int dword = 32 * ((i / 4) % 2), h = i % 4;
+        r.field[i] = (uint8_t) (dword + (kAt[h] + 9) % 32);
+        r.low[i] = (uint8_t) ((dword + kAt[h] + sh[h]) % 64);
+        r.low_rot[i] = (uint8_t) (dword + sh[2]);
+    }
+    const int bytes = 2 * n;
+    for (int g = 0; g < 8; ++g)
+        for (int c = 0; c < 2; ++c)
+            for (int m = 0; m < 8; ++m) {
+                const int pair = 8 * (2 * g + c) + kLanePair512[m], d = 8 * c + m;
+                const int start = (((pair + 1) * n) >> 3) - 16 + 8 * bytes;   // of the window, one lap ahead
+                for (int j = 0; j < 4; ++j)   // big-endian stream bytes in little-endian words
+                    r.perm[g][4 * d + j] = (uint8_t) (((start / 8 + 2 - (j < 3 ? j : 0)) % bytes) ^ 3);
+                r.align[g][4 * d] = (uint8_t) (32 * (d % 2) + 8 - start % 8);
+                r.align[g][4 * d + 1] = (uint8_t) (32 * (d % 2) + 16 - start % 8);
+            }
+    return r;
+}
+
+inline const LutRate512& lut_rate512(int n) {
+    struct All {
+        LutRate512 r[(kStqPairMaxN - kStqPairMinN) / 2 + 1];
+        All() {
+            for (int i = 0; i <= (kStqPairMaxN - kStqPairMinN) / 2; ++i) r[i] = make_lut_rate512(kStqPairMinN + 2 * i);
+        }
+    };
+    static const All all;
+    return all.r[(n - kStqPairMinN) / 2];
+}
+
+// One 128-input block of one band.  Groups g and g + 4 share a register from the fold on; the quarters and the order of
+// the float additions are accum_band_block512's.
+template<int NT, int CLS, bool WIDE>
+STQ512_FORCEINLINE void accum_band_block_lut512(const LutRate512& r, const uint8_t* blk_base, size_t tile,
+                                                size_t tile_stride, const __m512i (&q)[8][NT],
+                                                const Exl3Act* const* a, int b, __m512 (&facc)[NT]) {
+    const __m512i mult = _mm512_set1_epi32((int) r.mult), low_and = _mm512_set1_epi32((int) r.low_and);
+    const __m512i field_and = _mm512_set1_epi32((int) r.field_and), field_or = _mm512_set1_epi32((int) r.field_or);
+    const __m512i field = _mm512_load_si512(r.field), low = _mm512_load_si512(r.low), c128 = _mm512_set1_epi8((char) 0x80);
+    const __m512i scale0 = _mm512_load_si512(r.scale), scale1 = _mm512_load_si512(r.scale + 64);
+    const __m512i base0 = _mm512_load_si512(r.base), base1 = _mm512_load_si512(r.base + 64);
+    const __mmask64 load_mask = ~0ull >> (WIDE ? 128 - tile : 64 - tile);
+    __m512 sum[NT][4];
+    for (int t = 0; t < NT; ++t)
+        for (int j = 0; j < 4; ++j) sum[t][j] = _mm512_setzero_ps();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int kh = 0; kh < 4; ++kh) {
+        __m512i tv[2], th[2];
+        for (int i = 0; i < 2; ++i) {
+            const uint8_t* tp = blk_base + (size_t) (2 * kh + i) * tile_stride;
+            if constexpr (WIDE) {
+                tv[i] = _mm512_loadu_si512(tp);
+                th[i] = _mm512_maskz_loadu_epi8(load_mask, tp + 64);
+            } else {
+                tv[i] = _mm512_maskz_loadu_epi8(load_mask, tp);
+            }
+        }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (int j = 0; j < 4; ++j) {
+            __m512i acc[2][NT];
+            for (int s = 0; s < 2; ++s) {
+                const __m512i perm = _mm512_load_si512(r.perm[j + 4 * s]), align = _mm512_load_si512(r.align[j + 4 * s]);
+                for (int t = 0; t < NT; ++t) acc[s][t] = _mm512_setzero_si512();
+                for (int i = 0; i < 2; ++i) {
+                    __m512i win;
+                    if constexpr (WIDE) win = _mm512_permutex2var_epi8(tv[i], perm, th[i]);
+                    else win = _mm512_permutexvar_epi8(perm, tv[i]);
+                    const __m512i cw = _mm512_maskz_multishift_epi64_epi8(0x3333333333333333ull, align, win);
+                    const __m512i prod = _mm512_mullo_epi32(cw, mult);
+                    const __m512i f = _mm512_ternarylogic_epi32(_mm512_multishift_epi64_epi8(field, prod), field_and,
+                                                                field_or, 0xEA);   // (x & and) | or
+                    __m512i l = _mm512_multishift_epi64_epi8(low, prod);
+                    if constexpr (CLS == 1)
+                        l = _mm512_mask_multishift_epi64_epi8(l, 0x4444444444444444ull, _mm512_load_si512(r.low_rot),
+                                                              _mm512_rol_epi32(prod, 3));
+                    const __m512i wlow = _mm512_maddubs_epi16(_mm512_and_si512(l, low_and),
+                                                              _mm512_permutex2var_epi8(scale0, f, scale1));
+                    const __m512i wbase = _mm512_maddubs_epi16(c128, _mm512_permutex2var_epi8(base0, f, base1));
+                    const __m512i pair = _mm512_add_epi16(wlow, wbase);
+                    for (int t = 0; t < NT; ++t) acc[s][t] = _mm512_dpwssd_epi32(acc[s][t], pair, q[2 * kh + i][t]);
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                const __m512i fold = _mm512_add_epi32(_mm512_shuffle_i64x2(acc[0][t], acc[1][t], 0x44),
+                                                      _mm512_shuffle_i64x2(acc[0][t], acc[1][t], 0xEE));
+                sum[t][j] = _mm512_add_ps(sum[t][j], _mm512_cvtepi32_ps(fold));
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        const __m512* x = sum[t];
+        const __m512 b01 = _mm512_add_ps(_mm512_unpacklo_ps(x[0], x[1]), _mm512_unpackhi_ps(x[0], x[1]));
+        const __m512 b23 = _mm512_add_ps(_mm512_unpacklo_ps(x[2], x[3]), _mm512_unpackhi_ps(x[2], x[3]));
+        const __m512d lo = _mm512_unpacklo_pd(_mm512_castps_pd(b01), _mm512_castps_pd(b23));
+        const __m512d hi = _mm512_unpackhi_pd(_mm512_castps_pd(b01), _mm512_castps_pd(b23));
+        const __m512 s = _mm512_add_ps(_mm512_castpd_ps(lo), _mm512_castpd_ps(hi));   // outputs 0-3, 8-11, 4-7, 12-15
+        facc[t] = _mm512_fmadd_ps(_mm512_shuffle_f32x4(s, s, 0xD8), _mm512_set1_ps(a[t]->d[b] * kInvBlockScale512), facc[t]);
+    }
+}
+
+template<int NT, int CLS, bool WIDE>
+void stq_rows_lut512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
+    const LutRate512& r = lut_rate512(n);
+    const int it = n_in / 16;
+    const size_t tile = (size_t) 2 * n, tile_stride = 2 * tile;
+    constexpr int kGroupBands = 8;
+    for (int band = r0 / 16, band1 = r1 / 16; band < band1;) {
+        const int n_bands = (band & 1) ? 1 : (band1 - band < kGroupBands ? band1 - band : kGroupBands);
+        __m512 facc[kGroupBands][NT];
+        const uint8_t* base[kGroupBands];
+        for (int j = 0; j < n_bands; ++j) {
+            const int bd = band + j;
+            base[j] = w + (size_t) ((bd / 2) * it) * tile_stride + (size_t) (bd % 2) * tile;
+            for (int t = 0; t < NT; ++t) facc[j][t] = _mm512_setzero_ps();
+        }
+        for (int b = 0; b < it / 8; ++b) {
+            __m512i q[8][NT];
+            prep_block_q512<NT>(a, b, q);
+            for (int j = 0; j < n_bands; ++j)
+                accum_band_block_lut512<NT, CLS, WIDE>(r, base[j] + (size_t) (8 * b) * tile_stride, tile, tile_stride, q, a,
+                                                       b, facc[j]);
+        }
+        for (int j = 0; j < n_bands; ++j)
+            for (int t = 0; t < NT; ++t) _mm512_storeu_ps(out[t] + 16 * (band + j), facc[j][t]);
+        band += n_bands;
+    }
+}
+
+template<int CLS, bool WIDE>
+void stq_rows_lut_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                        int r1) {
+    switch (nt) {
+        case 1: stq_rows_lut512<1, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 2: stq_rows_lut512<2, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 3: stq_rows_lut512<3, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 4: stq_rows_lut512<4, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 5: stq_rows_lut512<5, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 6: stq_rows_lut512<6, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        case 7: stq_rows_lut512<7, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+        default: stq_rows_lut512<8, CLS, WIDE>(n, w, n_in, a, out, r0, r1); break;
+    }
+}
+#endif  // __AVX512VNNI__ && __AVX512VBMI__
 
 template<int NT, int SH>
 void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
@@ -489,6 +679,11 @@ void stq_rows_sh512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, 
 
 void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
                      int r1) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VBMI__)
+    const int cls = lut_rate512(n).cls;
+    if (cls == 0 && n <= 32) { stq_rows_lut_nt512<0, false>(n, w, n_in, a, nt, out, r0, r1); return; }
+    if (cls == 1 && n > 32) { stq_rows_lut_nt512<1, true>(n, w, n_in, a, nt, out, r0, r1); return; }
+#endif
     const int sh = odd_tables512(n).share;
     if (sh == 2) stq_rows_sh512<2>(n, w, n_in, a, nt, out, r0, r1);
     else stq_rows_sh512<1>(n, w, n_in, a, nt, out, r0, r1);
