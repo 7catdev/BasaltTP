@@ -70,6 +70,15 @@ struct alignas(32) FusedPlan {
     int32_t ng = 0;
 };
 
+/// The F32 values of the widest BF16 router gate (0: every gate is F32). A long chunk's scores come from f32_rows_dot, whose
+/// bits bf16_rows_dot (tf32 tensor cores) does not give, so a BF16 gate widens to a layer's scratch first.
+inline size_t bf16_gate_floats(const DsModel& m) {
+    const Geometry& g = m.geo();
+    for (int il = 0; il < g.n_layers; ++il)
+        if (const DevTensor* t = m.tp_tensor(0, il, "ffn_gate_inp.weight"); t && t->type == 30) return (size_t) g.n_expert * (size_t) g.n_embd;
+    return 0;
+}
+
 struct FastPlan {
     int chunk_s = 0, attn_sub = 0, sh_rows = 0, eng_tile = 0, ident_len = 0;
     size_t idx_budget = 0, x_f16_chunk_bytes = 0, h_f16_chunk_bytes = 0, gu_bytes = 0, ex_rows_bytes = 0, v8_plan_words = 0;
@@ -106,7 +115,7 @@ inline FastPlan build_dims(const DsModel& m, int s, int attn_sub, size_t idx_bud
     const uint64_t dq_bytes = 2ull * (2 * ff * n + n * ff) * sizeof(uint16_t);
     const uint64_t fused_scr = kernels::exl3_expert_scratch_bytes(kFastFusedRows, g.n_embd, g.n_ff_exp);
     const uint64_t ffn_misc = (uint64_t) p.ident_len * 4 + (uint64_t) kFastChunkRows * 4 + (uint64_t) s * (uint64_t) g.n_used * 4 +
-                              32 + 2ull * (uint64_t) p.v8_plan_words * 4 + 2ull * (uint64_t) g.n_expert * sizeof(FusedPlan);
+                              bf16_gate_floats(m) * sizeof(float) + 32 + 2ull * (uint64_t) p.v8_plan_words * 4 + 2ull * (uint64_t) g.n_expert * sizeof(FusedPlan);
     const uint64_t ffn_fixed = dq_bytes + 2ull * p.max_blob_bytes + p.x_f16_chunk_bytes + p.h_f16_chunk_bytes +
                                p.gu_bytes + p.ex_rows_bytes + fused_scr + ffn_misc;
     const uint64_t S = (uint64_t) s;
@@ -194,7 +203,7 @@ struct FastRank {
     int64_t v8_max_rows = 0;
     float *x = nullptr, *kv_dev = nullptr, *x2 = nullptr, *attn_out = nullptr, *moe = nullptr;
     float *cur = nullptr, *sh_out = nullptr, *normed = nullptr, *coef_a = nullptr, *coef_f[2] = {};
-    float *hc_ws = nullptr, *rlogits = nullptr, *rw = nullptr, *gu_chunk = nullptr, *ex_rows = nullptr;
+    float *hc_ws = nullptr, *rlogits = nullptr, *gate_f32 = nullptr, *rw = nullptr, *gu_chunk = nullptr, *ex_rows = nullptr;
     uint16_t *x_f16_all = nullptr, *dq_gu[2] = {}, *dq_dn[2] = {};
     uint8_t* blob_stage[2] = {};
     void *x_f16_chunk = nullptr, *h_f16_chunk = nullptr, *fused_scr = nullptr;
@@ -253,6 +262,7 @@ struct FastRank {
                   dev(ex_rows, p.ex_rows_bytes / sizeof(float)) && dev_bytes(fused_scr, fused_scr_b) &&
                   dev(d_ident, (size_t) p.ident_len) && dev(d_tok_wave, (size_t) kFastChunkRows) &&
                   dev(d_map, SK) && dev(d_sbnd, 8) && pin(h_ids_local, SK);
+        if (const size_t gate = bf16_gate_floats(m); ok && gate > 0) ok = dev(gate_f32, gate);
         if (ok) { x2 = kv_dev; attn_out = moe = kv_dev + S * 4 * n; sh_out = cur; }
         for (int i = 0; ok && i < 2; ++i) {
             ok = dev(dq_gu[i], 2 * ff * n) && dev(dq_dn[i], n * ff) && dev(blob_stage[i], (size_t) p.max_blob_bytes) &&
@@ -783,7 +793,8 @@ inline bool run_fast_tp2(DsModel& m, const Tp2RankCtx ctx[2],
                 float* coef_f = rr.coef_f[il & 1];
                 const float *ha_fn = wf(il, "hc_attn_fn.weight"), *ha_sc = wf(il, "hc_attn_scale.weight"), *ha_bs = wf(il, "hc_attn_base.weight"),
                             *anorm = wf(il, "attn_norm.weight"), *hf_fn = wf(il, "hc_ffn_fn.weight"), *hf_sc = wf(il, "hc_ffn_scale.weight"),
-                            *hf_bs = wf(il, "hc_ffn_base.weight"), *fnorm = wf(il, "ffn_norm.weight"), *r_w = wf(il, "ffn_gate_inp.weight");
+                            *hf_bs = wf(il, "hc_ffn_base.weight"), *fnorm = wf(il, "ffn_norm.weight");
+                const DevTensor* r_w = m.tp_tensor(r, il, "ffn_gate_inp.weight");
                 if (!ha_fn || !ha_sc || !ha_bs || !anorm || !hf_fn || !hf_sc || !hf_bs || !fnorm || !r_w)
                     return fail("deepseek41/tp2 fast prefill: missing norm/mHC/router weights at layer " + std::to_string(il));
                 hc_mixes_prompt(rr.x, ha_fn, ha_sc, ha_bs, S, hca, rr.hc_ws, rr.coef_a, st);
@@ -801,9 +812,11 @@ inline bool run_fast_tp2(DsModel& m, const Tp2RankCtx ctx[2],
                 hc_pre_rms_norm(rr.x2, rr.coef_a, kHcCoef, fnorm, S, (int) n_embd, g.rms_eps, rr.cur, rr.normed, st);
                 const float* bias = wf(il, "exp_probs_b.bias");
                 if (S >= 256 && (n_embd % 32) == 0) {
-                    kernels::f32_rows_dot(rr.normed, r_w, rr.rlogits, S, g.n_expert, (int64_t) n_embd, st);
+                    const float* gate = static_cast<const float*>(r_w->ptr);
+                    if (r_w->type == 30) kernels::to_f32(static_cast<const uint16_t*>(r_w->ptr), rr.gate_f32, (int64_t) g.n_expert * n_embd, st), gate = rr.gate_f32;
+                    kernels::f32_rows_dot(rr.normed, gate, rr.rlogits, S, g.n_expert, (int64_t) n_embd, st);
                     router_select(rr.rlogits, bias, S, ra, rr.ids, rr.rw, st);
-                } else router(rr.normed, r_w, bias, S, ra, rr.rlogits, rr.ids, rr.rw, st);
+                } else route_rows(*r_w, rr.normed, bias, S, ra, rr.rlogits, rr.ids, rr.rw, st);
                 if (!run_ffn_stq_batch(m, r, il, S, r == 0 || split_shexp, local_shexp_ff, il + 1, lk[0][(size_t) il], lk[1][(size_t) il], plan, rr, coord, st, rerr))
                     return fail(rerr);
                 // Drain each rank's FFN work before meeting at the gate so tp_allreduce_f32's 1s spin timeout never trips on uneven layer latency.

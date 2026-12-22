@@ -322,6 +322,9 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Whether a periodic continuation (SuffixDrafter::propose_series) may fill a window of max_window() rows, for a session
+    /// whose lookup window is no wider than that.
+    virtual bool series_at_max_window() const { return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -217,11 +218,56 @@ private:
     std::vector<std::unique_ptr<Size>> sizes_;
 };
 
+/// BASALT_TP2_LAYER_STATS=1: what the decode windows of the layer-by-layer path routed, a line a layer when the session ends.
+/// The routing is not changed; rank 0's router weights are copied to the host beside its ids.
+struct Tp2LayerStats {
+    static constexpr int kRanks = 8;
+    struct Layer {
+        int64_t rows = 0, hits = 0, bus = 0, cpu = 0;
+        double ratio[kRanks] = {};   ///< summed over the rows: the pick of each place by weight against the row's largest
+        double weight = 0.0, missed = 0.0;   ///< the summed weights, and those of picks neither card held
+    };
+    bool on = false;
+    std::vector<Layer> layers;
+
+    void open(int n_layers) {
+        const char* s = std::getenv("BASALT_TP2_LAYER_STATS");
+        if (on = s && std::strcmp(s, "1") == 0; on) layers.assign((size_t) n_layers, {});
+    }
+    /// `ids` and `w` [T * K]: a window's picks (-1: dropped) and weights; the counts are of its distinct experts.
+    void note(int il, int T, int K, const int32_t* ids, const float* w, const std::vector<uint8_t>& is_cpu, int64_t hits,
+              int64_t bus, int64_t cpu) {
+        Layer& l = layers[(size_t) il];
+        l.rows += T, l.hits += hits, l.bus += bus, l.cpu += cpu;
+        for (int t = 0; t < T; ++t) {
+            const float top = *std::max_element(w + t * K, w + (t + 1) * K);
+            for (int i = t * K; i < (t + 1) * K; ++i) {
+                if (const int rank = kernels::route_weight_rank(w, i, K); rank < kRanks && top > 0.0f) l.ratio[rank] += (double) (w[i] / top);
+                l.weight += (double) w[i];
+                if (ids[i] >= 0 && (size_t) ids[i] < is_cpu.size() && is_cpu[(size_t) ids[i]]) l.missed += (double) w[i];
+            }
+        }
+    }
+    void report(int K) const {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const Layer& l = layers[il];
+            const int64_t n = l.hits + l.bus + l.cpu;
+            if (l.rows == 0 || n == 0) continue;
+            std::string r;
+            char b[32];
+            for (int k = 0; k < std::min(K, kRanks); ++k) std::snprintf(b, sizeof b, " %.3f", l.ratio[k] / (double) l.rows), r += b;
+            log::info("basalt deepseek41", "LAYER %zu: %lld rows, %lld experts: %.1f%% VRAM, %.1f%% bus, %.1f%% CPU; misses carry %.1f%% of the weight; weight / row's largest by place:%s",
+                      il, (long long) l.rows, (long long) n, 100.0 * (double) l.hits / (double) n, 100.0 * (double) l.bus / (double) n,
+                      100.0 * (double) l.cpu / (double) n, l.weight > 0.0 ? 100.0 * l.missed / l.weight : 0.0, r.c_str());
+        }
+    }
+};
+
 /// The opt-in routing changes of a decode window. Prompts, and a run with --diag-tier-frozen, route as the model does.
 ///   prior   both routers prefer the experts either card holds, from one table in the same bytes on both cards
 ///   tail    kernels::route_tail_skip's rule, applied on the host to the ids both ranks then share
-///   conf    BASALT_CONF_SKIP=P (experiment): in a row whose draft the confidence head gives P or more, the picks from place
-///           BASALT_CONF_SKIP_RANK (3) down are dropped when no card holds them and no other row needs them
+///   conf    BASALT_CONF_SKIP=P (experiment): in a row that checks a draft the confidence head gives P or more, the picks from
+///           place BASALT_CONF_SKIP_RANK (3) down are dropped when no card holds them and no other row needs them
 struct Tp2RouteSkips {
     float prior = 0.0f, conf = 0.0f;
     int tail = 0, conf_rank = 3;
@@ -232,11 +278,13 @@ struct Tp2RouteSkips {
     uint64_t held_epoch = ~0ull;             ///< the owner table's epoch in d_held
     unsigned long long counts[6] = {};       ///< core::route_report's
     unsigned long long conf_checked = 0, conf_dropped = 0;
+    Tp2LayerStats stats;
     std::vector<int32_t> picks;              ///< `conf`: [layer][T * k] the ids before its drops, which the policy counts
 
     void open(const model::RouteFlags& f, bool frozen, int n_layers) {
         if (const char* s = std::getenv("BASALT_CONF_SKIP"); s && *s) conf = std::clamp((float) std::atof(s), 0.0f, 1.0f);
         if (const char* s = std::getenv("BASALT_CONF_SKIP_RANK"); s && *s) conf_rank = std::clamp(std::atoi(s), 0, 8);
+        stats.open(n_layers);
         prior = std::max(f.prior, 0.0f), tail = std::max(f.tail_skip, 0);
         if (frozen && (prior > 0.0f || tail > 0 || conf > 0.0f)) {
             log::warn("basalt deepseek41", "tp2: a frozen expert tier routes losslessly: route-prior, route-tail-skip and conf skip are off");
@@ -247,14 +295,19 @@ struct Tp2RouteSkips {
             picks.assign((size_t) n_layers * (size_t) kWindowRowPtrs, -1);
         }
     }
+    /// Whether rank 0 copies its router weights to `h_w` in this window.
+    bool copies_weights(bool in_prompt) const { return (live && tail > 0) || (stats.on && !in_prompt); }
     bool any() const { return prior > 0.0f || tail > 0 || conf > 0.0f; }
 
-    /// Starts a window of `T` rows at `pos`: which rows carry a draft the confidence head trusts.
+    /// Starts a window of `T` rows at `pos`: which rows check a draft the confidence head trusts. d.conf[i] is the chance
+    /// that d.token[i] is accepted. The window is the anchor and then the drafts (tokens[t] == d.token[t - 1]), and row t
+    /// scores the position after tokens[t], so what it decides is d.token[t]: d.conf[t] is row t's. The last row checks no
+    /// draft (its pick goes out unverified) and is never skipped, nor is a row past a token that is not the drafter's.
     void begin(bool decode, const int32_t* tokens, int T, int64_t pos, const DsparkDraft& d) {
         live = decode && any();
         std::fill(std::begin(row_skip), std::end(row_skip), false);
         if (!live || conf <= 0.0f || d.pos != pos || d.anchor != tokens[0]) return;
-        for (int t = 1; t < T && t - 1 < d.n && d.token[t - 1] == tokens[t]; ++t) row_skip[t] = d.conf[t - 1] >= conf;
+        for (int t = 0; t + 1 < T && t < d.n && d.token[t] == tokens[t + 1]; ++t) row_skip[t] = d.conf[t] >= conf;
     }
 
     /// Drops picks of layer il's window from `ids` [T * K] (-1) before anything is fetched, computed or summed for them.
@@ -319,7 +372,8 @@ struct Tp2RouteSkips {
         }
     }
 
-    void report() const {
+    void report(int K) const {
+        stats.report(K);
         for (const std::string& line : core::route_report(counts, tail, prior))
             log::info("basalt deepseek41", "TIER final: %s", line.c_str());
         if (conf > 0.0f && conf_checked > 0)

@@ -17,6 +17,15 @@
 
 namespace basalt::program::serve {
 
+// The match a draft-tail extension by prompt lookup needs: 6, or BASALT_LOOKUP_MIN_MATCH (3 to 12).
+static int lookup_min_match() {
+    static const int n = [] {
+        const char* v = std::getenv("BASALT_LOOKUP_MIN_MATCH");
+        return v != nullptr && *v != 0 ? std::clamp(std::atoi(v), 3, 12) : 6;
+    }();
+    return n;
+}
+
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
@@ -56,7 +65,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
             std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf, sl.dr, sl.n_dr) : 0;
+        const bool series_fits = lookup > most || (s.series_at_max_window() && (sp.greedy || sp.temperature <= 0.0f) && !(sl.guard && sl.guard->on()));
+        const int series = series_fits ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf, sl.dr, sl.n_dr) : 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -425,7 +435,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (joint >= 0.60) {
                 int tail_match = 0;
                 const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
+                if (ext > 0 && tail_match >= lookup_min_match()) {
                     const float q = (float) bpolicy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
                     sl.n_dr += ext;

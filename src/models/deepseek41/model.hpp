@@ -9,6 +9,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -25,6 +26,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,14 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+/// kernels::router with the gate as it was loaded: BF16 (type 30) or F32. The kernels are one template that widens a BF16
+/// weight as it reads it, so an exact BF16 gate gives the F32 gate's bits.
+inline void route_rows(const DevTensor& gate, const float* x, const float* bias, int n_tokens, const kernels::RouterArgs& a,
+                       float* logits, int32_t* ids, float* weights, void* stream) {
+    if (gate.type == 30) kernels::router_bf16(x, static_cast<const uint16_t*>(gate.ptr), bias, n_tokens, a, logits, ids, weights, stream);
+    else kernels::router(x, static_cast<const float*>(gate.ptr), bias, n_tokens, a, logits, ids, weights, stream);
+}
+
 class DsparkDrafter;
 class DsTpExpertStore;
 struct DsTpState;
@@ -75,6 +85,10 @@ bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::strin
 /// `t`'s place under `info`. False with `err` when a tensor to split is not of the shape and byte size the split reads.
 bool tp_shard_of(const std::string& name, const TensorRef& t, const Geometry& g, const DsTpShardInfo& info, DsTpShard& out,
                  std::string& err);
+/// The router gates (`ffn_gate_inp.weight`) gpu-mode tensor holds as BF16: those the pack stores so, and the F32 ones whose
+/// every value has 16 zero low bits (read from the file; one that has not stays F32, with a warning). Empty with
+/// BASALT_TP2_ROUTER_BF16=0. The start and the dry run ask the same.
+std::set<std::string> tp_bf16_gates(const Pack& pack);
 /// Why gpu-mode tensor does not take this request (empty: it does); the start and the dry run ask the same.
 std::string tp_refusal(const model::LoadRequest& req);
 /// Device bytes of one card's striped BF16 verify-head shard proxy + scratch (0 when unavailable or disabled).
@@ -200,6 +214,8 @@ public:
     // ---- gpu-mode tensor (model_tp2.cpp). Both cards run every layer: cards() stays 1 and tensor() holds nothing, so a
     // path that knows only whole tensors finds none instead of reading a half. The references below need tp2().
     bool tp2() const { return tp_ != nullptr; }
+    /// Whether a tensor-mode session's greedy windows take periodic proposals (on unless BASALT_DS41_SERIES=0).
+    bool series_at_max_window() const;
     const DsTpShardInfo& tp_shard() const { return tp_shard_; }
     core::TpWorker& tp_worker() const;
     core::TpLaunchGate& tp_gate() const;
@@ -323,6 +339,7 @@ private:
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     DsTpShardInfo tp_shard_;
+    std::set<std::string> tp_bf16_gates_;   ///< gpu-mode tensor: the gates loaded as BF16 (tp_bf16_gates)
     std::shared_ptr<DsTpState> tp_;   ///< gpu-mode tensor's workers, links, tensors and store (last: it goes first)
 };
 

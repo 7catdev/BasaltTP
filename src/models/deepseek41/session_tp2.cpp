@@ -86,6 +86,7 @@ public:
     bool init(std::string& err);
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxT); }
+    bool series_at_max_window() const override { return m_.series_at_max_window(); }
     bool copy_drafts() const override { return max_window() > 1; }
     int64_t disk_min_tokens() const override { return 2048; }
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
@@ -234,7 +235,7 @@ Tp2Session::~Tp2Session() {
     else for (int r = 0; r < kTpRanks; ++r) { const core::OnDevice d(r_[r].dev); drain(r); }
     full_graph_.reset();
     if (DsTpExpertStore* ex = m_.tp_experts()) ex->log_tier_final();
-    route_.report();
+    route_.report(g_.n_used);
     for (auto& reads : eread_) for (auto& t : reads) tp2_engram_finish(m_, t);
     prefill_.reset();
     if (drafter_) on_drafter([&] { drafter_.reset(); });
@@ -312,7 +313,7 @@ bool Tp2Session::init(std::string& err) {
     *keep_h_ = 0; *h_join_ = 0; std::fill_n(h_ids_, kTpLookupK, kIdPending);
     route_.open(m_.tiers().route, m_.tp_experts()->is_frozen(), g_.n_layers);
     if ((route_.prior > 0.0f && cudaHostAlloc((void**) &route_.h_held, (size_t) g_.n_layers * (size_t) g_.n_expert * 4, cudaHostAllocPortable) != cudaSuccess) ||
-        (route_.tail > 0 && (cudaHostAlloc((void**) &route_.h_w, (size_t) kTpLookupK * 4, kMapped) != cudaSuccess ||
+        ((route_.tail > 0 || route_.stats.on) && (cudaHostAlloc((void**) &route_.h_w, (size_t) kTpLookupK * 4, kMapped) != cudaSuccess ||
                              cudaHostGetDevicePointer((void**) &route_.d_w_host, route_.h_w, 0) != cudaSuccess))) {
         (void) cudaGetLastError(); err = "deepseek41/tp2: OOM lossy routing staging"; return false;
     }
@@ -658,9 +659,9 @@ bool Tp2Session::phase_a_body(RankState& rs, int il, int T, bool gate, std::stri
     if (rs.ex_xq) kernels::quantize_q8_1_rows(rs.normed, T, n, rs.ex_xq, rs.row_st);
     if (rs.ex_xf32) kernels::exl3_copy_rows(rs.normed, (float*) rs.ex_xf32, (int64_t) T * n, rs.row_st);
     if (cudaEventRecord(rs.row_ev[1], rs.row_st) != cudaSuccess) { err = "deepseek41/tp2: row ev failed"; return false; }
-    router(rs.normed, wf(r, il, "ffn_gate_inp.weight"), wf(r, il, "exp_probs_b.bias"), T, ra, rs.rlogits, rs.rids, rs.rw, rs.stream);
+    route_rows(*m_.tp_tensor(r, il, "ffn_gate_inp.weight"), rs.normed, wf(r, il, "exp_probs_b.bias"), T, ra, rs.rlogits, rs.rids, rs.rw, rs.stream);
     if (cudaStreamWaitEvent(rs.stream, rs.row_ev[1], 0) != cudaSuccess) { err = "deepseek41/tp2: row join failed"; return false; }
-    if (r == 0 && route_.live && route_.tail > 0) copy_words(rs.rw, route_.d_w_host, T * g_.n_used, rs.stream);   // the ids land last
+    if (r == 0 && route_.copies_weights(in_prompt_)) copy_words(rs.rw, route_.d_w_host, T * g_.n_used, rs.stream);   // the ids land last
     if (r == 0) copy_words(rs.rids, d_ids_host_, T * g_.n_used, rs.stream);
     if (cudaStreamWaitEvent(rs.stream, rs.mix_ev[3], 0) != cudaSuccess) { err = "deepseek41/tp2: ffn mix join failed"; return false; }
     return tp2_launch_shared_expert(m_, r, il, T, split_shexp_, nf_local_, nf_full_, rs.normed, rs.sh_q1, rs.sh_q2, rs.sh_g, rs.sh_u, rs.sh_h, rs.sh_out, rs.stream, err);
@@ -669,18 +670,17 @@ bool Tp2Session::phase_a_body(RankState& rs, int il, int T, bool gate, std::stri
 bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const int32_t* ids_cpu,
                                    const DsTpExpertStore::LayerLookup& lk, bool has_cpu, bool obs_fetch, int cpu_slot,
                                    int bank_slot, uint32_t jval, int& fetch_busy_out, std::string& err) {
-    DsTpExpertStore* ex = m_.tp_experts();
-    const int r = rs.rank, n = g_.n_embd, K = g_.n_used, n_ids = T * K;
-    WindowRowPtrs rp{};
+    DsTpExpertStore* ex = m_.tp_experts(); const int r = rs.rank, n = g_.n_embd, K = g_.n_used, n_ids = T * K;
+    WindowRowPtrs rp{}; core::JoinWord jw; DsTpCpuShare cpu;   // on any way out the workers end first, then the word frees the stream
+    if (r == 0 && has_cpu && !cpu.start(ex, il, h_x_, ids_cpu, T, h_rows_[cpu_slot], err)) return false;   // they compute while this rank launches
     auto disp = [&](const DsTpExpertStore::LayerLookup& l, bool f, std::string& e) { return tp2_dispatch_routed_local(m_, il, T, ids, l, rs.ex_xq, rs.ex_xf32, rs.ex_scr, f ? rs.ex_plan2 : rs.ex_plan, rs.ex_rows, rs.stream, e); };
     if (!ds_tp_detail::run_phase_b_routed(ex, r, bank_slot, g_.n_expert, n_ids, n, ids, lk, lk_fetch_[r], fetch_plan_, rs.ex_rows, d_rows_[cpu_slot], rs.zero_row, rp.p, rs.stream, disp, err)) return false;
-    core::JoinWord jw;
     if (r == 0 && has_cpu) { jw.word = h_join_; jw.value = jval; jw.armed = true; kernels::wait_word(d_join_, jw.value, rs.stream); }
     weighted_sum_window(rp, rs.rw, T, K, n, rs.ffn_sum, rs.stream, (r == 0 || split_shexp_) ? rs.sh_out : nullptr);
     if (r == 0 && has_cpu) {
         if (cudaEventRecord(rs.rows_done_ev[cpu_slot], rs.stream) != cudaSuccess) { err = "deepseek41/tp2: rows_done_ev failed"; return false; }
         rs.rows_done_armed[cpu_slot] = true;
-        if (!ex->run_cpu_misses(il, h_x_, ids_cpu, T, h_rows_[cpu_slot], err)) return false;
+        cpu.finish();
         if (obs_fetch && fetch_plan_.count(0) > 0) fetch_busy_out = ex->query_fetch_busy(0, bank_slot);
         jw.raise();
     }
@@ -854,6 +854,7 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
         int64_t h0 = 0, h1 = 0, bus = 0, cpu = 0; bool has_cpu = false;
         ds_tp_detail::classify_layer_picks(n_ids, g_.n_expert, h_ids_, kIdPending, saved.data(), ids_cpu_.data(), lk, fetch_plan_, map_tally_, il, h0, h1, bus, cpu, has_cpu);
         hits_r0_ += h0; hits_r1_ += h1; bus_fetched_ += bus; cpu_misses_ += cpu; ex->note_layer_stats(h0 + h1, bus, cpu);
+        if (route_.stats.on && !in_prompt_) route_.stats.note(il, T, g_.n_used, saved.data(), route_.h_w, lk[0].is_cpu, h0 + h1, bus, cpu);
         ids_read_ = false;
         const int cpu_slot = il & 1, bank_slot = fetch_plan_.bank_slot; const bool obs_fetch = has_cpu && fetch_plan_.any();
         uint32_t jval = 0; int busy[2] = {0, 0};

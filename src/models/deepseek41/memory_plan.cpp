@@ -15,6 +15,7 @@
 #include "models/deepseek41/tp_experts_bus.hpp"
 
 #include <algorithm>
+#include <optional>
 
 namespace basalt::models::deepseek41 {
 
@@ -40,6 +41,7 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
             refuse(err);
             return;
         }
+        if (m.tp_bf16_gates_.count(name)) s.bytes = t.type == 30 ? t.bytes : t.bytes / 2;   // as load_tp2 places it
         dense += core::cuda_malloc_bytes(s.bytes);
         if (s.place == DsTpPlace::Cols) stage += t.bytes;
     }
@@ -145,6 +147,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         Pack pack;
         std::string err;
         bool ok = false;
+        mutable std::optional<std::set<std::string>> bf16_gates;   // gpu-mode tensor's, read from the file once
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
         r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
@@ -182,6 +185,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (tensor) {
         m.ctx_ = want;
+        if (!read.bf16_gates) read.bf16_gates = tp_bf16_gates(read.pack);
+        m.tp_bf16_gates_ = *read.bf16_gates;
         plan_tensor(ask, m, p);
         return;
     }

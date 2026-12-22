@@ -17,6 +17,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/tp_experts_bus.hpp"
+#include "models/deepseek41/tp_experts_cpu.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -91,11 +92,8 @@ struct DsTpExpertStore::Impl {
     std::unique_ptr<cpu::ExpertPool> pool;
     std::vector<cpu::NativeFmt> fmt;       // [idx]
     size_t act_stride = 0;
-    uint8_t* acts = nullptr;
-    int act_rows = 0;
-    std::vector<cpu::ExpertJobMulti> jobs;
-    std::vector<int32_t> miss, job_of;     // the pairs left to compute; [e] the job that still takes rows of expert e
-    std::vector<uint8_t> quant;            // [row] its activation is ready for the batch
+    CpuMissBatch cpu_batch;
+    int cpu_layer = 0;                     // start_cpu_misses' layer
 
     // The worker may be gone by now and has nothing of the store's running (every job was joined), so the second card's
     // objects are freed from this thread.
@@ -114,7 +112,6 @@ struct DsTpExpertStore::Impl {
             arena[r].close();
         }
         pool.reset();
-        platform::free_aligned(acts);
         for (size_t l = 0; l < pins.size() && l < ram.size(); ++l) core::unpin_ram(ram[l].data(), pins[l]);
     }
 
@@ -524,46 +521,21 @@ struct DsTpExpertStore::Impl {
 
     // ---- the CPU path -----------------------------------------------------------------------------------------------
 
-    bool run_misses(int l, const float* x, const int32_t* ids, float* out, std::string& err) {
-        const int k = cfg.top_k, rows = miss.back() / k + 1;
-        const size_t base = (size_t) l * (size_t) NE, width = (size_t) cfg.n_embd;
-        if (rows > act_rows) {
-            platform::free_aligned(acts);
-            act_rows = 0;
-            acts = (uint8_t*) platform::alloc_aligned(act_stride * (size_t) rows, 64);
-            if (!acts) return refuse(err, "cannot allocate the CPU activations of " + std::to_string(rows) + " rows");
-            act_rows = rows;
+    bool take_misses(int l, const float* x, const int32_t* ids, int T, float* out, std::string& err) {
+        if (cpu_batch.running) return refuse(err, "a layer's CPU experts are still running");
+        if (owner_.empty() || l < 0 || l >= NL || T < 0 || T > std::numeric_limits<int32_t>::max() / cfg.top_k)
+            return refuse(err, "no CPU experts for layer " + std::to_string(l) + " with " + std::to_string(T) + " rows");
+        std::string why;
+        return cpu_batch.take(owner_.data() + at(l, 0), x, ids, T, out, why) || refuse(err, "layer " + std::to_string(l) + ": " + why);
+    }
+    const cpu::NativeFmt& next_jobs(int l) {
+        return cpu_batch.next(fmt.data() + at(l, 0), [&](int e) { return host(at(l, e)); });
+    }
+    void run_misses(int l) {
+        while (!cpu_batch.miss.empty()) {
+            const cpu::NativeFmt& f = next_jobs(l);
+            pool->run_split_multi_native(f, cpu_batch.jobs.data(), (int) cpu_batch.jobs.size(), /*decode=*/true);
         }
-        while (!miss.empty()) {
-            const cpu::NativeFmt& f = fmt[base + (size_t) ids[miss.front()]];
-            quant.assign((size_t) rows, 0);
-            jobs.clear();
-            size_t later = 0;
-            for (const int32_t p : miss) {
-                const int e = ids[p], t = p / k;
-                const cpu::NativeFmt& fe = fmt[base + (size_t) e];
-                if (fe.gu_act != f.gu_act || exl3_family(fe.gu_type) != exl3_family(f.gu_type)) {
-                    miss[later++] = p;
-                    continue;
-                }
-                uint8_t* act = acts + (size_t) t * act_stride;
-                if (!quant[(size_t) t]) cpu::native_quant_act(f, x + (size_t) t * width, act), quant[(size_t) t] = 1;
-                int32_t& j = job_of[(size_t) e];
-                if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                    j = (int32_t) jobs.size();
-                    jobs.emplace_back();
-                    jobs.back().blob = host(base + (size_t) e);
-                    jobs.back().fmt = &fe;
-                }
-                cpu::ExpertJobMulti& job = jobs[(size_t) j];
-                job.nact[job.nt] = act;
-                job.out[job.nt++] = out + (size_t) p * width;
-            }
-            miss.resize(later);
-            pool->run_split_multi_native(f, jobs.data(), (int) jobs.size(), /*decode=*/true);
-            std::fill(job_of.begin(), job_of.end(), -1);
-        }
-        return true;
     }
 };
 
@@ -604,7 +576,7 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(
         cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
-    p.job_of.assign((size_t) p.NE, -1);
+    p.cpu_batch.open(p.NE, cfg.top_k, cfg.n_embd, p.act_stride);
     p.fetch_pos.assign((size_t) p.NE, -1);
     p.fetch_cands.reserve((size_t) std::min(p.NE, 128));
     p.off_.assign(n, 0), p.looks.assign(n, 0), p.stamp.assign(n, 0), p.queued.assign(n, 0);
@@ -951,19 +923,28 @@ uint64_t DsTpExpertStore::lent_bytes(int rank) const { return impl_->arena[rank 
 
 bool DsTpExpertStore::run_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows,
                                      std::string& err) {
+    if (!impl_->take_misses(layer, h_x, h_ids, T, h_rows, err)) return false;
+    impl_->run_misses(layer);
+    return true;
+}
+
+bool DsTpExpertStore::start_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows,
+                                       std::string& err) {
     Impl& p = *impl_;
-    if (p.owner_.empty() || layer < 0 || layer >= p.NL || T < 0 ||
-        T > std::numeric_limits<int32_t>::max() / p.cfg.top_k)
-        return refuse(err, "no CPU experts for layer " + std::to_string(layer) + " with " + std::to_string(T) + " rows");
-    const uint8_t* own = p.owner_.data() + p.at(layer, 0);
-    p.miss.clear();
-    for (int32_t i = 0; i < T * p.cfg.top_k; ++i) {
-        const int32_t e = h_ids[i];
-        if (e < 0) continue;
-        if (e >= p.NE) return refuse(err, "layer " + std::to_string(layer) + " picked expert " + std::to_string(e));
-        if (own[e] == kDsOwnerCpu) p.miss.push_back(i);
-    }
-    return p.miss.empty() || p.run_misses(layer, h_x, h_ids, h_rows, err);
+    if (!p.take_misses(layer, h_x, h_ids, T, h_rows, err)) return false;
+    p.cpu_layer = layer;
+    if (p.cpu_batch.miss.empty()) return true;
+    const cpu::NativeFmt& f = p.next_jobs(layer);
+    p.cpu_batch.running = p.pool->start_split_multi_native(f, p.cpu_batch.jobs.data(), (int) p.cpu_batch.jobs.size());
+    return true;
+}
+
+void DsTpExpertStore::finish_cpu_misses(bool rest) {
+    Impl& p = *impl_;
+    if (p.cpu_batch.running) p.pool->finish_split_multi_native();
+    p.cpu_batch.running = false;
+    if (rest) p.run_misses(p.cpu_layer);
+    p.cpu_batch.miss.clear();
 }
 
 void DsTpExpertStore::log_summary(const char* area) const {
