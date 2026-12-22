@@ -48,6 +48,7 @@ struct DsTpExpertStore::Impl {
     std::vector<uint8_t> owner_;           // [idx] DsExpertOwner
     std::vector<uint64_t> off_, len_;      // [idx] the offset on the owner's card, the 256-aligned size
     int64_t resident[2] = {0, 0};
+    uint64_t epoch = 0;                    // counts changes of owner_
     std::vector<Place> lent[2];            // what a lend took off the card, for the reclaim
     // the policy
     std::vector<uint16_t> looks;
@@ -142,7 +143,7 @@ struct DsTpExpertStore::Impl {
         const size_t l = idx / (size_t) NE;
         owner_[idx] = (uint8_t) r;
         off_[idx] = off;
-        ++count[r][l], ++resident[r];
+        ++count[r][l], ++resident[r], ++epoch;
         used[r][l] += len_[idx];
     }
     void evict(size_t idx) {
@@ -150,7 +151,7 @@ struct DsTpExpertStore::Impl {
         if (r == kDsOwnerCpu) return;
         const size_t l = idx / (size_t) NE;
         owner_[idx] = kDsOwnerCpu;
-        --count[r][l], --resident[r];
+        --count[r][l], --resident[r], ++epoch;
         used[r][l] -= len_[idx];
         arena[r].spans.free(off_[idx], len_[idx]);
     }
@@ -660,6 +661,10 @@ const uint8_t* DsTpExpertStore::host_blob(int layer, int expert) const {
 }
 bool DsTpExpertStore::host_pinned(int layer, int expert) const {
     return impl_->inside(layer, expert) && impl_->pinned[(size_t) layer] != 0;
+}
+uint64_t DsTpExpertStore::owner_epoch() const { return impl_->epoch; }
+void DsTpExpertStore::held_table(int32_t* out) const {
+    for (const uint8_t o : impl_->owner_) *out++ = o == kDsOwnerCpu ? -1 : 0;
 }
 int64_t DsTpExpertStore::resident_count(int rank) const { return impl_->resident[rank & 1]; }
 int64_t DsTpExpertStore::total_slots(int rank) const {

@@ -4,6 +4,7 @@
 // The store is included, and the CUDA runtime and the `core` calls it makes are defined here, so the program links only
 // kernels_cpu and platform. The made-up cards check what a real one would not report: every copy must land in mapped
 // memory of the card its stream is on, and the second card's calls must come from the worker's thread.
+#include "models/deepseek41/session_tp2_opt.hpp"
 #include "models/deepseek41/tp_experts.cpp"
 
 #include <cstdio>
@@ -664,7 +665,11 @@ void test_promote() {
     CHECK(t.promote() == 0 && t.s->owner(l, hot) == kDsOwnerCpu);
     // completes: next promote() publishes owner_ and off_
     g.events_ready = true;
-    CHECK(t.promote() == 0);
+    const uint64_t epoch = t.s->owner_epoch();
+    CHECK(t.promote() == 0 && t.s->owner_epoch() != epoch);
+    std::vector<int32_t> held((size_t) (NL * NE), 7);
+    t.s->held_table(held.data());
+    for (int x = 0; x < NL * NE; ++x) CHECK(held[(size_t) x] == (t.s->owner(x / NE, x % NE) == kDsOwnerCpu ? -1 : 0));
     const int r = t.s->owner(l, hot);
     CHECK(r == 0 || r == 1);
     CHECK(t.total() >= before);
@@ -942,12 +947,46 @@ void test_bus() {
     }
 }
 
+// The drops of a decode window: experts 8 and 9 are on no card, 2 rows of 3 picks.
+void test_skips() {
+    const std::vector<uint8_t> cpu = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1};
+    float w[6] = {.5f, .3f, .2f, .2f, .3f, .5f};   // by weight, row 1 is ranked the other way round
+    const std::vector<int32_t> in = {1, 8, 9, 9, 2, 8};
+    ds::Tp2RouteSkips o;
+    o.h_w = w, o.tail = 1;
+    std::vector<int32_t> ids = in;
+    o.apply(0, 2, 3, 10, ids.data(), cpu);
+    CHECK(ids == in);   // not a decode window
+    o.live = true;
+    o.apply(0, 2, 3, 10, ids.data(), cpu);
+    CHECK((ids == std::vector<int32_t>{1, 8, -1, -1, 2, 8}));   // 8 leads row 1 by weight, so row 0 keeps it too
+    CHECK(o.counts[0] == 6 && o.counts[1] == 4 && o.counts[2] == 2);
+
+    ds::Tp2RouteSkips c;
+    c.conf = 0.9f, c.conf_rank = 1, c.picks.assign(ds::kWindowRowPtrs, -1);
+    ds::DsparkDraft d{};
+    d.n = 2, d.pos = 40, d.anchor = 5, d.token[0] = 6, d.token[1] = 7, d.conf[0] = 0.95f, d.conf[1] = 0.99f;
+    const int32_t toks[3] = {5, 6, 3};
+    c.begin(true, toks, 3, 41, d);
+    CHECK(c.live && !c.row_skip[1]);                      // another position's drafts
+    c.begin(false, toks, 3, 40, d);
+    CHECK(!c.live && !c.row_skip[1]);                     // a prompt
+    c.begin(true, toks, 3, 40, d);
+    CHECK(!c.row_skip[0] && c.row_skip[1] && !c.row_skip[2]);   // row 2 is not the draft the confidence is about
+    const std::vector<int32_t> in3 = {1, 2, 8, 3, 8, 9, 1, 2, 3};
+    ids = in3;
+    c.apply(0, 3, 3, 10, ids.data(), cpu);
+    CHECK((ids == std::vector<int32_t>{1, 2, 8, 3, 8, -1, 1, 2, 3}));   // row 0 needs 8
+    CHECK(c.conf_checked == 2 && c.conf_dropped == 1 && std::equal(in3.begin(), in3.end(), c.counted(0, ids.data())));
+}
+
 }  // namespace
 
 int main() {
     const std::pair<const char*, void (*)()> tests[] = {{"spans", test_spans},     {"seed", test_seed},     {"open", test_open},
                                                         {"promote", test_promote}, {"frozen", test_frozen}, {"lend", test_lend},
-                                                        {"bus", test_bus},         {"cpu rows", test_cpu}};
+                                                        {"bus", test_bus},         {"cpu rows", test_cpu},
+                                                        {"skips", test_skips}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;
         fn();
