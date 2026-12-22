@@ -1,6 +1,7 @@
 // src/models/deepseek41/tp_experts_home.hpp - which experts of the TP=2 store have a RAM copy (a home) when the RAM does not
 // hold them all: the choice of the ones that live on a card alone (sole copies), made at the start by the store
-// (tp_experts_impl.hpp) and by the dry run (memory_plan.cpp).
+// (tp_experts_impl.hpp) and by the dry run (memory_plan.cpp), and the choices that keep the hot ones alone as use moves on:
+// a hot expert on a card gives up its home (a donor, no copy), and a cold sole copy is copied into one (a rescue).
 //
 // One rule carries it: an expert the CPU owns always has a home. So a sole copy never leaves its card, and it lies below the
 // loan line, the part of an arena that prompts do not borrow.
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -97,6 +99,90 @@ inline SolePlan choose_sole(const SoleInput& in) {
         if (out.ram <= in.room) return out;
     }
     out.short_of = out.ram > in.room ? out.ram - in.room : 0;
+    return out;
+}
+
+constexpr size_t kRescuesPerCard = 8;    // the most rescues of a card a pass
+constexpr size_t kHomesOut = 16;         // the most homes that wait for a rescue, free or parked
+constexpr int64_t kRehomeMargin = 4;     // the lookups a donor leads the sole copy by that gets its home
+constexpr int kRescueFailures = 8;       // failed batches after which the store stops re-homing
+
+/// The homes no expert has. Sizes stay as the start made them: a home is never split or joined, so nothing fragments, and it
+/// takes any expert up to its size. One that was just given up is parked first: a card may still read it.
+class HomePool {
+public:
+    static constexpr uint32_t kAllFetches = 15;   ///< a bit for each card's two bus banks
+
+    void put(Home h) { free_[h.cap].push_back(h.ptr), ++n_free_; }
+    void park(Home h) { parked_.push_back({h, kAllFetches}); }
+    /// A later pass: `done` has the bits of the fetch events that report complete now. All reads of a parked home were queued
+    /// before it was parked, so each event has to report complete once after that; then the home is free.
+    void next_pass(uint32_t done) {
+        size_t keep = 0;
+        for (Parked& p : parked_) {
+            p.wait &= ~done;
+            if (p.wait == 0) put(p.home);
+            else parked_[keep++] = p;
+        }
+        parked_.resize(keep);
+    }
+    /// The smallest free home of at least `bytes`.
+    bool take(uint64_t bytes, Home& out) {
+        const auto it = free_.lower_bound(bytes);
+        if (it == free_.end()) return false;
+        out = {it->second.back(), it->first};
+        it->second.pop_back(), --n_free_;
+        if (it->second.empty()) free_.erase(it);
+        return true;
+    }
+    size_t free() const { return n_free_; }
+    size_t parked() const { return parked_.size(); }
+
+private:
+    struct Parked { Home home; uint32_t wait = 0; };
+    std::map<uint64_t, std::vector<uint8_t*>> free_;   // by size
+    size_t n_free_ = 0;
+    std::vector<Parked> parked_;
+};
+
+/// An expert on a card as re-homing weighs it: `room` is a donor's home size or a sole copy's bytes.
+struct RehomeCand { int32_t idx = 0; int rank = 0; int64_t score = 0; uint64_t stamp = 0, room = 0; };
+struct Rescue { int32_t idx = 0; Home to; };
+
+/// The first `n` of `c` in order: the coldest first, or the hottest.
+inline void rehome_order(std::vector<RehomeCand>& c, size_t n, bool hottest) {
+    n = std::min(n, c.size());
+    std::partial_sort(c.begin(), c.begin() + (ptrdiff_t) n, c.end(), [&](const RehomeCand& a, const RehomeCand& b) {
+        const RehomeCand &x = hottest ? b : a, &y = hottest ? a : b;
+        return x.score != y.score ? x.score < y.score : x.stamp != y.stamp ? x.stamp < y.stamp : a.idx < b.idx;
+    });
+    c.resize(n);
+}
+/// Gives the coldest sole copies the free homes that hold them, and takes those out of `cold`. A busy card gets none.
+inline void pick_rescues(std::vector<RehomeCand>& cold, HomePool& pool, const bool busy[2], std::vector<Rescue> out[2]) {
+    size_t keep = 0;
+    for (const RehomeCand& c : cold) {
+        Rescue x{c.idx, {}};
+        if (!busy[c.rank] && out[c.rank].size() < kRescuesPerCard && pool.take(c.room, x.to)) out[c.rank].push_back(x);
+        else cold[keep++] = c;
+    }
+    cold.resize(keep);
+}
+/// The donors whose homes the coldest sole copies need, past the first `served` of them that homes wait for already, `most` at
+/// most: the hottest that holds the sole copy and leads it by the margin. `may(donor)`: its layer can spare one more.
+template <class May>
+inline std::vector<int32_t> pick_donors(const std::vector<RehomeCand>& cold, const std::vector<RehomeCand>& hot, size_t served,
+                                        size_t most, May&& may) {
+    std::vector<int32_t> out;
+    std::vector<uint8_t> used(hot.size(), 0);
+    for (size_t i = served; i < cold.size() && out.size() < most; ++i)
+        for (size_t k = 0; k < hot.size() && hot[k].score >= cold[i].score + kRehomeMargin * kScoreOne; ++k) {
+            if (used[k] || hot[k].room < cold[i].room) continue;
+            used[k] = 1;
+            if (!may(hot[k].idx)) continue;
+            out.push_back(hot[k].idx);
+            break;
+        }
     return out;
 }
 

@@ -7,6 +7,7 @@
 
 #include "models/deepseek41/tp_experts.cpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,7 @@ constexpr uint64_t kMiB = 1ull << 20, kGran = 2 * kMiB;
 // ---- the made-up cards
 struct Range { uint8_t* base; uint64_t bytes; int dev; std::map<uint64_t, uint64_t> mapped; };
 struct DevAlloc { size_t bytes; int dev; };
-struct Op { char kind; cudaStream_t st; cudaEvent_t ev; };   // r: record, w: wait, c: copy, s: synchronize
+struct Op { char kind; cudaStream_t st; cudaEvent_t ev; const void* dst = nullptr; };   // r: record, w: wait, c: copy to a card, d: copy to RAM, s: synchronize
 struct Fake {
     uint64_t free[2] = {0, 0};
     std::vector<Range> ranges;
@@ -35,8 +36,9 @@ struct Fake {
     std::vector<Op> ops;
     int streams = 0, events = 0, ram_spans = 0, pins = 0;
     uint64_t ram_bytes = 0;   // all the store's RAM allocations
-    int copies_left = -1, unmaps_left = -1, maps_left = -1, mallocs_left = -1;
+    int copies_left = -1, outs_left = -1, unmaps_left = -1, maps_left = -1, mallocs_left = -1;
     bool events_ready = true;
+    std::vector<cudaEvent_t> pending, broken;   // events that report not ready, or an error
     bool closing = false;   // the store's destructor frees both cards from the caller's thread
     std::thread::id main = std::this_thread::get_id();
 } g;
@@ -80,7 +82,17 @@ cudaError_t copy(void* d, const void* s, size_t n, cudaStream_t st) {
     if (spend(g.copies_left)) return cudaErrorInvalidValue;
     CHECK(is_mapped((const uint8_t*) d, n, t_dev) || is_dev_alloc((const uint8_t*) d, n, t_dev));
     std::memcpy(d, s, n);
-    g.ops.push_back({'c', st, nullptr});
+    g.ops.push_back({'c', st, nullptr, d});
+    return cudaSuccess;
+}
+cudaError_t copy_out(void* d, const void* s, size_t n, cudaStream_t st) {
+    const std::lock_guard lk(g_mu);
+    check_thread();
+    CHECK(stream_dev(st) == t_dev);
+    if (spend(g.outs_left)) return cudaErrorInvalidValue;
+    CHECK(is_mapped((const uint8_t*) s, n, t_dev) && !range_of((const uint8_t*) d));
+    std::memcpy(d, s, n);
+    g.ops.push_back({'d', st, nullptr, d});
     return cudaSuccess;
 }
 
@@ -158,8 +170,10 @@ cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t s) {
     CHECK(stream_dev(s) == t_dev);
     return cudaSuccess;
 }
-cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t) {
+cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t e) {
     const std::lock_guard lk(g_mu);
+    if (std::find(g.broken.begin(), g.broken.end(), e) != g.broken.end()) return cudaErrorUnknown;
+    if (std::find(g.pending.begin(), g.pending.end(), e) != g.pending.end()) return cudaErrorNotReady;
     return g.events_ready ? cudaSuccess : cudaErrorNotReady;
 }
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
@@ -169,7 +183,9 @@ cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
     g.ops.push_back({'r', s, e});
     return cudaSuccess;
 }
-cudaError_t CUDARTAPI cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind, cudaStream_t st) { return copy(d, s, n, st); }
+cudaError_t CUDARTAPI cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind kind, cudaStream_t st) {
+    return kind == cudaMemcpyDeviceToHost ? copy_out(d, s, n, st) : copy(d, s, n, st);
+}
 #if CUDART_VERSION >= 13000
 // refused: the store falls back to one copy a call
 cudaError_t CUDARTAPI cudaMemcpyBatchAsync(void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*,

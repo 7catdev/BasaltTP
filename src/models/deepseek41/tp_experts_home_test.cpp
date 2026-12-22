@@ -1,11 +1,12 @@
 // src/models/deepseek41/tp_experts_home_test.cpp - the TP=2 expert store with RAM too small for every expert, on the CPU
-// alone (tp_experts_fake.hpp): which experts live on a card alone, the start that loads them there, and the promotions,
-// lends and reclaims around them.
+// alone (tp_experts_fake.hpp): which experts live on a card alone, the start that loads them there, the promotions, lends and
+// reclaims around them, and re-homing: the RAM copies that move from hot experts to cold ones.
 #include "models/deepseek41/tp_experts_fake.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -217,12 +218,288 @@ void test_lend() {
     check_bytes(t);
 }
 
+// ---- re-homing
+
+void test_pool() {
+    HomePool p;
+    const uint64_t sizes[] = {552, 589, 608, 645, 663, 700, 718, 755, 774, 829};
+    std::vector<uint8_t> mem(1000 * 1000);
+    std::multimap<uint64_t, uint8_t*> free;   // what the pool should hold
+    std::vector<Home> out;
+    Rng rnd{3};
+    for (int i = 0; i < 1000; ++i) out.push_back({mem.data() + i * 1000, sizes[rnd.below(10)]});
+    std::vector<std::pair<Home, uint32_t>> parked;
+    Home h;
+    CHECK(!p.take(1, h));
+    for (int it = 0; it < 20000; ++it) {
+        const int what = rnd.below(8);
+        if (what < 3 && !out.empty()) {
+            const size_t i = (size_t) rnd.below((int) out.size());
+            std::swap(out[i], out.back());
+            if (what == 0) p.put(out.back()), free.emplace(out.back().cap, out.back().ptr);
+            else p.park(out.back()), parked.push_back({out.back(), 15});
+            out.pop_back();
+        } else if (what == 3) {   // each event has to report once, in any order, over any number of passes
+            const uint32_t done = (uint32_t) rnd.below(16);
+            p.next_pass(done);
+            std::erase_if(parked, [&](auto& x) {
+                if ((x.second &= ~done) != 0) return false;
+                return free.emplace(x.first.cap, x.first.ptr), true;
+            });
+        } else {
+            const uint64_t want = (uint64_t) (500 + rnd.below(400));
+            const auto best = free.lower_bound(want);
+            const bool got = p.take(want, h);
+            CHECK(got == (best != free.end()));
+            if (!got) continue;
+            CHECK(h.cap == best->first);   // its own size, else the next larger one, whole
+            auto at = free.lower_bound(h.cap);
+            while (at != free.end() && at->second != h.ptr) ++at;
+            CHECK(at != free.end() && at->first == h.cap);
+            if (at != free.end()) free.erase(at);
+            out.push_back(h);
+        }
+        CHECK(p.free() == free.size() && p.parked() == parked.size());
+    }
+}
+
+void test_donors() {
+    const int64_t one = kScoreOne;
+    std::vector<RehomeCand> cold = {{0, 0, 2 * one, 5, 700}, {1, 1, 0, 9, 800}, {2, 0, 0, 3, 600}, {3, 0, 0, 3, 900}};
+    rehome_order(cold, 3, false);
+    CHECK(cold.size() == 3 && cold[0].idx == 2 && cold[1].idx == 3 && cold[2].idx == 1);   // by score, use, index
+    std::vector<RehomeCand> hot = {{10, 0, 4 * one, 1, 650}, {11, 1, 9 * one, 1, 700}, {12, 1, 5 * one, 1, 950}, {13, 0, 5 * one, 2, 950}};
+    rehome_order(hot, 9, true);
+    CHECK(hot[0].idx == 11 && hot[1].idx == 13 && hot[2].idx == 12 && hot[3].idx == 10);
+    const auto yes = [](int32_t) { return true; };
+    CHECK((pick_donors(cold, hot, 0, 9, yes) == std::vector<int32_t>{11, 13, 12}));   // each holds the one it is for
+    CHECK((pick_donors(cold, hot, 1, 1, yes) == std::vector<int32_t>{13}));
+    CHECK((pick_donors(cold, hot, 0, 9, [](int32_t i) { return i != 13; }) == std::vector<int32_t>{11, 12}));
+    for (RehomeCand& c : cold) c.score = 6 * one;
+    CHECK(pick_donors(cold, hot, 0, 9, yes).empty());   // nobody leads by the margin
+}
+
+std::vector<uint8_t> sole_map(const Rig& t) {
+    std::vector<uint8_t> m;
+    for (int x = 0; x < NL * NE; ++x) m.push_back(!t.s->host_blob(x / NE, x % NE));
+    return m;
+}
+int count_ops(char kind) {
+    return (int) std::count_if(g.ops.begin(), g.ops.end(), [&](const Op& o) { return o.kind == kind; });
+}
+void rehoming(const char* on) { setenv("BASALT_TP2_REHOME", on, 1); }
+
+/// A long drifting run: how often its picks are on the cards, with re-homing and without it.
+double drift(bool on, bool bus) {
+    rehoming(on ? "1" : "0");
+    Rig t(2, 1, bus, 16);
+    short_of(t, 200);
+    CHECK(t.start());
+    const uint64_t ram = g.ram_bytes;
+    const int64_t alone = t.s->sole_count();
+    const auto start = sole_map(t);
+    Rng rnd{17};
+    int64_t hits = 0, n = 0;
+    int per_pass = 0;
+    for (int w = 0; w < 900; ++w) {
+        for (int l = 0; l < NL; ++l) {
+            int32_t ids[2 * K];
+            for (int32_t& id : ids) {
+                const int u = rnd.below(1000);
+                id = (NE - 1 - (u * u / 1000) * 40 / 1000 + (w / 150) * 25) % NE;
+                hits += t.s->owner(l, id) != kDsOwnerCpu, ++n;
+            }
+            t.s->record_picks(l, ids, 2 * K);
+        }
+        g.ops.clear();
+        t.promote();
+        per_pass = std::max(per_pass, count_ops('d'));
+        CHECK(t.s->sole_count() >= alone && t.s->sole_count() <= alone + (int64_t) (kHomesOut + 2 * kRescuesPerCard));
+        for (int r = 0; r < 2; ++r) CHECK(t.s->lendable_bytes(r) >= 64 * kMiB);
+        if (w % 150 == 75) t.settle(), check_bytes(t);
+        if (w % 300 == 200)   // a prompt's loan and its return
+            for (int r = 0; r < 2; ++r)
+                CHECK(t.s->lend(r, 64 * kMiB, t.st[r], t.worker, t.err) && t.s->reclaim(r, t.st[r], t.worker, t.err));
+    }
+    t.settle();
+    check_bytes(t);
+    CHECK(g.ram_bytes == ram);   // the same homes, in other hands
+    CHECK((sole_map(t) != start) == on && (per_pass > 0) == on && per_pass <= (int) (2 * kRescuesPerCard));
+    t.s->note_layer_stats(hits, 0, n - hits);
+    t.s->log_tier_final();
+    return (double) hits / (double) n;
+}
+
+void test_drift() {
+    const double off = drift(false, false), on = drift(true, false), bus = drift(true, true);
+    std::printf("a drifting stream: %.1f%% on the cards without re-homing, %.1f%% with it, %.1f%% beside the bus\n", 100 * off, 100 * on, 100 * bus);
+    CHECK(on > off && bus > off);
+}
+
+/// Runs windows until a pass gives up a home; the number of passes, -1 if none does.
+int until_donated(Rig& t, Rng& rnd) {
+    const int64_t was = t.s->sole_count();
+    for (int w = 0; w < 200; ++w) {
+        g.ops.clear();
+        window(t, rnd, 0);
+        if (t.s->sole_count() > was) return w;
+    }
+    return -1;
+}
+
+// A home that was given up is not written while any of the four fetch events may cover a read of it.
+void test_parked() {
+    rehoming("1");
+    for (int late = 0; late < 4; ++late) {
+        Rig t(2, 1, /*bus=*/true, 16);
+        short_of(t, 200);
+        CHECK(t.start());
+        // fetches on both cards from both banks, so each event covers one
+        cudaEvent_t ev[4] = {};
+        for (int l = 2; l < 4; ++l) {
+            int32_t ids[2 * K];
+            for (int i = 0; i < 2 * K; ++i) ids[i] = t.find(l, kDsOwnerCpu, i % 8);
+            ds::DsTpExpertStore::FetchPlan fp;
+            CHECK(t.s->plan_fetch(l, ids, 2, fp) == 2 && fp.count(0) == 1 && fp.count(1) == 1);
+            t.worker.run_pair([&] { const core::OnDevice d(0); CHECK(t.s->issue_fetch(0, fp, fp.bank_slot, t.err)); },
+                              [&] { CHECK(t.s->issue_fetch(1, fp, fp.bank_slot, t.err)); });
+            for (const Op& o : g.ops)
+                if (o.kind == 'r') ev[2 * (stream_dev(o.st)) + fp.bank_slot] = o.ev;
+        }
+        for (const cudaEvent_t e : ev) CHECK(e != nullptr);
+        g.pending = {ev[late]};
+        Rng rnd{23};
+        const int64_t alone = t.s->sole_count();
+        CHECK(until_donated(t, rnd) >= 0 && count_ops('d') == 0);   // never in the pass that gave it up
+        for (int w = 0; w < 40; ++w) {
+            window(t, rnd, 0);
+            CHECK(count_ops('d') == 0 && t.s->sole_count() <= alone + (int64_t) kHomesOut);
+        }
+        g.pending.clear();
+        g.broken = {ev[late]};   // an error is no completion
+        window(t, rnd, 0);
+        CHECK(count_ops('d') == 0);
+        g.broken.clear();
+        window(t, rnd, 0);
+        CHECK(count_ops('d') > 0);
+        t.settle();
+        check_bytes(t);
+    }
+}
+
+// A rescue under way when something else wants the copy stream, and the copies that fail.
+void test_rescue_ends() {
+    rehoming("1");
+    Rig t;
+    short_of(t, 200);
+    CHECK(t.start());
+    const int64_t first = t.s->sole_count();
+    Rng rnd{29};
+    const auto to_rescue = [&] {   // leaves a rescue in the running batch
+        for (int w = 0; w < 400; ++w) {
+            g.ops.clear();
+            g.events_ready = true;
+            window(t, rnd, w, 2);
+            if (count_ops('d') > 0) return true;
+        }
+        return false;
+    };
+    for (int how = 0; how < 4; ++how) {
+        CHECK(to_rescue());
+        g.events_ready = false;
+        const auto alone = sole_map(t);
+        const int64_t n = t.s->sole_count();
+        const int outs = count_ops('d');
+        window(t, rnd, 0);   // still running: nobody has the new home yet
+        CHECK(std::count(alone.begin(), alone.end(), 1) == n);
+        if (how == 0) t.settle();
+        else if (how < 3) CHECK(t.s->lend(how - 1, 32 * kMiB, t.st[how - 1], t.worker, t.err) && t.s->reclaim(how - 1, t.st[how - 1], t.worker, t.err));
+        else {   // the batch ends in an error: its promotions and rescues are both undone
+            for (const Op& o : g.ops)
+                if (o.kind == 'r') g.broken.push_back(o.ev);
+            window(t, rnd, 0);
+            g.broken.clear();
+            const auto now = sole_map(t);
+            for (size_t x = 0; x < now.size(); ++x) CHECK(!alone[x] || now[x]);
+        }
+        g.events_ready = true;
+        t.settle();
+        const auto now = sole_map(t);
+        int landed = 0;
+        for (size_t x = 0; x < now.size(); ++x) landed += alone[x] && !now[x];
+        CHECK(how == 1 || how == 2 ? landed > 0 : how == 3 || landed >= outs);
+        check_bytes(t);
+    }
+    // a refused copy to RAM: the promotions of the batch stand, the expert stays alone, the home is used later
+    int refused = 0;
+    for (int w = 0; w < 400 && refused < 3; ++w) {
+        const auto alone = sole_map(t);
+        g.ops.clear();
+        g.outs_left = 0;
+        window(t, rnd, w, 2);
+        const bool hit = g.outs_left < 0;
+        g.outs_left = -1;
+        if (!hit) continue;
+        ++refused;
+        const auto now = sole_map(t);
+        for (size_t x = 0; x < now.size(); ++x) CHECK(!alone[x] || now[x] || count_ops('d') > 0);
+        t.settle();
+        check_bytes(t);
+    }
+    CHECK(refused == 3 && to_rescue());
+    t.settle();
+    // one that never works ends re-homing, not the promotions
+    for (int w = 0; w < 600; ++w) {
+        g.outs_left = 0;
+        window(t, rnd, w, 2);
+    }
+    g.outs_left = -1;
+    g.ops.clear();
+    int64_t up = 0;
+    for (int w = 0; w < 200; ++w) window(t, rnd, w, 2), up += count_ops('c');
+    CHECK(count_ops('d') == 0 && up > 0);
+    CHECK(t.s->sole_count() <= first + (int64_t) kHomesOut);   // no failed copy lost its home
+    t.settle();
+    check_bytes(t);
+}
+
+// Nothing to weigh by after a new conversation's reset, and nothing at all with a frozen store or RAM for every expert.
+void test_quiet() {
+    rehoming("1");
+    {
+        Rig t;
+        short_of(t, 200);
+        CHECK(t.start());
+        Rng rnd{31};
+        CHECK(until_donated(t, rnd) >= 0);
+        t.settle();
+        t.s->reset_usage();
+        const auto was = sole_map(t);
+        g.ops.clear();
+        for (int i = 0; i < 5; ++i) CHECK(t.promote() == 0);
+        CHECK(count_ops('d') == 0 && count_ops('c') == 0 && sole_map(t) == was);
+    }
+    for (const bool frozen : {true, false}) {
+        Rig t;
+        if (frozen) short_of(t, 200);
+        t.cfg.diag_tier_frozen = frozen;
+        CHECK(t.start());
+        const auto was = sole_map(t);
+        Rng rnd{37};
+        g.ops.clear();
+        for (int w = 0; w < 200; ++w) window(t, rnd, w);
+        CHECK(count_ops('d') == 0 && sole_map(t) == was);
+    }
+}
+
 }  // namespace
 
 int main() {
-    setenv("BASALT_TP2_REHOME", "0", 1);
+    rehoming("0");
     const std::pair<const char*, void (*)()> tests[] = {
-        {"choice", test_choice}, {"start", test_start}, {"static", test_static}, {"lend", test_lend}};
+        {"choice", test_choice}, {"start", test_start}, {"static", test_static}, {"lend", test_lend},
+        {"pool", test_pool},     {"donors", test_donors}, {"drift", test_drift},   {"parked", test_parked},
+        {"rescues", test_rescue_ends}, {"quiet", test_quiet}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;
         fn();

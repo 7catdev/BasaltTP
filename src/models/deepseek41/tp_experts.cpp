@@ -4,7 +4,7 @@
 //
 // An expert is on at most one card. Its RAM copy stays while it is there, so taking it off a card is a table change and
 // never a copy. Where RAM is too small for every expert, some of the cards' experts have no RAM copy and stay on their card
-// (tp_experts_home.hpp): an expert the CPU owns always has one. CUDA calls for the second card run on the TpWorker's thread, the first card's on the caller's.
+// (tp_experts_home.hpp): an expert the CPU owns always has one. The RAM copies move to the experts that cool down. CUDA calls for the second card run on the TpWorker's thread, the first card's on the caller's.
 #include "models/deepseek41/tp_experts.hpp"
 
 #include "models/deepseek41/tp_experts_impl.hpp"
@@ -112,6 +112,9 @@ bool DsTpExpertStore::attach(core::TpWorker& worker, std::string& err) {
         if (!ok[r]) return refuse(err, "GPU " + std::to_string(p.dev[r]) + ": " + e[r]);
     for (const Place& s : p.plan.places) p.assign((size_t) s.idx, s.rank, s.off);
     p.plan.places = {}, p.sole.place = {};
+    // a home may move to another layer's expert, so every layer's RAM has to be pinned
+    p.rehome_on = p.sole_n > 0 && !p.cfg.diag_tier_frozen && loose == 0 && env_int("BASALT_TP2_REHOME", 0, 1, 1) == 1;
+    if (p.sole_n > 0) log::info(kTag, "tensor-mode experts: re-homing of sole copies %s", p.rehome_on ? "on" : "off");
     p.attached = true;
     return true;
 }
@@ -319,9 +322,12 @@ void DsTpExpertStore::log_tier_final() const {
               (unsigned long long) p.stat_promoted,
               100.0 * avg, 100.0 * cap);
     if (p.sole.n > 0)
-        log::info(kTag, "TIER final: %lld sole copies (%s), RAM tier %s, %s short, loan line %s a card", (long long) p.sole_n,
-                  gib_text(p.sole_bytes).c_str(), gib_text(p.ram_total).c_str(), gib_text(p.pack_ram - p.ram_room).c_str(),
-                  gib_text(p.sole.loan).c_str());
+        log::info(kTag, "TIER final: %lld sole copies (%s), RAM tier %s, %s short, loan line %s a card; re-homing %s: "
+                  "donated %lld, rescued %lld, failed %lld, %zu homes free",
+                  (long long) p.sole_n, gib_text(p.sole_bytes).c_str(), gib_text(p.ram_total).c_str(),
+                  gib_text(p.pack_ram - p.ram_room).c_str(), gib_text(p.sole.loan).c_str(), p.rehome_on ? "on" : "off",
+                  (long long) p.stat_donated, (long long) p.stat_rescued, (long long) p.stat_rescue_failed,
+                  p.pool_homes.free() + p.pool_homes.parked());
     if (p.pool && p.pool->multi_bytes > 0) {
         const double ms = p.pool->ms_multi_gu + p.pool->ms_multi_down;
         log::info(kTag, "TIER final: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s",

@@ -44,6 +44,14 @@ struct DsTpExpertStore::Impl {
     SolePlan sole;                         // the start's sole copies; `place` is spent by attach
     int64_t sole_n = 0;                    // the sole copies now
     uint64_t sole_bytes = 0;
+    // re-homing (BASALT_TP2_REHOME): both experts stay on their cards, so no owner changes
+    bool rehome_on = false;
+    uint64_t line[2] = {0, 0};             // a donor ends below its card's loan line, as every sole copy does
+    std::vector<uint64_t> sole_len;        // [l] the sole copies' arena bytes
+    HomePool pool_homes;
+    std::vector<Rescue> landing[2];        // the rescues in card r's running copy batch
+    bool rescue_bad[2] = {false, false};   // their copies were refused
+    int64_t stat_donated = 0, stat_rescued = 0, stat_rescue_failed = 0;
     // the placement
     Arena arena[2];
     SeedPlan plan;                         // its places are spent by attach, its budgets stay
@@ -173,6 +181,26 @@ struct DsTpExpertStore::Impl {
         }
         inflight[r].clear();
         copy_busy[r] = false;
+        clear_landing(r, publish);
+    }
+    /// The end of card `r`'s rescues: the experts have their homes, or the homes are free again and the experts stay alone.
+    void clear_landing(int r, bool landed) {
+        for (const Rescue& x : landing[r]) {
+            const size_t idx = (size_t) x.idx;
+            inflight_flag[idx] = 0;
+            if (landed) home_[idx] = x.to, count_sole(idx, -1), ++stat_rescued;
+            else pool_homes.put(x.to);
+        }
+        if (!landed && !landing[r].empty() && ++stat_rescue_failed == kRescueFailures) {
+            rehome_on = false;
+            log::warn(kTag, "tensor-mode experts: re-homing is off after %d failed copies to RAM", kRescueFailures);
+        }
+        landing[r].clear();
+    }
+    void count_sole(size_t idx, int by) {
+        sole_n += by;
+        sole_bytes += by > 0 ? blob_[idx] : 0 - blob_[idx];
+        sole_len[idx / (size_t) NE] += by > 0 ? len_[idx] : 0 - len_[idx];
     }
     void publish_inflight(int r) { clear_inflight(r, true); }
     void revert_inflight(int r) { clear_inflight(r, false); }
@@ -261,8 +289,11 @@ struct DsTpExpertStore::Impl {
         in.room = ram_room, in.loans = cfg.loans;
         sole = choose_sole(in);
         if (sole.short_of > 0) return refuse(err, sole_refusal(why, sole, pack_ram, ram_room));
-        sole_n = sole.n, sole_bytes = sole.bytes;
-        if (sole_n == 0) return true;
+        if (sole.n == 0) return true;
+        sole_len.assign((size_t) NL, 0);
+        for (size_t i = 0; i < sole.place.size(); ++i)
+            if (sole.place[i] >= 0) count_sole(i, 1);
+        for (int r = 0; r < 2; ++r) line[r] = loan_line(in.arena[r], in.seg[r], sole.loan);
         log::info(kTag, "tensor-mode experts: %s", sole_text(sole, pack_ram, ram_room).c_str());
         if (sole.loan < cfg.loans.front())
             log::warn(kTag, "tensor-mode experts: prompts can borrow %s a card, not %s: long prompts may read in smaller chunks",
@@ -489,20 +520,78 @@ struct DsTpExpertStore::Impl {
         return out = {(int32_t) idx, r, off}, true;
     }
 
-    /// Card `r`'s promotions behind the work already on `st` — main stream `st` NEVER waits on `done_ev[r]`.
+    /// Queues card `r`'s rescues behind its promotions. Weights never change, so the card reads them all the while.
+    bool queue_rescues(int r, std::string& err) {
+        for (const Rescue& x : landing[r])
+            if (!cuda_ok(cudaMemcpyAsync(x.to.ptr, arena[r].ptr(off_[(size_t) x.idx]), (size_t) blob((size_t) x.idx),
+                                         cudaMemcpyDeviceToHost, copy_st[r]), "expert copy to RAM", err))
+                return false;
+        return true;
+    }
+
+    /// Moves RAM copies from hot experts to cold sole copies, so that the ones promotions replace can leave. A home given up
+    /// here is used in a later pass, once no bus fetch can read it (HomePool). Leaves the rescues to copy in `landing`.
+    void rehome(core::TpWorker& worker) {
+        if (pool_homes.parked() > 0) {
+            uint32_t done[2] = {0, 0};
+            const auto ask = [&](int r) {
+                for (int b = 0; b < 2; ++b) {
+                    const cudaError_t q = fetch_done[r][b] ? cudaEventQuery(fetch_done[r][b]) : cudaSuccess;
+                    if (q == cudaSuccess) done[r] |= 1u << (2 * r + b);
+                    else if (q != cudaErrorNotReady) (void) cudaGetLastError();
+                }
+            };
+            if (bus_on) on_both(worker, ask);
+            else ask(0), ask(1);   // no fetches, no events
+            pool_homes.next_pass(done[0] | done[1]);
+        }
+        std::vector<RehomeCand> cold, hot;
+        bool any = false;   // nothing to weigh by after reset_usage
+        for (size_t i = 0; i < owner_.size(); ++i) {
+            const int r = owner_[i];
+            if (r == kDsOwnerCpu || inflight_flag[i]) continue;
+            const int64_t s = score(i);
+            any = any || s > 0;
+            if (!home_[i].ptr) cold.push_back({(int32_t) i, r, s, stamp[i], blob_[i]});
+            else if (s >= kRehomeMargin * kScoreOne && off_[i] + len_[i] <= line[r])
+                hot.push_back({(int32_t) i, r, s, stamp[i], home_[i].cap});
+        }
+        if (!any) return;
+        rehome_order(cold, 2 * kHomesOut + 2 * kRescuesPerCard, false);
+        rehome_order(hot, 4 * kHomesOut, true);
+        pick_rescues(cold, pool_homes, copy_busy, landing);
+        for (const std::vector<Rescue>& l : landing)
+            for (const Rescue& x : l) inflight_flag[(size_t) x.idx] = 1;
+        const size_t out = pool_homes.free() + pool_homes.parked();
+        const auto may = [&](int32_t idx) {
+            const size_t l = (size_t) idx / (size_t) NE;
+            if ((sole_len[l] + len_[(size_t) idx]) * kSoleOf > (used[0][l] + used[1][l]) * kSolePart) return false;
+            count_sole((size_t) idx, 1);
+            return true;
+        };
+        for (const int32_t d : pick_donors(cold, hot, out, kHomesOut - std::min(out, kHomesOut), may)) {
+            pool_homes.park(home_[(size_t) d]);
+            home_[(size_t) d] = {};
+            ++stat_donated;
+        }
+    }
+
+    /// Card `r`'s promotions and rescues behind the work already on `st` — main stream `st` NEVER waits on `done_ev[r]`.
     bool issue(int r, cudaStream_t st, const std::vector<Place>& places, std::string& err) {
-        const bool ok = cuda_ok(cudaEventRecord(use_ev[r], st), "use event", err) &&
-                        cuda_ok(cudaStreamWaitEvent(copy_st[r], use_ev[r], 0), "copy wait", err) &&
-                        queue_copies(r, places, err) &&
-                        cuda_ok(cudaEventRecord(done_ev[r], copy_st[r]), "copy event", err);
+        bool ok = cuda_ok(cudaEventRecord(use_ev[r], st), "use event", err) &&
+                  cuda_ok(cudaStreamWaitEvent(copy_st[r], use_ev[r], 0), "copy wait", err) && queue_copies(r, places, err);
+        if (ok && !queue_rescues(r, err)) {   // the promotions stand; nothing writes the homes the caller takes back
+            rescue_bad[r] = true;
+            (void) cudaStreamSynchronize(copy_st[r]);
+        }
+        ok = ok && cuda_ok(cudaEventRecord(done_ev[r], copy_st[r]), "copy event", err);
         if (ok) (void) cudaStreamQuery(copy_st[r]);
         else (void) cudaStreamSynchronize(copy_st[r]);   // nothing writes the spans the caller takes back
         return ok;
     }
 
-    int promote(cudaStream_t st0, cudaStream_t st1, core::TpWorker& worker) {
-        poll_ready(worker);
-        if (cands.empty() || (copy_busy[0] && copy_busy[1])) return 0;
+    /// Claims places for the queued candidates, the best first, into `go`.
+    void claim_places(std::vector<Place> go[2]) {
         std::vector<int32_t> todo;
         todo.swap(cands);
         for (const int32_t c : todo) queued[(size_t) c] = 0;
@@ -511,7 +600,6 @@ struct DsTpExpertStore::Impl {
         const size_t most = (size_t) std::min<uint64_t>((uint64_t) kClaimsPerRow * std::max<uint64_t>(rows, 1), kPromoteCap);
         std::stable_sort(todo.begin(), todo.end(),
                          [&](int32_t a, int32_t b) { return score((size_t) a) > score((size_t) b); });
-        std::vector<Place> go[2];
         const bool any_busy = copy_busy[0] || copy_busy[1];
         for (size_t ti = 0; ti < todo.size(); ++ti) {
             const int32_t c = todo[ti];
@@ -541,16 +629,31 @@ struct DsTpExpertStore::Impl {
             go[p.rank].push_back(p);
         }
         pass0 = tick;
-        if (go[0].empty() && go[1].empty()) return 0;
+    }
+
+    int promote(cudaStream_t st0, cudaStream_t st1, core::TpWorker& worker) {
+        poll_ready(worker);
+        if (copy_busy[0] && copy_busy[1]) return 0;
+        std::vector<Place> go[2];
+        if (!cands.empty()) claim_places(go);
+        if (rehome_on) rehome(worker);
+        bool run[2];
+        for (int r = 0; r < 2; ++r) run[r] = !copy_busy[r] && (!go[r].empty() || !landing[r].empty());
+        if (!run[0] && !run[1]) return 0;
         bool ok[2] = {true, true};
         std::string e[2];
         const cudaStream_t st[2] = {st0, st1};
-        on_both(worker, [&](int r) { if (!go[r].empty()) ok[r] = issue(r, st[r], go[r], e[r]); });
+        on_both(worker, [&](int r) { if (run[r]) ok[r] = issue(r, st[r], go[r], e[r]); });
         int n = 0;
         for (int r = 0; r < 2; ++r) {
-            if (go[r].empty()) continue;
+            if (!run[r]) continue;
+            if (ok[r] && rescue_bad[r]) {
+                log::error(kTag, "tensor-mode experts: GPU %d rescues: %s", dev[r], e[r].c_str());
+                clear_landing(r, false);
+            }
+            rescue_bad[r] = false;
             if (ok[r]) {
-                copy_busy[r] = true;
+                copy_busy[r] = !go[r].empty() || !landing[r].empty();
                 n += (int) go[r].size();
                 continue;
             }
