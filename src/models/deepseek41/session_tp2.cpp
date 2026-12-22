@@ -66,7 +66,7 @@ struct RankState {
     float *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *ex_rows = nullptr;
     float *zero_row = nullptr, *logits = nullptr, *local_logits = nullptr, *lp_buf = nullptr, *dfeat = nullptr;
     void *iws = nullptr, *q8 = nullptr, *xq = nullptr, *xq2 = nullptr, *cws = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr;
-    void *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr, *am_ws = nullptr;
+    void *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr, *am_ws = nullptr; float *row_ss = nullptr; uint32_t *row_cnt = nullptr;
     std::shared_ptr<void> iws_hold;
     RopeTable rope[2]{};
     Tp2GraphCache graphs;
@@ -432,7 +432,7 @@ bool Tp2Session::init_rank(int rank, std::string& err) {
               rs.buf(cwsp, compress_workspace_bytes()) && rs.buf(ex_scrp, ex_scr_b) &&
               rs.buf(ex_plp, tp2_plan_buffer_bytes(has_v8_)) && rs.buf(ex_pl2p, tp2_plan_buffer_bytes(has_v8_)) &&
               (!has_gguf_ || rs.buf(ex_xqp, kernels::native_q8_1_bytes(g_.n_embd, kMaxT))) &&
-              (!has_exl3_ || rs.buf(ex_xfp, (size_t) kMaxT * n * sizeof(float)));
+              (!has_exl3_ || rs.buf(ex_xfp, (size_t) kMaxT * n * sizeof(float))) && rs.buf(rs.row_ss, kDs41TpRowSsFloats, true) && rs.buf(rs.row_cnt, kDs41TpRowCntWords, true);
     rs.q8 = q8p; rs.xq = xqp; rs.xq2 = xq2p; rs.cws = cwsp; rs.ex_xq = ex_xqp; rs.ex_xf32 = ex_xfp; rs.ex_scr = ex_scrp; rs.ex_plan = ex_plp; rs.ex_plan2 = ex_pl2p;
     if (ok) ok = cudaMemset(rs.idx_ids, 0xff, (size_t) kMaxT * kTopK * 4) == cudaSuccess;
     if (ok && run_shexp) {
@@ -562,7 +562,7 @@ void Tp2Session::recover_pair(std::string& err) {
     auto drain = [&](int r) {
         for (cudaStream_t s : {r_[r].stream, r_[r].mix_st, r_[r].row_st, r_[r].eng_st, r_[r].br[0], r_[r].br[1]})
             if (s) (void) cudaStreamSynchronize(s);
-        r_[r].graphs.clear();
+        r_[r].graphs.clear(); if (r_[r].row_cnt) (void) cudaMemset(r_[r].row_cnt, 0, kDs41TpRowCntWords * sizeof(uint32_t));
     };
     m_.tp_worker().run_pair([&] { const core::OnDevice d(r_[0].dev); drain(0); }, [&] { drain(1); });
     if (full_graph_) full_graph_->reset_after_recover();
@@ -684,7 +684,7 @@ bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* 
         if (obs_fetch && fetch_plan_.count(0) > 0) fetch_busy_out = ex->query_fetch_busy(0, bank_slot);
         jw.raise();
     }
-    const auto tail = [&](std::string& e) { return tp2_phase_b_tail(can_fuse_ar_hc(T), fuse_next_attn(il, T), wire_, T, n, rs.ffn_sum, rs.x2, rs.coef_f[il & 1], rs.x, il + 1 < g_.n_layers ? wf(r, il + 1, "attn_norm.weight") : nullptr, g_.rms_eps, rs.cur, rs.normed, m_.tp_dec(r), rs.stream, e); };
+    const auto tail = [&](std::string& e) { return tp2_phase_b_tail(can_fuse_ar_hc(T), fuse_next_attn(il, T), wire_, T, n, rs.ffn_sum, rs.x2, rs.coef_f[il & 1], rs.x, il + 1 < g_.n_layers ? wf(r, il + 1, "attn_norm.weight") : nullptr, g_.rms_eps, rs.cur, rs.normed, m_.tp_dec(r), rs.stream, e, rs.row_ss, rs.row_cnt); };
     const core::CapturedGraph* gr = in_prompt_ ? nullptr : rs.graphs.get(T, il, Tp2GraphCache::kTail, rs.stream, tail);
     // Synchronize host arrival before AR #2 so neither GPU spins past TpSync's 1s timeout during CPU misses.
     if (!m_.tp_gate().arrive(r)) { err = "deepseek41/tp2: launch gate aborted before FFN AR"; return false; }
@@ -873,7 +873,7 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
     }
     if ((want_out || next || logits_out) && !run_head(T, logits_out != nullptr || draw_kernel_, next, logits_out, err)) return false;
     if (ran_fg) {
-        if (!full_graph_->finish_window(T, r_[0].stream, r_[1].stream, hits_r0_, hits_r1_, cpu_misses_, map_tally_, err)) { recover_pair(err); return false; }
+        if (!full_graph_->finish_window(T, r_[0].stream, r_[1].stream, hits_r0_, hits_r1_, cpu_misses_, map_tally_, err, &bus_fetched_)) { recover_pair(err); return false; }
     } else if (!ex->is_frozen()) {
         for (int il = 0; il < g_.n_layers; ++il) ex->record_picks(il, route_.counted(il, h_ids_saved_[(size_t) il].data()), n_ids);
         (void) ex->promote_pending(r_[0].stream, r_[1].stream, m_.tp_worker());

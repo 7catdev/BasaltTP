@@ -3,6 +3,8 @@
 // Exchange protocol matches src/kernels/cuda/tp_allreduce.cu and Mistral-5 tp_ops.cu / tp_ar_wire.cuh:
 // posted write-through pushes into the peer's 4-slot ring at slot = ep & 3, system-scope release/acquire monotonic
 // epoch signals (host-link multi-block broadcast via local_ready), and rank-0-first FP32 addition of decoded values.
+// Small decode windows (T <= 4) split each 5120-col row across kDs41TpSplit=10 CTAs of 128 threads (1 float4/thread)
+// for high SM utilization on 70-SM GPUs; deterministic per-CTA row_ss slots preserve bitwise rank symmetry.
 // Every kernel launched via launch_pdl executes pdl_wait() before any global load (tools/check_pdl_order.py clean).
 #include "tp_fused.hpp"
 
@@ -27,11 +29,14 @@ namespace basalt::models::deepseek41 {
 
 static_assert(kDs41TpWidth == kAttnEmbd, "width matches kAttnEmbd");
 static_assert(kDs41TpThreads * 2 * 4 == kDs41TpWidth, "640 threads x 2 float4 = 5120");
+static_assert(kDs41TpSplit * kDs41TpSplitThreads * 4 == kDs41TpWidth, "10 x 128 threads x 1 float4 = 5120");
+static_assert((kDs41TpSplitThreads & 7) == 0 && kDs41TpSplitThreads >= 24, "exact Q8_1 blocks and hc coefs");
 static_assert(kDs41TpQ8Blocks * 32 == kDs41TpWidth, "160 Q8_1 blocks per row of 5120");
 static_assert(sizeof(kernels::Q81Fm) == kDs41TpQ8BlockBytes, "Q8_1 block size");
 static_assert(kDs41TpHcMult == kHcMult, "hc stream count matches kHcMult");
 static_assert(kDs41TpHcCoef == kHcCoef, "hc coef count matches kHcCoef");
 static_assert(kDs41TpMaxT == kMaxT, "max T matches kMaxT");
+static_assert(kDs41TpMaxPairs == 128, "plan/spin block covers all pairs");
 
 namespace {
 
@@ -106,6 +111,12 @@ __device__ __forceinline__ uint32_t atom_add_acq_rel_gpu_u32(uint32_t* p, uint32
     return old;
 }
 
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
 __device__ __forceinline__ uint2 wire_bf16_pack(float4 v) {
     const uint32_t a = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
     const uint32_t b = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
@@ -151,18 +162,20 @@ __device__ __forceinline__ uint64_t next_epoch(uint64_t* my_epoch) {
     }
 }
 
-template <bool kMulti>
+template <bool kMulti, bool kAdvanceNormEp>
 __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_epoch, uint64_t* peer_sig,
-                                                    uint32_t* arrive_cnt) {
+                                                    uint32_t* arrive_cnt, uint32_t* row_cnt, uint32_t nep) {
     if constexpr (!kMulti) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
         return 1u;
     } else {
         __threadfence_system();
+        const uint32_t total = (uint32_t) (gridDim.x * gridDim.y);
         const uint32_t arrived = atom_add_acq_rel_gpu_u32(arrive_cnt, 1u) + 1u;
-        if (arrived == (uint32_t) gridDim.x) {
+        if (arrived == total) {
             atomicExch(arrive_cnt, 0u);
+            if constexpr (kAdvanceNormEp) row_cnt[2 * kDs41TpMaxT] = nep;
             st_release_gpu_u64(my_epoch, ep);
             st_release_sys_u64(peer_sig, ep);
         }
@@ -175,7 +188,7 @@ __device__ __forceinline__ void exchange_wait(uint64_t ep, uint32_t arrived, uin
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     if constexpr (!kMulti || kP2P) {
         spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-    } else if (arrived == (uint32_t) gridDim.x) {
+    } else if (arrived == (uint32_t) (gridDim.x * gridDim.y)) {
         spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
         st_release_gpu_u64(local_ready, ep);
     } else {
@@ -237,174 +250,187 @@ __device__ __forceinline__ void load_hc_coefs(int tid, int r, const float* __res
     else if (do_norm && tid < 24) s_pre[tid - 20] = coef_pre[(size_t) r * pre_stride + (tid - 20)];
 }
 
+template <bool kDoNorm>
+__device__ __forceinline__ float4 hc_post_col(int col, float4 u, const float4 (&xs)[kDs41TpHcMult],
+                                              float4* __restrict__ x_out4, size_t n4, const float* s_post,
+                                              const float* s_comb, const float* s_pre) {
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int d = 0; d < kDs41TpHcMult; ++d) {
+        const float post = s_post[d];
+        float4 o = make_float4(u.x * post, u.y * post, u.z * post, u.w * post);
+#pragma unroll
+        for (int s = 0; s < kDs41TpHcMult; ++s) {
+            const float c = s_comb[s * 4 + d];
+            o.x = fmaf(xs[s].x, c, o.x); o.y = fmaf(xs[s].y, c, o.y);
+            o.z = fmaf(xs[s].z, c, o.z); o.w = fmaf(xs[s].w, c, o.w);
+        }
+        x_out4[(size_t) d * n4 + col] = o;
+        if constexpr (kDoNorm) {
+            const float pre = s_pre[d];
+            if (d == 0) acc = make_float4(o.x * pre, o.y * pre, o.z * pre, o.w * pre);
+            else {
+                acc.x = fmaf(o.x, pre, acc.x); acc.y = fmaf(o.y, pre, acc.y);
+                acc.z = fmaf(o.z, pre, acc.z); acc.w = fmaf(o.w, pre, acc.w);
+            }
+        }
+    }
+    return acc;
+}
+
 // Shared tail after wire_push for AR + hc_post (+ optional hc_pre_rms_norm + q8_1_put4).
-// Callers pass s_ep already initialized and synced; u[0..1] holds the wire-decoded local partials.
-template <int kWire, bool kMulti, bool kP2P, bool kDoNorm>
-__device__ __forceinline__ void tp_ar_hc_tail(int tid, int r, uint64_t ep, float4 (&u)[2], const char* my_slot,
+// kSplit==1: 640 thr, 2 float4/thr (pass 0 then pass 1 to hold STACK:0). kSplit==10: 128 thr, 1 float4/thr.
+template <int kWire, bool kMulti, bool kP2P, bool kDoNorm, int kSplit>
+__device__ __forceinline__ void tp_ar_hc_tail(int tid, int sub, int r, uint64_t ep, uint32_t nep,
+                                              float4 (&u)[kSplit == 1 ? 2 : 1], const char* my_slot,
                                               float* __restrict__ out_ar, const float* __restrict__ x,
                                               const float* __restrict__ coef_post, int coef_post_stride,
                                               float* __restrict__ x_out, const float* __restrict__ coef_pre,
                                               int coef_pre_stride, const float* __restrict__ norm_w, float rms_eps,
                                               float* __restrict__ cur, float* __restrict__ out_norm,
-                                              void* __restrict__ out_q8, SyncArgs sa, float* s_post, float* s_comb,
-                                              float* s_pre, float* s_red) {
+                                              void* __restrict__ out_q8, float* __restrict__ row_ss,
+                                              uint32_t* __restrict__ row_cnt, SyncArgs sa, float* s_post,
+                                              float* s_comb, float* s_pre, float* s_red, float* s_scale) {
+    constexpr int kThreads = (kSplit == 1) ? kDs41TpThreads : kDs41TpSplitThreads;
+    constexpr int kItems = (kSplit == 1) ? 2 : 1;
     constexpr size_t kN4 = kDs41TpWidth >> 2;
     const size_t row_off = (size_t) r * kDs41TpWidth;
     const size_t row4_off = (size_t) r * kN4;
     const size_t x_row4_off = (size_t) r * kDs41TpHcMult * kN4;
     const float4* x_in4 = reinterpret_cast<const float4*>(x) + x_row4_off;
     float4* x_out4 = reinterpret_cast<float4*>(x_out) + x_row4_off;
+    const int col0 = (kSplit == 1) ? tid : (sub * kDs41TpSplitThreads + tid);
 
     __syncthreads();
     uint32_t arrived = 0u;
-    if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
+    if (tid == 0)
+        arrived = exchange_signal<kMulti, (kSplit > 1 && kDoNorm)>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt,
+                                                                   row_cnt, nep);
 
     // Preload hc coefficients and column-0 input streams while peer writes and signal fly.
     load_hc_coefs(tid, r, coef_post, coef_post_stride, coef_pre, coef_pre_stride, kDoNorm, s_post, s_comb, s_pre);
     float4 xs0[kDs41TpHcMult];
 #pragma unroll
-    for (int s = 0; s < kDs41TpHcMult; ++s) xs0[s] = x_in4[(size_t) s * kN4 + tid];
+    for (int s = 0; s < kDs41TpHcMult; ++s) xs0[s] = x_in4[(size_t) s * kN4 + col0];
 
     bk::pdl_launch_dependents();
     if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
     __syncthreads();
 
     // Exact rank-0-first sum of decoded partials.
-    const float4 p0 = wire_pull_vec<kWire>(my_slot, row4_off + (size_t) tid);
-    const float4 p1 = wire_pull_vec<kWire>(my_slot, row4_off + (size_t) (tid + kDs41TpThreads));
-    u[0] = pair_sum(sa.rank, u[0], p0);
-    u[1] = pair_sum(sa.rank, u[1], p1);
+    u[0] = pair_sum(sa.rank, u[0], wire_pull_vec<kWire>(my_slot, row4_off + (size_t) col0));
+    if constexpr (kItems == 2)
+        u[1] = pair_sum(sa.rank, u[1], wire_pull_vec<kWire>(my_slot, row4_off + (size_t) (col0 + kThreads)));
     if (out_ar) {
         float4* oar4 = reinterpret_cast<float4*>(out_ar + row_off);
-        oar4[tid] = u[0];
-        oar4[tid + kDs41TpThreads] = u[1];
+        oar4[col0] = u[0];
+        if constexpr (kItems == 2) oar4[col0 + kThreads] = u[1];
     }
 
-    float4 cur_v[2];
-    // Pass 0 (columns 0..2559): uses preloaded xs0. Safe when x_out == x because all 4 streams are in registers.
-    {
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-        for (int d = 0; d < kDs41TpHcMult; ++d) {
-            const float post = s_post[d];
-            float4 o = make_float4(u[0].x * post, u[0].y * post, u[0].z * post, u[0].w * post);
-#pragma unroll
-            for (int s = 0; s < kDs41TpHcMult; ++s) {
-                const float c = s_comb[s * 4 + d];
-                o.x = fmaf(xs0[s].x, c, o.x);
-                o.y = fmaf(xs0[s].y, c, o.y);
-                o.z = fmaf(xs0[s].z, c, o.z);
-                o.w = fmaf(xs0[s].w, c, o.w);
-            }
-            x_out4[(size_t) d * kN4 + tid] = o;
-            if constexpr (kDoNorm) {
-                const float pre = s_pre[d];
-                if (d == 0) acc = make_float4(o.x * pre, o.y * pre, o.z * pre, o.w * pre);
-                else {
-                    acc.x = fmaf(o.x, pre, acc.x);
-                    acc.y = fmaf(o.y, pre, acc.y);
-                    acc.z = fmaf(o.z, pre, acc.z);
-                    acc.w = fmaf(o.w, pre, acc.w);
-                }
-            }
-        }
-        if constexpr (kDoNorm) cur_v[0] = acc;
-    }
-
-    // Pass 1 (columns 2560..5119): load xs1 after xs0 dies to hold peak register count low (STACK:0 LOCAL:0).
-    {
-        const int col1 = tid + kDs41TpThreads;
+    float4 cur_v[kItems];
+    // Pass 0 (safe when x_out == x because all 4 streams are in registers).
+    cur_v[0] = hc_post_col<kDoNorm>(col0, u[0], xs0, x_out4, kN4, s_post, s_comb, s_pre);
+    if constexpr (kItems == 2) {
+        const int col1 = col0 + kThreads;
         float4 xs1[kDs41TpHcMult];
 #pragma unroll
         for (int s = 0; s < kDs41TpHcMult; ++s) xs1[s] = x_in4[(size_t) s * kN4 + col1];
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-        for (int d = 0; d < kDs41TpHcMult; ++d) {
-            const float post = s_post[d];
-            float4 o = make_float4(u[1].x * post, u[1].y * post, u[1].z * post, u[1].w * post);
-#pragma unroll
-            for (int s = 0; s < kDs41TpHcMult; ++s) {
-                const float c = s_comb[s * 4 + d];
-                o.x = fmaf(xs1[s].x, c, o.x);
-                o.y = fmaf(xs1[s].y, c, o.y);
-                o.z = fmaf(xs1[s].z, c, o.z);
-                o.w = fmaf(xs1[s].w, c, o.w);
-            }
-            x_out4[(size_t) d * kN4 + col1] = o;
-            if constexpr (kDoNorm) {
-                const float pre = s_pre[d];
-                if (d == 0) acc = make_float4(o.x * pre, o.y * pre, o.z * pre, o.w * pre);
-                else {
-                    acc.x = fmaf(o.x, pre, acc.x);
-                    acc.y = fmaf(o.y, pre, acc.y);
-                    acc.z = fmaf(o.z, pre, acc.z);
-                    acc.w = fmaf(o.w, pre, acc.w);
-                }
-            }
-        }
-        if constexpr (kDoNorm) cur_v[1] = acc;
+        cur_v[1] = hc_post_col<kDoNorm>(col1, u[1], xs1, x_out4, kN4, s_post, s_comb, s_pre);
     }
 
     if constexpr (kDoNorm) {
         if (cur) {
             float4* cur4 = reinterpret_cast<float4*>(cur + row_off);
-            cur4[tid] = cur_v[0];
-            cur4[tid + kDs41TpThreads] = cur_v[1];
+            cur4[col0] = cur_v[0];
+            if constexpr (kItems == 2) cur4[col0 + kThreads] = cur_v[1];
         }
-
         float ss = 0.f;
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            ss = fmaf(cur_v[k].x, cur_v[k].x, ss);
-            ss = fmaf(cur_v[k].y, cur_v[k].y, ss);
-            ss = fmaf(cur_v[k].z, cur_v[k].z, ss);
-            ss = fmaf(cur_v[k].w, cur_v[k].w, ss);
-        }
+        for (int k = 0; k < kItems; ++k)
+            ss = fmaf(cur_v[k].x, cur_v[k].x, fmaf(cur_v[k].y, cur_v[k].y, fmaf(cur_v[k].z, cur_v[k].z, fmaf(cur_v[k].w, cur_v[k].w, ss))));
 #pragma unroll
         for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
         if ((tid & 31) == 0) s_red[tid >> 5] = ss;
         __syncthreads();
-        float tot = 0.f;
+        float scale = 0.f;
+        if constexpr (kSplit == 1) {
+            float tot = 0.f;
 #pragma unroll
-        for (int w = 0; w < (kDs41TpThreads >> 5); ++w) tot += s_red[w];
-        const float scale = rsqrtf(tot / (float) kDs41TpWidth + rms_eps);
-
-        const int qblk0 = tid >> 3;
+            for (int w = 0; w < (kThreads >> 5); ++w) tot += s_red[w];
+            scale = rsqrtf(tot / (float) kDs41TpWidth + rms_eps);
+        } else {
+            if (tid == 0) {
+                const int nslot = (int) (nep & 1u);
+                float cta_ss = 0.f;
+#pragma unroll
+                for (int w = 0; w < (kThreads >> 5); ++w) cta_ss += s_red[w];
+                float* rss = row_ss + (nslot * kDs41TpMaxT + r) * kSplit;
+                rss[sub] = cta_ss;
+                __threadfence();
+                uint32_t* cnt = row_cnt + nslot * kDs41TpMaxT + r;
+                atom_add_acq_rel_gpu_u32(cnt, 1u);
+                const uint64_t t0 = global_ns();
+                for (uint32_t spins = 0; ld_acquire_gpu_u32(cnt) < (uint32_t) kSplit;) {
+                    if ((++spins & 4095u) == 0u &&
+                        ((sa.abort_flag && bk::doorbell_load_relaxed(sa.abort_flag) != 0u) || (global_ns() - t0) > kTimeoutNs)) {
+                        if (sa.abort_flag && sa.timeout_flag) give_up(sa.abort_flag, sa.timeout_flag);
+                        break;
+                    }
+                }
+                // Thread 0 sums in exact chunk order 0..kSplit-1 so both ranks produce identical bits.
+                float tot = 0.f;
+#pragma unroll
+                for (int j = 0; j < kSplit; ++j) tot += rss[j];
+                *s_scale = rsqrtf(tot / (float) kDs41TpWidth + rms_eps);
+            }
+            __syncthreads();
+            scale = *s_scale;
+        }
         const int lane8 = tid & 7;
         float4* on4 = reinterpret_cast<float4*>(out_norm + row_off);
         bk::Q81Fm* qrow = out_q8 ? (static_cast<bk::Q81Fm*>(out_q8) + (size_t) r * kDs41TpQ8Blocks) : nullptr;
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = tid + k * kDs41TpThreads;
+        for (int k = 0; k < kItems; ++k) {
+            const int i = col0 + k * kThreads;
             const int c4 = i << 2;
             const float4 wv = make_float4(norm_w[c4 + 0], norm_w[c4 + 1], norm_w[c4 + 2], norm_w[c4 + 3]);
             const float4 y = make_float4(cur_v[k].x * scale * wv.x, cur_v[k].y * scale * wv.y,
                                          cur_v[k].z * scale * wv.z, cur_v[k].w * scale * wv.w);
             on4[i] = y;
-            if (qrow) q8_1_put4(y, qrow, qblk0 + k * 80, lane8);
+            if (qrow) q8_1_put4(y, qrow, i >> 3, lane8);
         }
     }
 }
 
 // ---- Kernel 1 & 2: ds41_tp_ar_hc_norm_q8 / ds41_tp_ar_hc_only ----------------------------------------------------
 
-template <int kWire, bool kMulti, bool kP2P, bool kDoNorm>
-__global__ void __launch_bounds__(kDs41TpThreads, 1)
+template <int kWire, bool kMulti, bool kP2P, bool kDoNorm, int kSplit>
+__global__ void __launch_bounds__(kSplit == 1 ? kDs41TpThreads : kDs41TpSplitThreads, 1)
 ds41_tp_ar_hc_kernel(const float* __restrict__ in_local, float* __restrict__ out_ar, const float* __restrict__ x,
                      const float* __restrict__ coef_post, int coef_post_stride, float* __restrict__ x_out,
                      const float* __restrict__ coef_pre, int coef_pre_stride, const float* __restrict__ norm_w,
                      float rms_eps, float* __restrict__ cur, float* __restrict__ out_norm, void* __restrict__ out_q8,
-                     SyncArgs sa) {
+                     float* __restrict__ row_ss, uint32_t* __restrict__ row_cnt, SyncArgs sa) {
     bk::pdl_wait();
+    constexpr int kThreads = (kSplit == 1) ? kDs41TpThreads : kDs41TpSplitThreads;
+    constexpr int kItems = (kSplit == 1) ? 2 : 1;
     __shared__ uint64_t s_ep;
-    __shared__ float s_post[4];
-    __shared__ float s_comb[16];
-    __shared__ float s_pre[4];
-    __shared__ float s_red[kDs41TpThreads >> 5];
+    __shared__ uint32_t s_nep;
+    __shared__ float s_post[4], s_comb[16], s_pre[4], s_red[kThreads >> 5], s_scale;
     const int tid = (int) threadIdx.x;
-    const int r = (int) blockIdx.x;
-    if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
+    const int sub = (kSplit == 1) ? 0 : (int) blockIdx.x;
+    const int r = (kSplit == 1) ? (int) blockIdx.x : (int) blockIdx.y;
+    if (tid == 0) {
+        s_ep = next_epoch<kMulti>(sa.my_epoch);
+        if constexpr (kSplit > 1 && kDoNorm)
+            s_nep = *reinterpret_cast<const volatile uint32_t*>(row_cnt + 2 * kDs41TpMaxT) + 1u;
+    }
     __syncthreads();
+    const uint32_t nep = (kSplit > 1 && kDoNorm) ? s_nep : 0u;
+    if constexpr (kSplit > 1 && kDoNorm) {
+        if (blockIdx.x == 0 && blockIdx.y == 0 && tid < kDs41TpMaxT)
+            row_cnt[((int) (nep & 1u) ^ 1) * kDs41TpMaxT + tid] = 0u;
+    }
     const uint64_t ep = s_ep;
     const int slot = (int) (ep & (TpSync::kSlots - 1));
     char* peer_slot = reinterpret_cast<char*>(sa.peer_recv + (size_t) slot * sa.stride);
@@ -412,53 +438,60 @@ ds41_tp_ar_hc_kernel(const float* __restrict__ in_local, float* __restrict__ out
 
     constexpr size_t kN4 = kDs41TpWidth >> 2;
     const size_t row4_off = (size_t) r * kN4;
+    const int col0 = (kSplit == 1) ? tid : (sub * kDs41TpSplitThreads + tid);
     const float4* in4 = reinterpret_cast<const float4*>(in_local) + row4_off;
-    float4 u[2];
-    u[0] = wire_push_vec<kWire>(in4[tid], peer_slot, row4_off + (size_t) tid);
-    u[1] = wire_push_vec<kWire>(in4[tid + kDs41TpThreads], peer_slot, row4_off + (size_t) (tid + kDs41TpThreads));
+    float4 u[kItems];
+    u[0] = wire_push_vec<kWire>(in4[col0], peer_slot, row4_off + (size_t) col0);
+    if constexpr (kItems == 2)
+        u[1] = wire_push_vec<kWire>(in4[col0 + kThreads], peer_slot, row4_off + (size_t) (col0 + kThreads));
 
-    tp_ar_hc_tail<kWire, kMulti, kP2P, kDoNorm>(tid, r, ep, u, my_slot, out_ar, x, coef_post, coef_post_stride, x_out,
-                                                coef_pre, coef_pre_stride, norm_w, rms_eps, cur, out_norm, out_q8, sa,
-                                                s_post, s_comb, s_pre, s_red);
+    tp_ar_hc_tail<kWire, kMulti, kP2P, kDoNorm, kSplit>(
+        tid, sub, r, ep, nep, u, my_slot, out_ar, x, coef_post, coef_post_stride, x_out, coef_pre, coef_pre_stride,
+        norm_w, rms_eps, cur, out_norm, out_q8, row_ss, row_cnt, sa, s_post, s_comb, s_pre, s_red, &s_scale);
 }
 
 // ---- Kernel 3: ds41_moe_merge_ar_hc ------------------------------------------------------------------------------
 
-template <int kWire, bool kMulti, bool kP2P, bool kDoNorm>
-__global__ void __launch_bounds__(kDs41TpThreads, 1)
-ds41_moe_merge_ar_hc_kernel(const float* __restrict__ ex_rows, const float* __restrict__ host_rows,
+template <int kWire, bool kMulti, bool kP2P, bool kDoNorm, int kSplit>
+__global__ void __launch_bounds__(kSplit == 1 ? kDs41TpThreads : kDs41TpSplitThreads, 1)
+ds41_moe_merge_ar_hc_kernel(const float* __restrict__ ex_rows, const float* __restrict__ bus_rows,
+                            const uint8_t* __restrict__ d_bus_mask, const float* __restrict__ host_rows,
                             const float* __restrict__ rw, const int32_t* __restrict__ rids,
                             const uint8_t* __restrict__ d_mask, const uint64_t* __restrict__ d_ring_tab,
                             const float* __restrict__ sh_out, Ds41MoeBell* bell, const uint32_t* __restrict__ seq,
-                            int abort_every, int K, int n_expert, float* __restrict__ out_ar,
+                            int wait_bell_always, int abort_every, int K, int n_expert, float* __restrict__ out_ar,
                             const float* __restrict__ x, const float* __restrict__ coef_post, int coef_post_stride,
                             float* __restrict__ x_out, const float* __restrict__ coef_pre, int coef_pre_stride,
                             const float* __restrict__ norm_w, float rms_eps, float* __restrict__ cur,
-                            float* __restrict__ out_norm, void* __restrict__ out_q8, SyncArgs sa) {
+                            float* __restrict__ out_norm, void* __restrict__ out_q8, float* __restrict__ row_ss,
+                            uint32_t* __restrict__ row_cnt, SyncArgs sa) {
     bk::pdl_wait();
+    constexpr int kThreads = (kSplit == 1) ? kDs41TpThreads : kDs41TpSplitThreads;
+    constexpr int kItems = (kSplit == 1) ? 2 : 1;
     __shared__ uint64_t s_ep;
-    __shared__ float s_w[kDs41TpMaxK];
-    __shared__ uint8_t s_on[kDs41TpMaxK];
-    __shared__ uint8_t s_host[kDs41TpMaxK];
-    __shared__ uint32_t s_row_cpu;
-    __shared__ uint32_t s_host_ok;
-    __shared__ float s_post[4];
-    __shared__ float s_comb[16];
-    __shared__ float s_pre[4];
-    __shared__ float s_red[kDs41TpThreads >> 5];
+    __shared__ uint32_t s_nep, s_row_cpu, s_host_ok;
+    __shared__ float s_w[kDs41TpMaxK], s_post[4], s_comb[16], s_pre[4], s_red[kThreads >> 5], s_scale;
+    __shared__ uint8_t s_on[kDs41TpMaxK], s_bus[kDs41TpMaxK], s_host[kDs41TpMaxK];
 
     const int tid = (int) threadIdx.x;
-    const int r = (int) blockIdx.x;
+    const int sub = (kSplit == 1) ? 0 : (int) blockIdx.x;
+    const int r = (kSplit == 1) ? (int) blockIdx.x : (int) blockIdx.y;
     if (tid == 0) {
         s_ep = next_epoch<kMulti>(sa.my_epoch);
+        if constexpr (kSplit > 1 && kDoNorm)
+            s_nep = *reinterpret_cast<const volatile uint32_t*>(row_cnt + 2 * kDs41TpMaxT) + 1u;
         s_host_ok = 1u;
         uint32_t any_cpu = 0u;
         for (int j = 0; j < K; ++j) {
             const int32_t id = rids[r * K + j];
             const bool valid = id >= 0 && id < n_expert;
-            const bool own = valid && (!d_mask || d_mask[id] != 0);
-            const bool from_host = own && d_ring_tab != nullptr && d_ring_tab[id] == 0ULL;
+            const uint8_t bf = d_bus_mask ? d_bus_mask[r * K + j] : 0u;
+            const bool from_bus = valid && (bf == 1u);
+            const bool skip_bus = (bf == 2u);
+            const bool own = valid && !skip_bus && (from_bus || !d_mask || d_mask[id] != 0);
+            const bool from_host = own && !from_bus && d_ring_tab != nullptr && d_ring_tab[id] == 0ULL;
             s_on[j] = own ? 1u : 0u;
+            s_bus[j] = from_bus ? 1u : 0u;
             s_host[j] = from_host ? 1u : 0u;
             s_w[j] = own ? rw[r * K + j] : 0.f;
             any_cpu |= from_host ? 1u : 0u;
@@ -466,13 +499,17 @@ ds41_moe_merge_ar_hc_kernel(const float* __restrict__ ex_rows, const float* __re
         s_row_cpu = any_cpu;
     }
     __syncthreads();
+    const uint32_t nep = (kSplit > 1 && kDoNorm) ? s_nep : 0u;
+    if constexpr (kSplit > 1 && kDoNorm) {
+        if (blockIdx.x == 0 && blockIdx.y == 0 && tid < kDs41TpMaxT)
+            row_cnt[((int) (nep & 1u) ^ 1) * kDs41TpMaxT + tid] = 0u;
+    }
 
-    if (bell != nullptr && seq != nullptr && s_row_cpu != 0u) {
-        if (tid == 0) {
+    if (bell != nullptr && seq != nullptr && (wait_bell_always != 0 || s_row_cpu != 0u)) {
+        if (tid == 0)
             s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, sa.timeout_flag, abort_every)
                             ? 1u
                             : 0u;
-        }
         __syncthreads();
     }
 
@@ -484,35 +521,36 @@ ds41_moe_merge_ar_hc_kernel(const float* __restrict__ ex_rows, const float* __re
 
     constexpr size_t kN4 = kDs41TpWidth >> 2;
     const size_t row4_off = (size_t) r * kN4;
+    const int col0 = (kSplit == 1) ? tid : (sub * kDs41TpSplitThreads + tid);
     const float4* sh4 = sh_out ? (reinterpret_cast<const float4*>(sh_out) + row4_off) : nullptr;
-    float4 u[2];
+    float4 u[kItems];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const int i = tid + k * kDs41TpThreads;
+    for (int k = 0; k < kItems; ++k) {
+        const int i = col0 + k * kThreads;
         float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
         for (int j = 0; j < K; ++j) {
             if (!s_on[j]) continue;
             const size_t p_off = (size_t) (r * K + j) * kN4 + (size_t) i;
             float4 v;
-            if (s_host[j]) {
+            if (s_bus[j]) {
+                if (!bus_rows) continue;
+                v = reinterpret_cast<const float4*>(bus_rows)[p_off];
+            } else if (s_host[j]) {
                 if (!host_ok) continue;
                 v = ld_cv_v4_f32(reinterpret_cast<const float4*>(host_rows) + p_off);
             } else {
                 v = reinterpret_cast<const float4*>(ex_rows)[p_off];
             }
             const float w = s_w[j];
-            acc.x += w * v.x;
-            acc.y += w * v.y;
-            acc.z += w * v.z;
-            acc.w += w * v.w;
+            acc.x += w * v.x; acc.y += w * v.y; acc.z += w * v.z; acc.w += w * v.w;
         }
         if (sh4) acc = add4(acc, sh4[i]);
         u[k] = wire_push_vec<kWire>(acc, peer_slot, row4_off + (size_t) i);
     }
 
-    tp_ar_hc_tail<kWire, kMulti, kP2P, kDoNorm>(tid, r, ep, u, my_slot, out_ar, x, coef_post, coef_post_stride, x_out,
-                                                coef_pre, coef_pre_stride, norm_w, rms_eps, cur, out_norm, out_q8, sa,
-                                                s_post, s_comb, s_pre, s_red);
+    tp_ar_hc_tail<kWire, kMulti, kP2P, kDoNorm, kSplit>(
+        tid, sub, r, ep, nep, u, my_slot, out_ar, x, coef_post, coef_post_stride, x_out, coef_pre, coef_pre_stride,
+        norm_w, rms_eps, cur, out_norm, out_q8, row_ss, row_cnt, sa, s_post, s_comb, s_pre, s_red, &s_scale);
 }
 
 // ---- Kernel 4: ds41_plan_v8_kernel (9-bit ballot radix planner + optional Rank 0 doorbell trigger) ---------------
@@ -525,20 +563,12 @@ ds41_plan_v8_dev_kernel(const int32_t* __restrict__ rids, const uint64_t* __rest
                         int32_t* __restrict__ ent_tok, int32_t* __restrict__ ent_expert_ids,
                         uint32_t* __restrict__ d_ring_mask, int32_t* __restrict__ ids_m,
                         const float* __restrict__ x_src, float* __restrict__ x_host, int x_width, Ds41MoeBell* bell,
-                        uint32_t* __restrict__ seq) {
+                        uint32_t* __restrict__ seq, int always_ring) {
     bk::pdl_wait();
-    __shared__ uint32_t bits[kPlanWarps][9];
-    __shared__ uint32_t active[kPlanWarps];
-    __shared__ uint32_t leaders[kPlanWarps];
-    __shared__ uint32_t s_off_rows;
-    __shared__ uint32_t s_stopped;
-    __shared__ uint32_t s_ticket;
+    __shared__ uint32_t bits[kPlanWarps][9], active[kPlanWarps], leaders[kPlanWarps];
+    __shared__ uint32_t s_off_rows, s_stopped, s_ticket;
 
-    const int t = (int) threadIdx.x;
-    const int lane = t & 31;
-    const int warp = t >> 5;
-    const int pairs = T * K;
-
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, pairs = T * K;
     if (t == 0) s_off_rows = 0u;
     const int32_t raw = t < pairs ? rids[t] : -1;
     const bool valid = raw >= 0 && raw < n_expert;
@@ -549,7 +579,6 @@ ds41_plan_v8_dev_kernel(const int32_t* __restrict__ rids, const uint64_t* __rest
     const bool is_cpu = own && (blob == 0ULL) && (d_ring_tab != nullptr) && (d_ring_tab[id] == 0ULL);
 
     if (t < pairs) ent_expert_ids[t] = is_local ? id : -1;
-
 #pragma unroll
     for (int b = 0; b < 9; ++b) {
         const uint32_t on = __ballot_sync(0xffffffffu, (id & (1 << b)) != 0);
@@ -560,12 +589,10 @@ ds41_plan_v8_dev_kernel(const int32_t* __restrict__ rids, const uint64_t* __rest
     __syncthreads();
 
     uint32_t lt[kPlanWarps];
-    int first = 0;
-    int rank = 0;
+    int first = 0, rank = 0;
 #pragma unroll
     for (int w = 0; w < kPlanWarps; ++w) {
-        uint32_t smaller = 0u;
-        uint32_t eq = active[w];
+        uint32_t smaller = 0u, eq = active[w];
 #pragma unroll
         for (int b = 8; b >= 0; --b) {
             const uint32_t u = bits[w][b];
@@ -585,8 +612,7 @@ ds41_plan_v8_dev_kernel(const int32_t* __restrict__ rids, const uint64_t* __rest
     __syncthreads();
 
     if (t == 0) {
-        int groups = 0;
-        int count = 0;
+        int groups = 0, count = 0;
 #pragma unroll
         for (int w = 0; w < kPlanWarps; ++w) {
             groups += __popc(leaders[w]);
@@ -613,10 +639,14 @@ ds41_plan_v8_dev_kernel(const int32_t* __restrict__ rids, const uint64_t* __rest
 
     const uint32_t off_rows = s_off_rows;
     if (d_ring_mask && t == 0) *d_ring_mask = off_rows;
-    if (off_rows == 0u) return;
+    if (off_rows == 0u && !always_ring) return;
 
     if (bell == nullptr || seq == nullptr) {
         if (ids_m && t < pairs) ids_m[t] = is_cpu ? raw : -1;
+        if (always_ring && seq != nullptr && t == 0) {
+            uint32_t ticket = *seq + 1u;
+            *seq = ticket ? ticket : 1u;
+        }
         return;
     }
 
@@ -707,7 +737,7 @@ ds41_tp_dspark_bcast_kernel(const float* __restrict__ src, float* __restrict__ d
     }
 }
 
-// ---- Kernel 6: standalone ds41_doorbell_spin_tp ------------------------------------------------------------------
+// ---- Kernel 6 & 7: standalone ds41_doorbell_spin_tp and ds41_doorbell_spin_plan ----------------------------------
 
 __global__ void __launch_bounds__(1, 1)
 ds41_doorbell_spin_tp_kernel(Ds41MoeBell* bell, const uint32_t* __restrict__ seq, const uint32_t* __restrict__ tp_abort,
@@ -715,6 +745,46 @@ ds41_doorbell_spin_tp_kernel(Ds41MoeBell* bell, const uint32_t* __restrict__ seq
     bk::pdl_wait();
     const bool ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, tp_abort, timeout_flag, abort_every);
     if (ok_out) *ok_out = ok ? 1u : 0u;
+    bk::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(kPlanThreads, 1)
+ds41_doorbell_spin_plan_kernel(Ds41MoeBell* bell, const uint32_t* __restrict__ seq, const Ds41BusPlan* h_plan,
+                               unsigned long long* __restrict__ d_grp_ptr, int32_t* __restrict__ d_grp_start,
+                               int32_t* __restrict__ d_n_groups, int32_t* __restrict__ d_ent_dst,
+                               int32_t* __restrict__ d_ent_tok, int32_t* __restrict__ d_ent_expert_ids,
+                               uint8_t* __restrict__ d_bus_mask, int pairs, const uint32_t* __restrict__ tp_abort,
+                               uint32_t* __restrict__ timeout_flag, int abort_every) {
+    bk::pdl_wait();
+    __shared__ uint32_t s_ok;
+    __shared__ int32_t s_ng, s_ne;
+    const int t = (int) threadIdx.x;
+    if (t == 0) {
+        const bool ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, tp_abort, timeout_flag, abort_every);
+        s_ok = ok ? 1u : 0u;
+        const int32_t ng = (ok && h_plan) ? h_plan->n_groups : 0;
+        s_ng = ng;
+        s_ne = (ng > 0) ? h_plan->grp_start[ng] : 0;
+        if (d_n_groups) *d_n_groups = ng;
+    }
+    __syncthreads();
+    if (!s_ok || !h_plan) {
+        bk::pdl_launch_dependents();
+        return;
+    }
+    // System-scope acquire on every thread orders subsequent reads of host-mapped h_plan after host release.
+    if (t > 0) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+    if (d_bus_mask && t < pairs) d_bus_mask[t] = h_plan->pair_flag[t];
+    const int32_t ng = s_ng;
+    if (ng > 0) {
+        if (t < ng) d_grp_ptr[t] = h_plan->grp_ptr[t];
+        for (int i = t; i <= ng; i += kPlanThreads) d_grp_start[i] = h_plan->grp_start[i];
+        if (t < s_ne) {
+            d_ent_dst[t] = h_plan->ent_dst[t];
+            d_ent_tok[t] = h_plan->ent_tok[t];
+        }
+        if (t < pairs) d_ent_expert_ids[t] = h_plan->ent_expert_ids[t];
+    }
     bk::pdl_launch_dependents();
 }
 
@@ -730,40 +800,46 @@ void validate_ar_sync(int T, Ds41WireFormat wire, const TpSync& sync) {
 template <int kWire, bool kDoNorm>
 void launch_ar_hc(const float* in_local, float* out_ar, const float* x, const float* coef_post, int post_stride,
                   float* x_out, const float* coef_pre, int pre_stride, const float* norm_w, float rms_eps, float* cur,
-                  float* out_norm, void* out_q8, int T, const TpSync& sync, cudaStream_t st) {
+                  float* out_norm, void* out_q8, float* row_ss, uint32_t* row_cnt, int T, const TpSync& sync,
+                  cudaStream_t st) {
     const SyncArgs sa = make_sync_args(sync);
-    const dim3 grid((unsigned) T), block(kDs41TpThreads);
-    if (T == 1) {
-        bk::launch_pdl(ds41_tp_ar_hc_kernel<kWire, false, true, kDoNorm>, grid, block, 0, st, in_local, out_ar, x,
-                       coef_post, post_stride, x_out, coef_pre, pre_stride, norm_w, rms_eps, cur, out_norm, out_q8, sa);
-    } else if (sync.link == TpLink::P2P) {
-        bk::launch_pdl(ds41_tp_ar_hc_kernel<kWire, true, true, kDoNorm>, grid, block, 0, st, in_local, out_ar, x,
-                       coef_post, post_stride, x_out, coef_pre, pre_stride, norm_w, rms_eps, cur, out_norm, out_q8, sa);
+    const bool use_split = (T <= kDs41TpSplitMaxT) && (!kDoNorm || (row_ss != nullptr && row_cnt != nullptr));
+    auto go = [&](auto fn, dim3 g, dim3 b, float* rs, uint32_t* rc) {
+        bk::launch_pdl(fn, g, b, 0, st, in_local, out_ar, x, coef_post, post_stride, x_out, coef_pre, pre_stride,
+                       norm_w, rms_eps, cur, out_norm, out_q8, rs, rc, sa);
+    };
+    if (use_split) {
+        const dim3 g(kDs41TpSplit, (unsigned) T), b(kDs41TpSplitThreads);
+        if (sync.link == TpLink::P2P) go(ds41_tp_ar_hc_kernel<kWire, true, true, kDoNorm, kDs41TpSplit>, g, b, row_ss, row_cnt);
+        else go(ds41_tp_ar_hc_kernel<kWire, true, false, kDoNorm, kDs41TpSplit>, g, b, row_ss, row_cnt);
     } else {
-        bk::launch_pdl(ds41_tp_ar_hc_kernel<kWire, true, false, kDoNorm>, grid, block, 0, st, in_local, out_ar, x,
-                       coef_post, post_stride, x_out, coef_pre, pre_stride, norm_w, rms_eps, cur, out_norm, out_q8, sa);
+        const dim3 g((unsigned) T), b(kDs41TpThreads);
+        if (T == 1) go(ds41_tp_ar_hc_kernel<kWire, false, true, kDoNorm, 1>, g, b, nullptr, nullptr);
+        else if (sync.link == TpLink::P2P) go(ds41_tp_ar_hc_kernel<kWire, true, true, kDoNorm, 1>, g, b, nullptr, nullptr);
+        else go(ds41_tp_ar_hc_kernel<kWire, true, false, kDoNorm, 1>, g, b, nullptr, nullptr);
     }
 }
 
 template <int kWire, bool kDoNorm>
 void launch_moe_merge_ar_hc(const Ds41MoeMergeArHcArgs& a, const TpSync& sync, cudaStream_t st) {
     const SyncArgs sa = make_sync_args(sync);
-    const dim3 grid((unsigned) a.T), block(kDs41TpThreads);
-    if (a.T == 1) {
-        bk::launch_pdl(ds41_moe_merge_ar_hc_kernel<kWire, false, true, kDoNorm>, grid, block, 0, st, a.ex_rows,
-                       a.host_rows, a.rw, a.rids, a.d_mask, a.d_ring_tab, a.sh_out, a.bell, a.seq, a.abort_every, a.K,
-                       a.n_expert, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre,
-                       a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, sa);
-    } else if (sync.link == TpLink::P2P) {
-        bk::launch_pdl(ds41_moe_merge_ar_hc_kernel<kWire, true, true, kDoNorm>, grid, block, 0, st, a.ex_rows,
-                       a.host_rows, a.rw, a.rids, a.d_mask, a.d_ring_tab, a.sh_out, a.bell, a.seq, a.abort_every, a.K,
-                       a.n_expert, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre,
-                       a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, sa);
+    const int wait_all = a.wait_bell_always ? 1 : 0;
+    const bool use_split = (a.T <= kDs41TpSplitMaxT) && (!kDoNorm || (a.row_ss != nullptr && a.row_cnt != nullptr));
+    auto go = [&](auto fn, dim3 g, dim3 b, float* rs, uint32_t* rc) {
+        bk::launch_pdl(fn, g, b, 0, st, a.ex_rows, a.bus_rows, a.d_bus_mask, a.host_rows, a.rw, a.rids, a.d_mask,
+                       a.d_ring_tab, a.sh_out, a.bell, a.seq, wait_all, a.abort_every, a.K, a.n_expert, a.out_ar, a.x,
+                       a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre, a.coef_pre_stride, a.norm_w, a.rms_eps,
+                       a.cur, a.out_norm, a.out_q8, rs, rc, sa);
+    };
+    if (use_split) {
+        const dim3 g(kDs41TpSplit, (unsigned) a.T), b(kDs41TpSplitThreads);
+        if (sync.link == TpLink::P2P) go(ds41_moe_merge_ar_hc_kernel<kWire, true, true, kDoNorm, kDs41TpSplit>, g, b, a.row_ss, a.row_cnt);
+        else go(ds41_moe_merge_ar_hc_kernel<kWire, true, false, kDoNorm, kDs41TpSplit>, g, b, a.row_ss, a.row_cnt);
     } else {
-        bk::launch_pdl(ds41_moe_merge_ar_hc_kernel<kWire, true, false, kDoNorm>, grid, block, 0, st, a.ex_rows,
-                       a.host_rows, a.rw, a.rids, a.d_mask, a.d_ring_tab, a.sh_out, a.bell, a.seq, a.abort_every, a.K,
-                       a.n_expert, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre,
-                       a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, sa);
+        const dim3 g((unsigned) a.T), b(kDs41TpThreads);
+        if (a.T == 1) go(ds41_moe_merge_ar_hc_kernel<kWire, false, true, kDoNorm, 1>, g, b, nullptr, nullptr);
+        else if (sync.link == TpLink::P2P) go(ds41_moe_merge_ar_hc_kernel<kWire, true, true, kDoNorm, 1>, g, b, nullptr, nullptr);
+        else go(ds41_moe_merge_ar_hc_kernel<kWire, true, false, kDoNorm, 1>, g, b, nullptr, nullptr);
     }
 }
 
@@ -793,12 +869,12 @@ void ds41_tp_ar_hc_norm_q8(const Ds41TpArHcNormQ8Args& a, const TpSync& sync, vo
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (a.wire == Ds41WireFormat::F32)
         launch_ar_hc<kWireF32, true>(a.in_local, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre,
-                                     a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, a.T, sync,
-                                     st);
+                                     a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, a.row_ss,
+                                     a.row_cnt, a.T, sync, st);
     else
         launch_ar_hc<kWireBF16, true>(a.in_local, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, a.coef_pre,
-                                      a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, a.T, sync,
-                                      st);
+                                      a.coef_pre_stride, a.norm_w, a.rms_eps, a.cur, a.out_norm, a.out_q8, a.row_ss,
+                                      a.row_cnt, a.T, sync, st);
     check_launch("ds41_tp_ar_hc_norm_q8");
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -811,10 +887,10 @@ void ds41_tp_ar_hc_only(const Ds41TpArHcOnlyArgs& a, const TpSync& sync, void* s
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (a.wire == Ds41WireFormat::F32)
         launch_ar_hc<kWireF32, false>(a.in_local, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, nullptr, 0,
-                                      nullptr, 0.f, nullptr, nullptr, nullptr, a.T, sync, st);
+                                      nullptr, 0.f, nullptr, nullptr, nullptr, nullptr, nullptr, a.T, sync, st);
     else
         launch_ar_hc<kWireBF16, false>(a.in_local, a.out_ar, a.x, a.coef_post, a.coef_post_stride, a.x_out, nullptr, 0,
-                                       nullptr, 0.f, nullptr, nullptr, nullptr, a.T, sync, st);
+                                       nullptr, 0.f, nullptr, nullptr, nullptr, nullptr, nullptr, a.T, sync, st);
     check_launch("ds41_tp_ar_hc_only");
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -851,8 +927,8 @@ void ds41_plan_v8_kernel(const Ds41PlanV8Args& a, void* stream) {
     if (!a.rids || !a.d_tab || !a.grp_ptr || !a.grp_start || !a.n_groups || !a.ent_dst || !a.ent_tok ||
         !a.ent_expert_ids)
         throw std::invalid_argument("deepseek41 ds41_plan_v8_kernel: null required pointer");
-    if (a.bell && !a.seq)
-        throw std::invalid_argument("deepseek41 ds41_plan_v8_kernel: bell requires seq");
+    if ((a.bell || a.always_ring) && !a.seq)
+        throw std::invalid_argument("deepseek41 ds41_plan_v8_kernel: bell/always_ring requires seq");
     if ((a.x_src != nullptr) != (a.x_host != nullptr))
         throw std::invalid_argument("deepseek41 ds41_plan_v8_kernel: x_src and x_host must both be set or null");
     if (a.x_src && a.x_width <= 0)
@@ -860,7 +936,8 @@ void ds41_plan_v8_kernel(const Ds41PlanV8Args& a, void* stream) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     bk::launch_pdl(ds41_plan_v8_dev_kernel, dim3(1), dim3(kPlanThreads), 0, st, a.rids, a.d_tab, a.d_mask,
                    a.d_ring_tab, a.T, a.K, a.n_expert, a.layer, a.grp_ptr, a.grp_start, a.n_groups, a.ent_dst,
-                   a.ent_tok, a.ent_expert_ids, a.d_ring_mask, a.ids_m, a.x_src, a.x_host, a.x_width, a.bell, a.seq);
+                   a.ent_tok, a.ent_expert_ids, a.d_ring_mask, a.ids_m, a.x_src, a.x_host, a.x_width, a.bell, a.seq,
+                   a.always_ring ? 1 : 0);
     check_launch("ds41_plan_v8_kernel");
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -880,6 +957,21 @@ void ds41_doorbell_spin_tp(Ds41MoeBell* bell, const uint32_t* seq, const TpSync&
     bk::launch_pdl(ds41_doorbell_spin_tp_kernel, dim3(1), dim3(1), 0, st, bell, seq, sync.d_abort, sync.d_timeout,
                    abort_every, ok_out);
     check_launch("ds41_doorbell_spin_tp");
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void ds41_doorbell_spin_plan(Ds41MoeBell* bell, const uint32_t* seq, const Ds41BusPlan* h_plan,
+                             unsigned long long* d_grp_ptr, int32_t* d_grp_start, int32_t* d_n_groups,
+                             int32_t* d_ent_dst, int32_t* d_ent_tok, int32_t* d_ent_expert_ids, uint8_t* d_bus_mask,
+                             int pairs, const TpSync& sync, void* stream, int abort_every) {
+    if (!bell || !seq || !h_plan || !d_grp_ptr || !d_grp_start || !d_n_groups || !d_ent_dst || !d_ent_tok ||
+        !d_ent_expert_ids || pairs < 0 || pairs > kDs41TpMaxPairs)
+        throw std::invalid_argument("deepseek41 ds41_doorbell_spin_plan: bad arguments");
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    bk::launch_pdl(ds41_doorbell_spin_plan_kernel, dim3(1), dim3(kPlanThreads), 0, st, bell, seq, h_plan, d_grp_ptr,
+                   d_grp_start, d_n_groups, d_ent_dst, d_ent_tok, d_ent_expert_ids, d_bus_mask, pairs, sync.d_abort,
+                   sync.d_timeout, abort_every);
+    check_launch("ds41_doorbell_spin_plan");
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
