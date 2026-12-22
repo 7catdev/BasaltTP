@@ -24,6 +24,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/engram_tp2.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -598,8 +599,9 @@ private:
             const DevTensor* gw = m_.tp_tensor(r, il, "engram_gate.weight");
             if (!kvw || !gw) { err = "deepseek41/tp2: layer " + std::to_string(il) + " lacks Engram tensors"; return false; }
             for (int t0 = 0; t0 < S; t0 += 8)
-                dense_f32(*kvw, rb.d_erow[k] + (size_t) t0 * (size_t) in, rb.eq8, rb.ekv + (size_t) t0 * 5 * n,
-                          in, (int) (5 * n), std::min(8, S - t0), st);
+                if (!tp2_engram_dense(*kvw, r, rb.d_erow[k] + (size_t) t0 * (size_t) in, rb.eq8, rb.ekv + (size_t) t0 * 5 * n,
+                                      in, (int) (5 * n), std::min(8, S - t0), st, err)) return false;
+            if (!tp2_engram_join(m_, r, *kvw, rb.ekv, (int) (5 * n), S, st, err)) return false;
             engram_apply(rb.ekv, static_cast<const float*>(gw->ptr), nullptr, S, EngramArgs{(int) n, 1e-20f}, rb.x, st);
         }
         return true;

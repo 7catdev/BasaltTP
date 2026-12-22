@@ -7,6 +7,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -80,15 +81,6 @@ inline BusCfg parse_bus_env() {
     }
     if (c.cap <= 0.0f || c.mib <= 0) c.enabled = false;
     return c;
-}
-
-/// The integer of env `name` clamped to [lo, hi]; `unset` when it is not set or not a number.
-inline int env_int(const char* name, int lo, int hi, int unset) {
-    const char* s = std::getenv(name);
-    if (!s) return unset;
-    char* end = nullptr;
-    const long v = std::strtol(s, &end, 10);
-    return end == s ? unset : (int) std::clamp<long>(v, lo, hi);
 }
 
 /// What each card keeps free for the kernels loaded at their first launch: BASALT_TP2_MOD_RESERVE_MIB, else `unset` bytes

@@ -22,11 +22,13 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/engram_tp2.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session_tp2.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 
 #include <cublas_v2.h>
@@ -45,11 +47,10 @@
 
 namespace basalt::models::deepseek41::tp2_batch {
 
-constexpr int kFastMinTokens = 64, kFastMaxChunk = 4096, kFastLendMinTokens = 1024;
 constexpr int kFastChunkRows = 1024, kFastSharedRows = 512, kFastFusedRows = 24, kFastRateBuckets = 32;
 constexpr int kFastEngramStride = 256, kFastEngramTile = 256, kFastRecoverWaitMs = 10000;
 constexpr uint64_t kFastIdxBudgetTight = 32ull << 20, kFastIdxBudgetWide = 48ull << 20;
-constexpr uint64_t kFastSafetyBytes = 256ull << 20, kFastMaxLendBytes = 2ull << 30;
+constexpr uint64_t kFastSafetyBytes = 256ull << 20;
 constexpr uint64_t kFastMinArenaKeep = 256ull << 20, kFastSegBytes = 32ull << 20;
 
 inline bool fast_prefill_enabled() {
@@ -130,12 +131,7 @@ inline bool pick_plan(DsModel& m, const uint64_t free_b[kTpRanks], const uint64_
                       int local_shexp_ff, uint64_t max_blob_bytes, int local_heads, int local_groups,
                       FastPlan& out, std::string& reason) {
     const uint64_t free_min = std::min(free_b[0], free_b[1]);
-    const int top_s = std::min(kFastMaxChunk, n);
-    std::vector<int> cands;
-    for (int s = top_s; s >= kFastMinTokens; s /= 2) {
-        cands.push_back(s);
-        if (s / 2 < kFastMinTokens) break;
-    }
+    const std::vector<int> cands = fast_chunk_sizes(n);
     if (cands.empty()) { reason = "chunk shorter than minimum fast prefill size"; return false; }
     FastPlan best_nolend;
     for (int s : cands) {
@@ -146,7 +142,9 @@ inline bool pick_plan(DsModel& m, const uint64_t free_b[kTpRanks], const uint64_
         }
         if (best_nolend.chunk_s > 0) break;
     }
-    if (n >= kFastLendMinTokens && best_nolend.chunk_s < top_s) {
+    if (n >= fast_lend_min_tokens() && best_nolend.chunk_s < cands.front()) {
+        const uint64_t max_lend = tp2_lend_bytes();
+        const uint64_t lendable[kTpRanks] = {m.tp_experts()->lendable_bytes(0), m.tp_experts()->lendable_bytes(1)};
         for (int s : cands) {
             if (s <= best_nolend.chunk_s) break;
             const FastPlan p = build_dims(m, s, pick_attn_sub(s, 512), kFastIdxBudgetWide, local_shexp_ff,
@@ -157,8 +155,7 @@ inline bool pick_plan(DsModel& m, const uint64_t free_b[kTpRanks], const uint64_
             for (int r = 0; r < kTpRanks; ++r) {
                 if (need <= free_b[r]) continue;
                 lend[r] = round_up_seg(need - free_b[r]);
-                if (lend[r] > kFastMaxLendBytes || arena_b[r] < lend[r] + kFastMinArenaKeep ||
-                    lend[r] > m.tp_experts()->lendable_bytes(r)) { ok = false; break; }
+                if (lend[r] > max_lend || arena_b[r] < lend[r] + kFastMinArenaKeep || lend[r] > lendable[r]) { ok = false; break; }
             }
             if (ok) { out = p; out.lend[0] = lend[0]; out.lend[1] = lend[1]; return true; }
         }
@@ -311,9 +308,9 @@ struct FastCoord {
 };
 
 inline void dense_mmq(basalt::prefill::mmq::Context& ctx, const DevTensor& w, int rows, int cols,
-                      const void* xq, int nc, const int32_t* sbnd, const int32_t* ident, float* dst, cudaStream_t st) {
+                      const void* xq, int nc, const int32_t* sbnd, const int32_t* ident, float* dst, cudaStream_t st, int ld_dst = 0) {
     namespace mmq = basalt::prefill::mmq;
-    mmq::Product pr{w.ptr, w.type, rows, cols, mmq::matrix_bytes(w.type, rows, cols), 1, xq, sbnd, ident, nc, nc, dst, rows, 0, nullptr};
+    mmq::Product pr{w.ptr, w.type, rows, cols, mmq::matrix_bytes(w.type, rows, cols), 1, xq, sbnd, ident, nc, nc, dst, ld_dst > 0 ? ld_dst : rows, 0, nullptr};
     ctx.run(pr, st);
 }
 
@@ -330,7 +327,9 @@ inline bool run_engram_batch(DsModel& m, int r, int il, int S, const FastPlan& p
         if (r == 0 && eread[k].id) { if (!m.engram_reader().collect(eread[k], err)) return false; eread[k] = {}; }
         const DevTensor *kvw = m.tp_tensor(r, il, "engram_kv.weight"), *gw = m.tp_tensor(r, il, "engram_gate.weight");
         if (!kvw || !gw) { err = "deepseek41/tp2 fast prefill: layer " + std::to_string(il) + " lacks Engram tensors"; return false; }
-        const bool use_mmq = mmq::fits(kvw->type, 5 * n);
+        const bool half = tp2_engram_half(*kvw, 5 * n);   // rank r: rows [r * kv_rows, (r + 1) * kv_rows)
+        const int kv_rows = half ? 5 * n / 2 : 5 * n;
+        const bool use_mmq = mmq::fits(kvw->type, kv_rows);
         for (int t0 = 0; t0 < S; t0 += plan.eng_tile) {
             const int nt = std::min(plan.eng_tile, S - t0), seq = ++eng_seq_io, slot = (seq - 1) & 1;
             float* const h_slot = host.engram_rows + (size_t) slot * tile_floats;
@@ -373,12 +372,15 @@ inline bool run_engram_batch(DsModel& m, int r, int il, int S, const FastPlan& p
                 const int32_t b[2] = {0, nt};
                 put_words(b, rb.d_sbnd, 2, st);
                 mmq::quantize(rb.ex_rows, nullptr, rb.x_f16_chunk, kvw->type, in, in, nt, st);
-                dense_mmq(*rb.mmq_ctx, *kvw, 5 * n, in, rb.x_f16_chunk, nt, rb.d_sbnd, rb.d_ident, ekv_tile, st);
+                if (half && !tp2_engram_zero_peer(r, ekv_tile, 5 * n, nt, st, err)) return false;
+                dense_mmq(*rb.mmq_ctx, *kvw, kv_rows, in, rb.x_f16_chunk, nt, rb.d_sbnd, rb.d_ident,
+                          ekv_tile + (half ? (size_t) r * (size_t) kv_rows : 0), st, 5 * n);
             } else {
                 for (int u0 = 0; u0 < nt; u0 += 8)
-                    dense_f32(*kvw, rb.ex_rows + (size_t) u0 * (size_t) in, rb.x_f16_chunk,
-                              ekv_tile + (size_t) u0 * 5 * (size_t) n, in, 5 * n, std::min(8, nt - u0), st);
+                    if (!tp2_engram_dense(*kvw, r, rb.ex_rows + (size_t) u0 * (size_t) in, rb.x_f16_chunk,
+                                          ekv_tile + (size_t) u0 * 5 * (size_t) n, in, 5 * n, std::min(8, nt - u0), st, err)) return false;
             }
+            if (!tp2_engram_join(m, r, *kvw, ekv_tile, 5 * n, nt, st, err)) return false;
             engram_apply(ekv_tile, static_cast<const float*>(gw->ptr), nullptr, nt, EngramArgs{n, 1e-20f},
                          rb.x + (size_t) t0 * kHcMult * (size_t) n, st);
         }

@@ -1,9 +1,12 @@
 // src/models/deepseek41/tp_config_test.cpp - gpu-mode tensor's split rules and budgets (tp_config.hpp): which matrix types halve
-// on whole blocks, how --expert-cache's slots divide between the cards, and when the experts fit the RAM (host only).
+// on whole blocks, how --expert-cache's slots divide between the cards, and when the experts fit the RAM; and the choices of
+// tp2_host_plan.hpp: prompt chunks, loans, the engram_kv split and the tail skip by layer (host only).
 #include "basalt/models/deepseek41/tp_config.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 
 using namespace basalt::models::deepseek41;
@@ -168,6 +171,57 @@ void ram_deficit() {
         }
 }
 
+void prompt_chunks() {
+    using tp2_batch::fast_chunk_sizes;
+    using V = std::vector<int>;
+    CHECK(fast_chunk_sizes(63).empty() && fast_chunk_sizes(64) == V{64} && fast_chunk_sizes(100) == V{100});
+    CHECK((fast_chunk_sizes(1000) == V{1000, 500, 250, 125}));
+    CHECK((fast_chunk_sizes(5000) == V{5000, 2512, 1680, 1264, 1250, 625, 312, 156, 78}));   // 5 passes take 1000: too small
+    CHECK(fast_chunk_sizes(8192).front() == 8192 && fast_chunk_sizes(8193).front() == 4112);   // 2 even passes, not 8192 + 1
+    for (int n = 64; n < 40000; n += 37) {
+        const V v = fast_chunk_sizes(n);
+        CHECK(!v.empty() && v.front() <= tp2_batch::kFastMaxChunk && v.back() >= tp2_batch::kFastMinTokens && v.back() < 128);
+        CHECK((n + v.front() - 1) / v.front() == (n + tp2_batch::kFastMaxChunk - 1) / tp2_batch::kFastMaxChunk);   // the fewest passes
+        for (size_t i = 1; i < v.size(); ++i) CHECK(v[i] < v[i - 1]);
+    }
+    const auto min_of = [](const char* s) { return setenv("BASALT_TP2_FAST_LEND_MIN", s, 1), tp2_batch::fast_lend_min_tokens(); };
+    CHECK(tp2_batch::fast_lend_min_tokens() == 1024 && min_of("512") == 512 && min_of("1") == 16 && min_of("x") == 1024);
+    unsetenv("BASALT_TP2_FAST_LEND_MIN");
+}
+
+void loan_sizes() {
+    constexpr uint64_t M = 1ull << 20;
+    using V = std::vector<uint64_t>;
+    const auto with = [](const char* s) { return setenv("BASALT_TP2_FAST_LEND_MIB", s, 1), tp2_loan_sizes(); };
+    CHECK((tp2_loan_sizes() == V{2048 * M, 1024 * M, 512 * M}));
+    CHECK((with("9999") == V{2560 * M, 2048 * M, 1024 * M, 512 * M}) && (with("1536") == V{1536 * M, 1024 * M, 512 * M}));
+    CHECK(with("1") == V{512 * M} && tp2_lend_bytes() == 512 * M);
+    unsetenv("BASALT_TP2_FAST_LEND_MIB");
+}
+
+void engram_split() {
+    constexpr uint64_t E = 5120, C = 6144, R = 5 * E, B = R * (C / 32 * 33);
+    CHECK(tp2_engram_kv_splits(kMXFP8, {C, R}, B, E));
+    CHECK(!tp2_engram_kv_splits(kQ8_0, {C, R}, B, E) && !tp2_engram_kv_splits(kBF16, {C, R}, C * R * 2, E));   // no strided product
+    CHECK(!tp2_engram_kv_splits(kMXFP8, {C, R}, B + 1, E) && !tp2_engram_kv_splits(kMXFP8, {C, R, 1}, B, E));
+    CHECK(!tp2_engram_kv_splits(kMXFP8, {C, R - 128}, (R - 128) * (C / 32 * 33), E) && !tp2_engram_kv_splits(kMXFP8, {R, C}, B, E));
+    CHECK(!tp2_engram_kv_splits(kMXFP8, {C, 5 * 128}, 5 * 128 * (C / 32 * 33), 128));   // its halves are not whole MMQ blocks
+    setenv("BASALT_TP2_ENGRAM_SPLIT", "0", 1);
+    CHECK(!tp2_engram_kv_splits(kMXFP8, {C, R}, B, E));
+    setenv("BASALT_TP2_ENGRAM_SPLIT", "1", 1);
+    CHECK(tp2_engram_kv_splits(kMXFP8, {C, R}, B, E));
+    unsetenv("BASALT_TP2_ENGRAM_SPLIT");
+}
+
+void tail_layers() {
+    std::vector<int> v;
+    CHECK(parse_tail_layers("0-2:4,4:2,5-5:0", 7, v) && (v == std::vector<int>{4, 4, 4, -1, 2, 0, -1}));
+    CHECK(parse_tail_layers("0-19:4,20-39:2", 40, v) && v[0] == 4 && v[19] == 4 && v[20] == 2 && v[39] == 2);
+    for (const char* bad : {"", "3", "3:", ":4", "2-1:4", "0-7:4", "7:1", "0:4,", "0:4;1:2", "-1:2", "0:-1", "0 :4", "0:17", "a:1",
+                            "99999999999999999999:1"})
+        CHECK(!parse_tail_layers(bad, 7, v) && v.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -175,6 +229,10 @@ int main() {
     exact_slots();
     ram_fits();
     ram_deficit();
+    prompt_chunks();
+    loan_sizes();
+    engram_split();
+    tail_layers();
     std::printf("%s\n", g_fail ? "tp_config_test: FAILED" : "tp_config_test: ok");
     return g_fail ? 1 : 0;
 }
