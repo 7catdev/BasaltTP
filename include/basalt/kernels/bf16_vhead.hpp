@@ -22,7 +22,22 @@ void bf16_vproxy_pack(const void* bf16_rows, int n_in, int64_t n, void* proxy, v
 /// `scratch`: bf16_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
 size_t bf16_vhead_scratch_bytes();
 bool bf16_vhead_supported(int n_in, int n_out, int ncols);
+/// `ld_y`: stride of y's columns in floats (0: n_out, contiguous [ncols, n_out]). A nonzero ld_y must be >= n_out
+/// and a multiple of 4; y must be 16-byte aligned.
 void bf16_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-                void* scratch, void* stream, const int* col_from = nullptr);
+                void* scratch, void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
+
+/// bf16_vhead's two stages, for a head split by rows over several cards (same arguments, same rules, mirroring
+/// mx_vhead.hpp). bf16_vhead_score writes every row's approximate logit and leaves in `scratch` each column's
+/// rescoring cutoff (bf16_vhead_cutoffs: device floats, column j's at [j]; -inf when the scores give no bound).
+/// bf16_vhead_rescore rescores exactly the rows at or above the cutoffs. Taking the elementwise maximum of the
+/// shards' cutoffs (e.g. tp_allmax_f32, since kBf16VheadMaxCols == kTpAllmaxMax == 64) between the stages still
+/// rescores every row within the margin of the whole head's 64th largest approximate logit. Each call leaves the
+/// histogram and arrival counter in `scratch` zeroed. bf16_vhead is score then rescore.
+void bf16_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                      void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
+float* bf16_vhead_cutoffs(void* scratch);
+void bf16_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                        void* scratch, void* stream, const int* col_from = nullptr, int64_t ld_y = 0);
 
 }  // namespace basalt::kernels

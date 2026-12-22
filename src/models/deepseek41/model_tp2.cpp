@@ -105,13 +105,28 @@ bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::strin
         return false;
     }
     info.striped_head = bk::tp_head_striped(g.n_vocab) && ds41_quant_split_align(head->type) > 0;
-    info.dspark_full_head = info.striped_head && draft && !pack.dspark.empty();
+    info.dspark_full_head =
+        info.striped_head && draft && !pack.dspark.empty() && !tp_dspark_striped_enabled(pack, info);
     return true;
 }
 
-/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
-/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
-uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
+uint64_t tp_vhead_shard_bytes(const Pack& pack, const DsTpShardInfo& info) {
+    const TensorRef* head = info.striped_head ? pack.find("output.weight") : nullptr;
+    if (!head || head->type != kTypeBF16) return 0;
+    const char* v = std::getenv("BASALT_BF16_VHEAD");
+    if (v && v[0] == '0' && v[1] == '\0') return 0;
+    const int E = (int) pack.geo.n_embd, half_v = (int) (pack.geo.n_vocab / 2);
+    if (!bk::bf16_vhead_supported(E, half_v, 1)) return 0;
+    const size_t proxy = bk::bf16_vproxy_bytes(E, half_v), scratch = bk::bf16_vhead_scratch_bytes();
+    return proxy ? core::cuda_malloc_bytes(proxy) + core::cuda_malloc_bytes(scratch) : 0;
+}
+
+bool tp_dspark_striped_enabled(const Pack& pack, const DsTpShardInfo& info) {
+    if (!info.striped_head || tp_vhead_shard_bytes(pack, info) == 0) return false;
+    const char* full = std::getenv("BASALT_TP2_DSPARK_FULL");
+    return !(full && full[0] != '\0' && full[0] != '0');
+}
+
 uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info) {
     const TensorRef* head = info.dspark_full_head ? pack.find("output.weight") : nullptr;
     if (!head) return 0;
@@ -192,6 +207,9 @@ struct DsTpState {
     bk::TpLink link = bk::TpLink::P2P;
     bk::TpSync sync[kLinks][kTpRanks];   ///< decode, side stream, drafter
     std::map<std::string, DevTensor> dev[kTpRanks];
+    void* vhead_proxy[kTpRanks] = {};    ///< 2-bit striped BF16 verify-head shard proxy on each card
+    void* vhead_ws[kTpRanks] = {};       ///< 256 KiB verify-head scratch on each card
+    int vhead_type = 0;                  ///< kTypeBF16 when both cards' shard proxies are live, else 0
     uint64_t bytes = 0;                  ///< dense bytes on each card
     std::unique_ptr<DsTpExpertStore> experts;
     std::vector<ColSplit> cols;
@@ -203,6 +221,8 @@ struct DsTpState {
         for (auto& pair : sync) bk::tp_sync_free(pair);
         for (int r = 0; r < kTpRanks; ++r) {
             const core::OnDevice here(device[r]);
+            if (vhead_proxy[r]) cudaFree(vhead_proxy[r]);
+            if (vhead_ws[r]) cudaFree(vhead_ws[r]);
             for (auto& [name, t] : dev[r])
                 if (t.ptr) cudaFree(t.ptr);
         }
@@ -302,7 +322,70 @@ int DsModel::tp_device(int r) const { return tp_->device[r]; }
 bk::TpSync& DsModel::tp_dec(int r) const { return tp_->sync[0][r]; }
 bk::TpSync& DsModel::tp_lat(int r) const { return tp_->sync[1][r]; }
 bk::TpSync& DsModel::tp_dspark(int r) const { return tp_->sync[2][r]; }
+void* DsModel::tp_vhead_proxy(int r) const {
+    return (tp_ && r >= 0 && r < kTpRanks) ? tp_->vhead_proxy[r] : nullptr;
+}
+void* DsModel::tp_vhead_ws(int r) const {
+    return (tp_ && r >= 0 && r < kTpRanks) ? tp_->vhead_ws[r] : nullptr;
+}
+int DsModel::tp_vhead_type() const { return tp_ ? tp_->vhead_type : 0; }
 DsTpExpertStore* DsModel::tp_experts() const { return tp_ ? tp_->experts.get() : nullptr; }
+
+void DsModel::attach_tp_vhead(const size_t free_b[2]) {
+    if (!tp_) return;
+    const uint64_t need = tp_vhead_shard_bytes(pack_, tp_shard_);
+    if (need == 0) return;
+    const uint64_t caches = kv_floor_shape(0).plan.conv(context());
+    for (int r = 0; r < kTpRanks; ++r) {
+        const uint64_t held = kv_pool_[(size_t) r].pool.taken();
+        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + (caches > held ? caches - held : 0);
+        if (free_b[r] < keep + need) {
+            basalt::log::warn("basalt deepseek41", "tp2 bf16_vhead shard proxy skipped: %llu MiB do not fit on GPU %d",
+                              (unsigned long long) (need >> 20), tp_device(r));
+            return;
+        }
+    }
+    const int E = (int) pack_.geo.n_embd, half_v = (int) (pack_.geo.n_vocab / 2);
+    const size_t pb = bk::bf16_vproxy_bytes(E, half_v), wsb = bk::bf16_vhead_scratch_bytes();
+    bool ok[kTpRanks] = {false, false};
+    auto build = [&](int r) {
+        const DevTensor* hd = tp_global(r, "output.weight");
+        if (!hd || !hd->ptr || hd->type != kTypeBF16) return;
+        void *vp = nullptr, *ws = nullptr;
+        if (cudaMalloc(&vp, pb) != cudaSuccess || cudaMalloc(&ws, wsb) != cudaSuccess ||
+            cudaMemset(ws, 0, wsb) != cudaSuccess) {
+            if (ws) cudaFree(ws);
+            if (vp) cudaFree(vp);
+            (void) cudaGetLastError();
+            return;
+        }
+        bk::bf16_vproxy_pack(hd->ptr, E, half_v, vp, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            cudaFree(ws);
+            cudaFree(vp);
+            (void) cudaGetLastError();
+            return;
+        }
+        tp_->vhead_proxy[r] = vp;
+        tp_->vhead_ws[r] = ws;
+        ok[r] = true;
+    };
+    tp_->worker.run_pair([&] { const core::OnDevice here(tp_->device[0]); build(0); }, [&] { build(1); });
+    if (ok[0] && ok[1]) {
+        tp_->vhead_type = kTypeBF16;
+        basalt::log::info("basalt deepseek41", "tp2 bf16_vhead shard proxy: %.1f MiB on GPU %d + GPU %d",
+                          (double) (pb + wsb) / (1024.0 * 1024.0), tp_->device[0], tp_->device[1]);
+    } else {
+        for (int r = 0; r < kTpRanks; ++r) {
+            tp_->on_rank(r, [&] {
+                if (tp_->vhead_proxy[r]) { cudaFree(tp_->vhead_proxy[r]); tp_->vhead_proxy[r] = nullptr; }
+                if (tp_->vhead_ws[r]) { cudaFree(tp_->vhead_ws[r]); tp_->vhead_ws[r] = nullptr; }
+            });
+        }
+        tp_->vhead_type = 0;
+        basalt::log::warn("basalt deepseek41", "tp2 bf16_vhead shard proxy allocation failed; using exact mmvq");
+    }
+}
 
 const DevTensor* DsModel::tp_global(int rank, const char* name) const {
     if (!tp_ || rank < 0 || rank >= kTpRanks) return nullptr;
@@ -507,12 +590,14 @@ bool DsModel::open_tp2_experts(core::LoadPlan& reads, std::string& err) {
     // what is still to come on each card: the rest of a whole context's caches, the indexer workspace a session has not made
     // yet, and the kernels loaded at their first launch
     const uint64_t modules = tier_reserve(0).modules, caches = kv.plan.conv(context());
+    const uint64_t shard_vh = tp_vhead_shard_bytes(pack_, tp_shard_);
     uint64_t need[kTpRanks] = {};
     for (int r = 0; r < kTpRanks; ++r) {
         const uint64_t held = kv_pool_[(size_t) r].pool.taken();
-        need[r] = modules + (caches > held ? caches - held : 0) + (decode_iws_[(size_t) r] ? 0 : ctxp::workspace_bytes(context()));
+        need[r] = modules + shard_vh + (caches > held ? caches - held : 0) +
+                  (decode_iws_[(size_t) r] ? 0 : ctxp::workspace_bytes(context()));
     }
-    // the drafter's verify-head proxy, which attach() makes once the experts stand
+    // the drafter's own full-head verify-head proxy (0 when DSpark shares the striped shard proxies)
     need[tiers_.drafter_device == s.device[1] ? 1 : 0] += tp_dspark_vhead_bytes(pack_, tp_shard_);
     c.need_r0 = need[0];
     c.need_r1 = need[1];

@@ -77,6 +77,12 @@ bool tp_shard_of(const std::string& name, const TensorRef& t, const Geometry& g,
                  std::string& err);
 /// Why gpu-mode tensor does not take this request (empty: it does); the start and the dry run ask the same.
 std::string tp_refusal(const model::LoadRequest& req);
+/// Device bytes of one card's striped BF16 verify-head shard proxy + scratch (0 when unavailable or disabled).
+uint64_t tp_vhead_shard_bytes(const Pack& pack, const DsTpShardInfo& info);
+/// True when tensor-mode DSpark uses the main model's striped output shards + bf16_vhead proxies instead of a full copy.
+bool tp_dspark_striped_enabled(const Pack& pack, const DsTpShardInfo& info);
+/// Device bytes of a tensor-mode drafter's own full-head verify-head proxy (0 when DSpark uses striped shard proxies).
+uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -203,6 +209,10 @@ public:
     kernels::TpSync& tp_dec(int r) const;
     kernels::TpSync& tp_lat(int r) const;
     kernels::TpSync& tp_dspark(int r) const;
+    /// Rank `r`'s 2-bit striped BF16 verify-head shard proxy and scratch (type 30 when both cards live, else null / 0).
+    void* tp_vhead_proxy(int rank) const;
+    void* tp_vhead_ws(int rank) const;
+    int tp_vhead_type() const;
     /// The routed experts' store: made by load_tp2, holding experts from open_tp2_experts on. Null without tp2().
     DsTpExpertStore* tp_experts() const;
     /// Rank `rank`'s part of `blk.<layer>.<suffix>`, or of a global tensor; its shape is the part's. Null when absent.
@@ -268,6 +278,7 @@ private:
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
     bool load_tp2_parts(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    void attach_tp_vhead(const size_t free_b[2]);
     /// plan_memory for gpu-mode tensor; `m` holds the pack, the request and the context asked.
     static void plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p);
 

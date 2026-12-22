@@ -21,6 +21,11 @@ namespace {
 
 using namespace tp_detail;
 
+__device__ __forceinline__ float4 tp_sum_v4(float4 a, float4 b, int rank) {
+    if (rank == 0) return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    return make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
+}
+
 // Single-block PUSH FP32 All-Reduce (keeps up to 8 float4 per thread in registers for small decode payloads).
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
@@ -50,12 +55,16 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     float4* out_v = reinterpret_cast<float4*>(out);
 
     float4 reg[8];
-    int r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 v = in_v[i];
-        if (r_idx < 8) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = tid + k * kThreads;
+        if (i < n_vec) {
+            reg[k] = in_v[i];
+            st_wt_v4_f32(peer_v + i, reg[k]);
+        }
     }
+    for (int i = tid + 8 * kThreads; i < n_vec; i += kThreads)
+        st_wt_v4_f32(peer_v + i, in_v[i]);
 
     __syncthreads();
     // Single resident CTA: trigger PDL before spinning on the peer so downstream kernels (e.g., HC FP8 mix) can
@@ -68,18 +77,13 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     }
     __syncthreads();
 
-    r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 a = (r_idx < 8) ? reg[r_idx++] : in_v[i];
-        const float4 b = ld_cg_v4_f32(my_v + i);
-        float4 res;
-        if (rank == 0) {
-            res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
-        } else {
-            res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
-        }
-        out_v[i] = res;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = tid + k * kThreads;
+        if (i < n_vec) out_v[i] = tp_sum_v4(reg[k], ld_cg_v4_f32(my_v + i), rank);
     }
+    for (int i = tid + 8 * kThreads; i < n_vec; i += kThreads)
+        out_v[i] = tp_sum_v4(in_v[i], ld_cg_v4_f32(my_v + i), rank);
 }
 
 // One-warp PUSH FP32 all-max of up to 64 floats in place (both ranks take fmaxf(rank 0's, rank 1's) in that order).
@@ -150,12 +154,16 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     float4* out_v = reinterpret_cast<float4*>(out);
 
     float4 reg[4];
-    int r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 v = in_v[i];
-        if (r_idx < 4) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = gtid + k * gstride;
+        if (i < n_vec) {
+            reg[k] = in_v[i];
+            st_wt_v4_f32(peer_v + i, reg[k]);
+        }
     }
+    for (int i = gtid + 4 * gstride; i < n_vec; i += gstride)
+        st_wt_v4_f32(peer_v + i, in_v[i]);
 
     __syncthreads();
     pdl_launch_dependents();
@@ -182,18 +190,13 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     }
     __syncthreads();
 
-    r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 a = (r_idx < 4) ? reg[r_idx++] : in_v[i];
-        const float4 b = ld_cg_v4_f32(my_v + i);
-        float4 res;
-        if (rank == 0) {
-            res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
-        } else {
-            res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
-        }
-        out_v[i] = res;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = gtid + k * gstride;
+        if (i < n_vec) out_v[i] = tp_sum_v4(reg[k], ld_cg_v4_f32(my_v + i), rank);
     }
+    for (int i = gtid + 4 * gstride; i < n_vec; i += gstride)
+        out_v[i] = tp_sum_v4(in_v[i], ld_cg_v4_f32(my_v + i), rank);
 }
 
 struct TpDmaBarrier {

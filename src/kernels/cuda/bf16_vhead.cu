@@ -214,7 +214,8 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_kernel(const
                                                                            const Q81Block* __restrict__ x,
                                                                            float* __restrict__ y, int n_out,
                                                                            VScratch* __restrict__ vs,
-                                                                           const int* __restrict__ col_from) {
+                                                                           const int* __restrict__ col_from,
+                                                                           int64_t ld_y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
@@ -309,7 +310,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_kernel(const
             float v = red[0][orow][ocol];
 #pragma unroll
             for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
-            y[(size_t) ocol * n_out + (size_t) tile * 16 + orow] = v;
+            y[(size_t) ocol * (size_t) ld_y + (size_t) tile * 16 + orow] = v;
             vmax = fmaxf(vmax, v);
         }
         __syncthreads();
@@ -361,7 +362,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_kernel(const
     }
     if (tid == 0) vs->done_score = 0u;
 #else
-    (void) wq; (void) sc; (void) x; (void) y; (void) n_out; (void) vs; (void) col_from;
+    (void) wq; (void) sc; (void) x; (void) y; (void) n_out; (void) vs; (void) col_from; (void) ld_y;
     __trap();
 #endif
 }
@@ -387,7 +388,8 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_wide_kernel(
                                                                                 const Q81Block* __restrict__ x,
                                                                                 float* __restrict__ y, int n_out,
                                                                                 int ncols, VScratch* __restrict__ vs,
-                                                                                const int* __restrict__ col_from) {
+                                                                                const int* __restrict__ col_from,
+                                                                                int64_t ld_y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
@@ -490,7 +492,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_wide_kernel(
                 float v = red[0][orow][ocol];
 #pragma unroll
                 for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
-                y[(size_t) (c0 + ocol) * n_out + (size_t) tile * 16 + orow] = v;
+                y[(size_t) (c0 + ocol) * (size_t) ld_y + (size_t) tile * 16 + orow] = v;
                 vmax_s[c0 + ocol][orow] = fmaxf(vmax_s[c0 + ocol][orow], v);
             }
             __syncthreads();
@@ -543,7 +545,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) bf16_vscore_wide_kernel(
     }
     if (tid == 0) vs->done_score = 0u;
 #else
-    (void) wq; (void) sc; (void) x; (void) y; (void) n_out; (void) ncols; (void) vs; (void) col_from;
+    (void) wq; (void) sc; (void) x; (void) y; (void) n_out; (void) ncols; (void) vs; (void) col_from; (void) ld_y;
     __trap();
 #endif
 }
@@ -553,7 +555,7 @@ __global__ void __launch_bounds__(VRESCORE) bf16_vrescore_kernel(const uint8_t* 
                                                                  const uint32_t* __restrict__ x_u32,
                                                                  float* __restrict__ y, int n_out, int ncols,
                                                                  const VScratch* __restrict__ vs,
-                                                                 const int* __restrict__ col_from) {
+                                                                 const int* __restrict__ col_from, int64_t ld_y) {
     __shared__ uint32_t list[VLIST];
     __shared__ float s_part[8 * 16 * 17];
     __shared__ float thr[8];
@@ -576,7 +578,8 @@ __global__ void __launch_bounds__(VRESCORE) bf16_vrescore_kernel(const uint8_t* 
             if (r4 < n4) {
                 for (int col = sc_from; col < sc; ++col) {
                     const float th = thr[col];
-                    const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * n_out) + r4);
+                    const float4 v =
+                        __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * (size_t) ld_y) + r4);
                     const uint32_t bit = 1u << col;
                     if (v.x >= th) cm0 |= bit;
                     if (v.y >= th) cm1 |= bit;
@@ -608,7 +611,7 @@ __global__ void __launch_bounds__(VRESCORE) bf16_vrescore_kernel(const uint8_t* 
                 const unsigned n = count;
                 const unsigned ng = (n + 15u) >> 4;
                 for (unsigned grp = 0u; grp < ng; ++grp)
-                    bf16_rescore_group16<N_IN>(w, x_u32, y, n_out, c0, sc, list, grp, n, tid, s_part);
+                    bf16_rescore_group16<N_IN>(w, x_u32, y, ld_y, c0, sc, list, grp, n, tid, s_part);
                 if (tid == 0) count = 0u;
                 __syncthreads();
             }
@@ -656,36 +659,46 @@ int vscore_grid(int n_out) {
     return tiles < gm ? tiles : gm;
 }
 
+int sm_count() {
+    static std::atomic<int> sms[64];
+    const int dev = cur_device();
+    int n = sms[dev].load(std::memory_order_acquire);
+    if (n == 0) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (n <= 0) n = 1;
+        sms[dev].store(n, std::memory_order_release);
+    }
+    return n;
+}
+
 template <int N_IN, int NC>
-void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
-                   cudaStream_t s) {
+void vscore_launch(const void* proxy, const void* x, float* y, int n_out, int64_t ld_y, VScratch* vs,
+                   const int* col_from, cudaStream_t s) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(bf16_vscore_kernel<N_IN, NC>, dim3(grid), dim3(v_warps(N_IN) * WARP), 0, s, wq, sc, (const Q81Block*) x,
-               y, n_out, vs, col_from);
+               y, n_out, vs, col_from, ld_y);
 }
 
 template <int N_IN>
-void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, int ncols, VScratch* vs,
+void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, int64_t ld_y, int ncols, VScratch* vs,
                         const int* col_from, cudaStream_t s) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(bf16_vscore_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), vscore_wide_smem<N_IN>(ncols),
-               s, wq, sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from);
+               s, wq, sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from, ld_y);
 }
 
 template <int N_IN>
-void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
-                    VScratch* vs, const int* col_from, cudaStream_t s) {
-    static int sms[64] = {};
+void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols, VScratch* vs,
+                     const int* col_from, cudaStream_t s) {
     static std::atomic<bool> ready[64];
     const int dev = cur_device();
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(vhead_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
             const cudaError_t we = cudaFuncSetAttribute(
                 bf16_vscore_wide_kernel<N_IN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                 (int) vscore_wide_smem<N_IN>(kBf16VheadMaxCols));
@@ -693,23 +706,46 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
                 basalt::log::error("basalt", "bf16_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(we));
                 std::abort();
             }
-            if (sms[dev] <= 0) sms[dev] = 1;
             ready[dev].store(true, std::memory_order_release);
         }
     }
     switch (ncols) {
-        case 1: vscore_launch<N_IN, 1>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 2: vscore_launch<N_IN, 2>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 3: vscore_launch<N_IN, 3>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 4: vscore_launch<N_IN, 4>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 5: vscore_launch<N_IN, 5>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 6: vscore_launch<N_IN, 6>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 7: vscore_launch<N_IN, 7>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ncols, vs, col_from, s); break;
+        case 1: vscore_launch<N_IN, 1>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 2: vscore_launch<N_IN, 2>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 3: vscore_launch<N_IN, 3>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 4: vscore_launch<N_IN, 4>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 5: vscore_launch<N_IN, 5>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 6: vscore_launch<N_IN, 6>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 7: vscore_launch<N_IN, 7>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
+        default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ld_y, ncols, vs, col_from, s); break;
     }
-    launch_pdl(bf16_vrescore_kernel<N_IN>, dim3((unsigned) sms[dev]), dim3(VRESCORE), 0, s,
-               (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+}
+
+template <int N_IN>
+void vrescore_launch(const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
+                     const VScratch* vs, const int* col_from, cudaStream_t s) {
+    launch_pdl(bf16_vrescore_kernel<N_IN>, dim3((unsigned) sm_count()), dim3(VRESCORE), 0, s,
+               (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
+}
+
+bool vhead_args(const char* what, const void* w, const void* x_q8_1, const float* y, int n_in, int n_out, int ncols,
+                const void* scratch, int64_t ld_y, int64_t& ld) {
+    ld = ld_y == 0 ? (int64_t) n_out : ld_y;
+    if (bf16_vhead_supported(n_in, n_out, ncols) && w && x_q8_1 && y && scratch && ld >= n_out && ld % 4 == 0 &&
+        (reinterpret_cast<uintptr_t>(y) & 15) == 0)
+        return true;
+    basalt::log::error("basalt", "%s: unsupported shape (n_in %d, n_out %d, ld_y %lld, ncols %d)", what, n_in, n_out,
+                       (long long) ld_y, ncols);
+    return false;
+}
+
+void vhead_check(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace
@@ -743,18 +779,33 @@ bool bf16_vhead_supported(int n_in, int n_out, int ncols) {
            ncols <= kBf16VheadMaxCols;
 }
 
+void bf16_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
+                      void* stream, const int* col_from, int64_t ld_y) {
+    int64_t ld = 0;
+    if (!vhead_args("bf16_vhead_score", proxy, x_q8_1, y, n_in, n_out, ncols, scratch, ld_y, ld)) std::exit(1);
+    vscore_dispatch<5120>(proxy, x_q8_1, y, n_out, ld, ncols, (VScratch*) scratch, col_from, (cudaStream_t) stream);
+    vhead_check("bf16_vhead_score");
+}
+
+float* bf16_vhead_cutoffs(void* scratch) { return scratch ? static_cast<VScratch*>(scratch)->thr : nullptr; }
+
+void bf16_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                        void* scratch, void* stream, const int* col_from, int64_t ld_y) {
+    int64_t ld = 0;
+    if (!vhead_args("bf16_vhead_rescore", weights, x_q8_1, y, n_in, n_out, ncols, scratch, ld_y, ld)) std::exit(1);
+    vrescore_launch<5120>(weights, x_q8_1, y, n_out, ld, ncols, (const VScratch*) scratch, col_from,
+                          (cudaStream_t) stream);
+    vhead_check("bf16_vhead_rescore");
+}
+
 void bf16_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-                void* scratch, void* stream, const int* col_from) {
-    if (!bf16_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
-        basalt::log::error("basalt", "bf16_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+                void* scratch, void* stream, const int* col_from, int64_t ld_y) {
+    if (!weights) {
+        basalt::log::error("basalt", "bf16_vhead: no head weights");
         std::exit(1);
     }
-    vhead_dispatch<5120>(proxy, weights, x_q8_1, y, n_out, ncols, (VScratch*) scratch, col_from, (cudaStream_t) stream);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "bf16_vhead: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    bf16_vhead_score(proxy, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
+    bf16_vhead_rescore(weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
 }
 
 }  // namespace basalt::kernels

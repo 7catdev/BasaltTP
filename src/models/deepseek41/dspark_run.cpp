@@ -3,6 +3,14 @@
 
 namespace basalt::models::deepseek41 {
 
+namespace dspark_tp_detail {
+bool is_striped(const void* impl);
+bool call_hook(const void* impl, const void* x_q8_1, int n_cols, float* logits_out, void* stream, std::string& err);
+}  // namespace dspark_tp_detail
+
+static_assert(kernels::kBf16VheadMaxCols <= kernels::kTpAllmaxMax,
+              "bf16_vhead cutoffs must fit in one tp_allmax_f32");
+
 // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
 // nodes start a graph late; the mask rows), then every stage over all rows.
 void DsparkDrafter::Impl::run_body() {
@@ -100,7 +108,11 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     }
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    if (vp && vhead_ws && head.type == 30 && kernels::bf16_vhead_supported(kN, (int) V, n)) {
+    if (dspark_tp_detail::is_striped(this)) {
+        std::string herr;
+        if (!dspark_tp_detail::call_hook(this, xq, n, logits, st, herr))
+            throw std::runtime_error(herr.empty() ? "striped TP=2 head callback failed" : herr);
+    } else if (vp && vhead_ws && head.type == 30 && kernels::bf16_vhead_supported(kN, (int) V, n)) {
         kernels::bf16_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
     } else if (vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
         kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
@@ -270,7 +282,11 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     }
     kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    if (vp && vhead_ws && head.type == 30 && kernels::bf16_vhead_supported(kN, (int) V, total_n)) {
+    if (dspark_tp_detail::is_striped(this)) {
+        std::string herr;
+        if (!dspark_tp_detail::call_hook(this, xq, total_n, logits, st, herr))
+            throw std::runtime_error(herr.empty() ? "striped TP=2 head callback failed" : herr);
+    } else if (vp && vhead_ws && head.type == 30 && kernels::bf16_vhead_supported(kN, (int) V, total_n)) {
         kernels::bf16_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
     } else if (vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
         kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);

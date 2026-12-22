@@ -868,10 +868,6 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     return r;
 }
 
-/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
-/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
-uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
-
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (tp2()) {
@@ -884,12 +880,14 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         }
         basalt::log::info("basalt deepseek41", "tensor-mode free VRAM: GPU %d %zu MiB, GPU %d %zu MiB", tp_device(0),
                           free_b[0] >> 20, tp_device(1), free_b[1] >> 20);
+        attach_tp_vhead(free_b);
         if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {   // open_tp2_experts left the proxy its room
             const int r = d->device() == tp_device(1) ? 1 : 0;
             const uint64_t need = tp_dspark_vhead_bytes(pack_, tp_shard_), held = kv_pool_[(size_t) r].pool.taken();
+            const uint64_t vh_used = tp_vhead_type() ? tp_vhead_shard_bytes(pack_, tp_shard_) : 0;
             const uint64_t caches = kv_floor_shape(0).plan.conv(context());   // what is left of them still grows
             const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + (caches > held ? caches - held : 0);
-            const bool fits = need > 0 && free_b[r] >= keep + need;
+            const bool fits = need > 0 && free_b[r] >= keep + vh_used + need;
             if (need > 0 && !fits)
                 basalt::log::warn("basalt deepseek41", "dspark verify-head proxy skipped: %llu MiB do not fit on GPU %d",
                                   (unsigned long long) (need >> 20), d->device());

@@ -4,6 +4,10 @@
 #include <filesystem>
 
 namespace basalt::models::deepseek41 {
+namespace dspark_tp_detail {
+void set_striped(const void* impl, bool striped);
+void erase(const void* impl);
+}  // namespace dspark_tp_detail
 namespace {
 
 // What a DSpark GGUF must be for this build, whatever else the file holds.
@@ -42,6 +46,7 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
 }
 
 DsparkDrafter::Impl::~Impl() {
+    dspark_tp_detail::erase(this);
     core::OnDevice g(device);
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
@@ -401,10 +406,22 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         return false;
     }
 
-    // the main model's output matrix (the drafter has none of its own): read in place on a card that holds it whole,
-    // else copied from that card. gpu-mode tensor with a striped head leaves half the rows on each card: neither half
-    // is a matrix this drafter can read, so it takes its own whole copy from the pack (in `allocs`, freed with the rest)
-    if (main.tp2() && main.tp_shard().striped_head) {
+    // the main model's output matrix (the drafter has none of its own): in TP=2 striped BF16 mode with bf16_vhead
+    // enabled (opt out via BASALT_TP2_DSPARK_FULL=1), share the card's 64640-row shard and invoke the coordinator's
+    // striped-head callback instead of duplicating the full 1.233 GiB output.weight. Otherwise read it whole.
+    if (main.tp2() && tp_dspark_striped_enabled(main.pack(), main.tp_shard())) {
+        const int d_rank = device == main.tp_device(1) ? 1 : 0;
+        const DevTensor* h = main.tp_global(d_rank, "output.weight");
+        if (!h || !h->ptr) {
+            err = "dspark: the main model has no striped output.weight shard";
+            return false;
+        }
+        head.type = h->type;
+        head.p = h->ptr;
+        head_on_main = true;
+        dspark_tp_detail::set_striped(this, true);
+        kept_note += " [striped TP=2 head]";
+    } else if (main.tp2() && main.tp_shard().striped_head) {
         const TensorRef* t = main.pack().find("output.weight");
         if (!t || t->bytes == 0) {
             err = "dspark: the main model has no output matrix";
