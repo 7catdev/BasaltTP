@@ -66,10 +66,11 @@ void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
-             float* q, void* stream) {
+             float* q, void* stream, int n_heads) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
-    kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
-    rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
+    if (n_heads <= 0 || n_heads > kAttnHeads) throw std::invalid_argument("q_heads: n_heads");
+    kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, n_heads * kAttnHeadDim, n_tokens, stream);
+    rope_rows(q, n_tokens * n_heads, kAttnHeadDim, n_heads, pos, rope, false, stream);
 }
 
 void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope,

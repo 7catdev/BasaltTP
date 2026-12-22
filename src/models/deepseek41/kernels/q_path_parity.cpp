@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 
 #include <random>
+#include <stdexcept>
 
 using namespace basalt::models::deepseek41;
 using dstest::Dev;
@@ -76,6 +77,70 @@ int main() {
         char name[64];
         std::snprintf(name, sizeof name, "q_latent T=%d", T);
         dstest::bench_line(name, us, (double) kAttnQRank * kBlocks * kBsz + (double) T * kAttnQRank * 4 * 2);
+    }
+    // q_heads TP=2 slice (n_heads = 32) vs first 32 heads of n_heads = 64, token independence, and CPU RoPE
+    {
+        constexpr int kQBlocks = kAttnQRank / 256;
+        constexpr int kQRows = kAttnHeads * kAttnHeadDim;
+        constexpr int kHalfHeads = kAttnHeads / 2;
+        std::vector<uint8_t> wqb((size_t) kQRows * kQBlocks * kBsz);
+        std::mt19937 gq(123);
+        for (auto& byte : wqb) byte = (uint8_t) gq();
+        for (size_t i = 0; i < (size_t) kQRows * kQBlocks; ++i)
+            put_half(&wqb[i * kBsz + 208], 0.002f + 0.001f * (float) (gq() % 5));
+        Dev<uint8_t> dwqb(wqb);
+        std::vector<int32_t> pos(TM);
+        for (int t = 0; t < TM; ++t) pos[t] = 17 + t * 131;
+        Dev<int32_t> dpos(pos);
+        const RopeTable rope = rope_table_compressed();
+        QPathWeights qhw{nullptr, 0, nullptr, dwqb.p, kType, 1e-6f};
+        Dev<float> dq64((size_t) TM * kAttnHeads * kAttnHeadDim), dq32((size_t) TM * kHalfHeads * kAttnHeadDim),
+            dq32_1((size_t) TM * kHalfHeads * kAttnHeadDim), dq32_raw((size_t) TM * kHalfHeads * kAttnHeadDim);
+        q_heads(qhw, TM, dpos.p, rope, q8.p, dq64.p, st, kAttnHeads);
+        q_heads(qhw, TM, dpos.p, rope, q8.p, dq32.p, st, kHalfHeads);
+        K::native_mmvq(kType, dwqb.p, q8.p, dq32_raw.p, kAttnQRank, kHalfHeads * kAttnHeadDim, TM, st);
+        for (int t = 0; t < TM; ++t)
+            q_heads(qhw, 1, dpos.p + t, rope, q8.p + t * qb, dq32_1.p + (size_t) t * kHalfHeads * kAttnHeadDim, st,
+                    kHalfHeads);
+        dstest::check(cudaStreamSynchronize(st), "q_heads");
+        const auto h64 = dq64.down(), h32 = dq32.down(), h32_1 = dq32_1.down(), h32_raw = dq32_raw.down();
+        bool slice_same = true;
+        for (int t = 0; t < TM && slice_same; ++t) {
+            const float* p64 = h64.data() + (size_t) t * kAttnHeads * kAttnHeadDim;
+            const float* p32 = h32.data() + (size_t) t * kHalfHeads * kAttnHeadDim;
+            slice_same = std::memcmp(p64, p32, (size_t) kHalfHeads * kAttnHeadDim * sizeof(float)) == 0;
+        }
+        const bool q32_indep = h32 == h32_1;
+        double max_abs = 0.0;
+        for (int t = 0; t < TM; ++t) {
+            for (int h = 0; h < kHalfHeads; ++h) {
+                const size_t base = ((size_t) t * kHalfHeads + h) * kAttnHeadDim;
+                for (int d = 0; d < kAttnNopeDim; ++d)
+                    max_abs = std::max(max_abs, std::fabs((double) h32[base + d] - h32_raw[base + d]));
+                for (int i = 0; i < kAttnRopeDim / 2; ++i) {
+                    const double ang = (double) ((float) pos[t] * rope.step[i]);
+                    const double cs = std::cos(ang) * rope.mscale, sn = std::sin(ang) * rope.mscale;
+                    const double x0 = h32_raw[base + kAttnNopeDim + 2 * i];
+                    const double x1 = h32_raw[base + kAttnNopeDim + 2 * i + 1];
+                    max_abs = std::max(max_abs, std::fabs((double) h32[base + kAttnNopeDim + 2 * i] - (x0 * cs - x1 * sn)));
+                    max_abs = std::max(max_abs,
+                                       std::fabs((double) h32[base + kAttnNopeDim + 2 * i + 1] - (x0 * sn + x1 * cs)));
+                }
+            }
+        }
+        bool threw = true;
+        for (int bad : {0, -1, kAttnHeads + 1}) {
+            try {
+                q_heads(qhw, 1, dpos.p, rope, q8.p, dq32.p, st, bad);
+                threw = false;
+            } catch (const std::invalid_argument&) {}
+        }
+        std::printf("q_heads n_heads=32 T=%d: slice vs 64 %s; indep %s; CPU RoPE max_abs %.3g; invalid throws %s\n",
+                    TM, slice_same ? "bitwise" : "DIFFER", q32_indep ? "yes" : "NO", max_abs, threw ? "yes" : "NO");
+        v.expect(slice_same, "q_heads n_heads=32 matches first 32 heads of n_heads=64 bitwise");
+        v.expect(q32_indep, "q_heads n_heads=32 independent of call width");
+        v.expect(max_abs < 1e-5, "q_heads n_heads=32 CPU RoPE");
+        v.expect(threw, "q_heads rejects invalid n_heads");
     }
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;
