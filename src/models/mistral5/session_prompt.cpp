@@ -216,8 +216,29 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
-    core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
+    if (m_.tp2()) {
+        TpExpertStore* ex = m_.tp_experts();
+        size_t free_b = 0, total_b = 0;
+        const uint64_t floor_b = ex->free_floor();
+        const auto st = core::gpu_mem_info(&free_b, &total_b);
+        const bool borrow = (st != cudaSuccess || free_b < floor_b + room);
+        if (st != cudaSuccess) (void) cudaGetLastError();
+        if (borrow) {
+            cudaStreamSynchronize(stream_);
+            ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
+        }
+        grid = {};
+        const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
+        if (borrow) {
+            std::string rerr;
+            if (!ex->reclaim(m_.tp_worker(), rerr, true))
+                return {model::Status::Error, "mistral5: " + rerr};
+        }
+        if (!encoded) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
+    core::ExpertTier* tier = m_.tier();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const bool borrow = tier && free_b < tier->free_floor() + room;
@@ -258,7 +279,34 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor reads no picture rows"};
+    if (m_.tp2()) {
+        if (stale_ && pos > 0) return stale();
+        if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
+        if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+        if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
+        std::string err;
+        stale_ = true;
+        if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
+        const int E = g_.n_embd;
+        for (int t0 = 0; t0 < n_rows;) {
+            const int n = std::min(w_.R, n_rows - t0);
+            if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
+            if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * E))
+                return {model::Status::Error, "mistral5: " + err};
+            hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+            t0 += n;
+        }
+        head_rows_ = 0;
+        head_full_ = true;
+        bool s0 = false, s1 = false;
+        m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                                [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!s0 || !s1) return {model::Status::Error, "mistral5: the picture failed"};
+        stale_ = false;
+        return {};
+    }
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
