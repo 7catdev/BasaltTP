@@ -82,6 +82,53 @@ inline BusCfg parse_bus_env() {
     return c;
 }
 
+/// The integer of env `name` clamped to [lo, hi]; `unset` when it is not set or not a number.
+inline int env_int(const char* name, int lo, int hi, int unset) {
+    const char* s = std::getenv(name);
+    if (!s) return unset;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    return end == s ? unset : (int) std::clamp<long>(v, lo, hi);
+}
+
+/// What each card keeps free for the kernels loaded at their first launch: BASALT_TP2_MOD_RESERVE_MIB, else `unset` bytes
+/// (tier_reserve().modules). The start (model_tp2.cpp) and the dry run (memory_plan.cpp) both ask here.
+inline uint64_t module_reserve_bytes(uint64_t unset) {
+    const int mib = env_int("BASALT_TP2_MOD_RESERVE_MIB", 64, 2048, -1);
+    return mib < 0 ? unset : (uint64_t) mib << 20;
+}
+
+/// The promotion policy (read once in DsTpExpertStore::open()).
+struct AdmitCfg {
+    bool by_bytes = false;             ///< BASALT_TP2_BY_BYTES: rank experts by lookups per byte, not by lookups
+    int half_life = kVictimHalfLife;   ///< BASALT_TP2_HALF_LIFE: the rows of a layer after which its lookups halve
+    int margin = kAdmitMargin;         ///< BASALT_TP2_ADMIT_MARGIN: the lookups a candidate must lead by (T > 3 only)
+};
+
+inline AdmitCfg parse_admit_env() {
+    AdmitCfg c;
+    c.by_bytes = env_int("BASALT_TP2_BY_BYTES", 0, 1, 0) == 1;
+    c.half_life = env_int("BASALT_TP2_HALF_LIFE", 32, 4096, kVictimHalfLife);
+    c.margin = env_int("BASALT_TP2_ADMIT_MARGIN", 0, 16, kAdmitMargin);
+    return c;
+}
+
+/// An expert's score is its lookups times its weight, and the margin counts in kScoreOne. By lookups every weight is
+/// kScoreOne, so scores order as the lookups do; by bytes it is kScoreOne * (mean size / own size).
+constexpr uint32_t kScoreOne = 1024;
+
+inline std::vector<uint32_t> score_weights(const std::vector<uint64_t>& len, bool by_bytes) {
+    std::vector<uint32_t> w(len.size(), kScoreOne);
+    if (!by_bytes || len.empty()) return w;
+    long double sum = 0;
+    for (const uint64_t n : len) sum += (long double) n;
+    const long double mean = sum / (long double) len.size();
+    for (size_t i = 0; i < len.size(); ++i)
+        w[i] = (uint32_t) std::clamp(mean * kScoreOne / (long double) std::max<uint64_t>(len[i], 1), 1.0L, 1048576.0L);
+    return w;
+}
+constexpr int64_t score_of(uint16_t looks, uint32_t weight) { return (int64_t) looks * (int64_t) weight; }
+
 /// The free spans of [0, mapped), sorted by offset, neighbours merged.
 class SpanAlloc {
 public:
@@ -414,8 +461,9 @@ inline bool queue_raw_copies_impl(cudaStream_t st, const std::vector<void*>& dst
 
 /// Selects and deals CPU-owned pinned misses across both cards' scratch banks under the global `bus_share` budget.
 inline int select_fetch_plan(int layer, int NE, int T, const int32_t* ids, int n_ids, const uint8_t* owner,
-                             const uint64_t* blob_bytes_arr, const uint16_t* looks, const uint64_t* stamp,
-                             uint64_t pass0, bool has_free_room, float bus_share, float bus_cap, uint32_t& probe_tick,
+                             const uint64_t* blob_bytes_arr, const uint16_t* looks, const uint32_t* weight,
+                             int admit_margin, const uint64_t* stamp, uint64_t pass0, bool has_free_room, float bus_share,
+                             float bus_cap, uint32_t& probe_tick,
                              uint8_t* const bank_slot_ptr[2], const uint64_t bank_bytes[2],
                              std::vector<FetchCand>& cands, std::vector<int32_t>& pos_map,
                              DsTpExpertStore::FetchPlan& out) {
@@ -440,16 +488,17 @@ inline int select_fetch_plan(int layer, int NE, int T, const int32_t* ids, int n
                                                       : core::policy::adaptive_bus_count(np, 0, eff);
     if (np >= 2 && budget >= np && (probe_tick++ & 31u) == 0) budget = np - 1;
     if (budget <= 0) return 0;
-    const int margin = (T <= 3) ? 0 : kAdmitMargin;
-    uint16_t min_looks = std::numeric_limits<uint16_t>::max();
+    const int64_t margin = (T <= 3) ? 0 : (int64_t) admit_margin * kScoreOne;
+    constexpr int64_t kNoVictim = std::numeric_limits<int64_t>::max();
+    int64_t min_score = kNoVictim;
     if (!has_free_room) {
         for (size_t x = base; x < base + (size_t) NE; ++x)
-            if (owner[x] != kDsOwnerCpu && stamp[x] <= pass0 && looks[x] < min_looks) min_looks = looks[x];
+            if (owner[x] != kDsOwnerCpu && stamp[x] <= pass0) min_score = std::min(min_score, score_of(looks[x], weight[x]));
     }
     for (FetchCand& c : cands) {
         const size_t idx = base + (size_t) c.expert;
         c.earns = has_free_room ||
-                  (min_looks != std::numeric_limits<uint16_t>::max() && (int) looks[idx] >= (int) min_looks + margin);
+                  (min_score != kNoVictim && score_of(looks[idx], weight[idx]) >= min_score + margin);
     }
     std::stable_sort(cands.begin(), cands.end(), [](const FetchCand& a, const FetchCand& b) {
         if (a.rows != b.rows) return a.rows > b.rows;

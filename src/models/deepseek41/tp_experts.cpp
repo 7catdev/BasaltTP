@@ -51,12 +51,14 @@ struct DsTpExpertStore::Impl {
     uint64_t epoch = 0;                    // counts changes of owner_
     std::vector<Place> lent[2];            // what a lend took off the card, for the reclaim
     // the policy
+    AdmitCfg admit;
+    std::vector<uint32_t> weight;          // [idx] what one lookup scores
     std::vector<uint16_t> looks;
     std::vector<uint64_t> stamp;
     std::vector<uint8_t> queued;           // [idx] already in `cands`
     std::vector<int32_t> cands;
     std::vector<uint64_t> tokens, fresh;   // [l] rows seen, and those since the last promotions
-    std::vector<int32_t> last_rows;        // [l] batch size T of most recent window (bypasses kAdmitMargin for T <= 3)
+    std::vector<int32_t> last_rows;        // [l] batch size T of most recent window (no admit margin for T <= 3)
     uint64_t tick = 0, pass0 = 0;          // stamps after pass0: used since the last promotions
     std::vector<int32_t> uniq;
     // async promotion streams, events, and inflight tracking (owner_ stays kDsOwnerCpu until done_ev signals)
@@ -116,6 +118,7 @@ struct DsTpExpertStore::Impl {
         for (size_t l = 0; l < pins.size() && l < ram.size(); ++l) core::unpin_ram(ram[l].data(), pins[l]);
     }
 
+    int64_t score(size_t idx) const { return score_of(looks[idx], weight[idx]); }
     size_t at(int l, int e) const { return (size_t) l * (size_t) NE + (size_t) e; }
     bool inside(int l, int e) const { return l >= 0 && l < NL && e >= 0 && e < NE && !owner_.empty(); }
     const uint8_t* host(size_t idx) const {
@@ -414,7 +417,7 @@ struct DsTpExpertStore::Impl {
     }
 
     /// Claims a span for candidate `idx`: free room on the card its layer has more left on, else the coldest expert of the
-    /// layer on either card not used since the last promotions (bypassing kAdmitMargin for T <= 3).
+    /// layer on either card not used since the last promotions (without the admit margin for T <= 3).
     bool claim(size_t idx, const size_t room[2], Place& out) {
         const size_t l = idx / (size_t) NE;
         const uint64_t len = len_[idx];
@@ -428,17 +431,17 @@ struct DsTpExpertStore::Impl {
             const uint64_t off = arena[r].spans.alloc(len, arena[r].limit());
             if (off != kNone) return out = {(int32_t) idx, r, off}, true;
         }
-        const int margin = (last_rows[l] <= 3) ? 0 : kAdmitMargin;
+        const int64_t bar = score(idx) - (last_rows[l] <= 3 ? 0 : (int64_t) admit.margin * kScoreOne);
         size_t victim = kNone;
+        int64_t least = 0;   // the victim's score
         for (size_t x = l * (size_t) NE; x < (l + 1) * (size_t) NE; ++x) {
             const int r = owner_[x];
-            if (r == kDsOwnerCpu || room[r] == 0 || stamp[x] > pass0 || (int) looks[idx] < (int) looks[x] + margin)
-                continue;
-            if (victim != kNone && !core::policy::yields_before(looks[x], stamp[x], looks[victim], stamp[victim]))
-                continue;
+            if (r == kDsOwnerCpu || room[r] == 0 || stamp[x] > pass0) continue;
+            const int64_t sx = score(x);
+            if (sx > bar || (victim != kNone && (sx != least ? sx > least : stamp[x] >= stamp[victim]))) continue;
             if (!within(r, l, len, len_[x], 1) || arena[r].spans.merged_span(off_[x], len_[x], arena[r].limit()) < len)
                 continue;
-            victim = x;
+            victim = x, least = sx;
         }
         if (victim == kNone) return false;
         const int r = owner_[victim];
@@ -469,7 +472,7 @@ struct DsTpExpertStore::Impl {
         std::fill(fresh.begin(), fresh.end(), 0);
         const size_t most = (size_t) std::min<uint64_t>((uint64_t) kClaimsPerRow * std::max<uint64_t>(rows, 1), kPromoteCap);
         std::stable_sort(todo.begin(), todo.end(),
-                         [&](int32_t a, int32_t b) { return looks[(size_t) a] > looks[(size_t) b]; });
+                         [&](int32_t a, int32_t b) { return score((size_t) a) > score((size_t) b); });
         std::vector<Place> go[2];
         const bool any_busy = copy_busy[0] || copy_busy[1];
         for (size_t ti = 0; ti < todo.size(); ++ti) {
@@ -590,6 +593,11 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
     const size_t n = (size_t) p.NL * (size_t) p.NE;
     p.len_.resize(n);
     for (size_t i = 0; i < n; ++i) p.len_[i] = align256(p.blob(i));
+    p.admit = parse_admit_env();
+    p.weight = score_weights(p.len_, p.admit.by_bytes);
+    if (const AdmitCfg& a = p.admit; a.by_bytes || a.half_life != kVictimHalfLife || a.margin != kAdmitMargin)
+        log::info(kTag, "tensor-mode experts: policy override: by_bytes %d, half-life %d rows, admit margin %d (T > 3)",
+                  (int) a.by_bytes, a.half_life, a.margin);
     if (!p.load_rank(err) || !p.load_formats(err) || !p.open_ram(reads, err) ||
         !p.open_bus_banks(worker, err) || !p.open_arenas(worker, err))
         return false;
@@ -695,7 +703,7 @@ void DsTpExpertStore::record_picks(int layer, const int32_t* ids, int n_ids) {
     const int k = p.cfg.top_k;
     const uint64_t rows = (uint64_t) ((n_ids + k - 1) / k);
     p.last_rows[(size_t) layer] = (int32_t) rows;
-    if (core::policy::crosses(p.tokens[(size_t) layer], rows, kVictimHalfLife))
+    if (core::policy::crosses(p.tokens[(size_t) layer], rows, (uint64_t) p.admit.half_life))
         for (size_t i = base; i < base + (size_t) p.NE; ++i) p.looks[i] >>= 1;
     p.tokens[(size_t) layer] += rows;
     p.fresh[(size_t) layer] += rows;
@@ -752,8 +760,8 @@ int DsTpExpertStore::plan_fetch(int layer, const int32_t* ids, int T, FetchPlan&
             has_free_room = true;
     uint8_t* slot_ptr[2] = {p.bank[0][out.bank_slot], p.bank[1][out.bank_slot]};
     return select_fetch_plan(layer, p.NE, T, ids, T * p.cfg.top_k, p.owner_.data(), p.len_.data(), p.looks.data(),
-                             p.stamp.data(), p.pass0, has_free_room, p.bus_share, p.bus_cap, p.bus_probe_tick,
-                             slot_ptr, p.bank_bytes, p.fetch_cands, p.fetch_pos, out);
+                             p.weight.data(), p.admit.margin, p.stamp.data(), p.pass0, has_free_room, p.bus_share,
+                             p.bus_cap, p.bus_probe_tick, slot_ptr, p.bank_bytes, p.fetch_cands, p.fetch_pos, out);
 }
 
 bool DsTpExpertStore::issue_fetch(int rank, const FetchPlan& fp, int bank_slot, std::string& err) {
