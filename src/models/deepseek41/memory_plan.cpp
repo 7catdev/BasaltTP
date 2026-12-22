@@ -12,6 +12,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/tp_experts_bus.hpp"
 
 #include <algorithm>
 
@@ -55,7 +56,8 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
     for (int il = 0; il < g.n_layers; ++il)
         if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     const core::KvFloorShape kv = m.kv_floor_shape(0);
-    const uint64_t indexer = ctxp::workspace_bytes(want), modules = m.tier_reserve(0).modules;
+    const uint64_t indexer = ctxp::workspace_bytes(want);
+    const uint64_t modules = ds_tp_detail::module_reserve_bytes(m.tier_reserve(0).modules);
 
     uint64_t ram = 0, slot = 0;
     for (const ExpertLayer& e : m.pack_.experts) {

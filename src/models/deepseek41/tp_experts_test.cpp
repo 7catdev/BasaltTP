@@ -461,15 +461,9 @@ struct Rig {
 
     explicit Rig(int seg0 = 2, int seg1 = 1, bool bus = false, int bus_mib = 48) {
         g = Fake{};
-        if (bus) {
-            setenv("BASALT_TP2_BUS", "1", 1);
-            setenv("BASALT_TP2_BUS_CAP", "0.35", 1);
-            setenv("BASALT_TP2_BUS_MIB", std::to_string(bus_mib).c_str(), 1);
-        } else {
-            setenv("BASALT_TP2_BUS", "0", 1);
-            unsetenv("BASALT_TP2_BUS_CAP");
-            unsetenv("BASALT_TP2_BUS_MIB");
-        }
+        setenv("BASALT_TP2_BUS", bus ? "1" : "0", 1);
+        setenv("BASALT_TP2_BUS_CAP", "0.35", 1);
+        setenv("BASALT_TP2_BUS_MIB", std::to_string(bus_mib).c_str(), 1);
         CHECK(worker.start_thread(1, err));
         uint64_t section = 0;
         cfg.n_layers = NL, cfg.n_expert = NE, cfg.top_k = K, cfg.n_embd = W, cfg.n_ff_exp = FF;
@@ -626,15 +620,10 @@ void test_open() {
         CHECK(!t.open(plan) && plan.items().empty() && t.err.find("RAM") != std::string::npos);
         basalt::platform::set_ram_reserve(was);
     }
-    {   // without the pack there are no SwiGLU limits, and no start
+    for (const bool no_pack : {true, false}) {   // without the pack there are no SwiGLU limits; a card without room for its arena
         Rig t;
-        t.cfg.path = "other";
-        core::LoadPlan plan;
-        CHECK(!t.open(plan));
-    }
-    {   // a card without room for its arena
-        Rig t;
-        g.maps_left = 1;
+        if (no_pack) t.cfg.path = "other";
+        else g.maps_left = 1;
         core::LoadPlan plan;
         CHECK(!t.open(plan));
     }
@@ -906,22 +895,15 @@ void test_bus() {
             CHECK(((p0[i] != z) + (p1[i] != z)) == (active ? 1 : 0));   // zero double-counting, zero dropped
         }
         g.ops.clear();
-        t.worker.run_pair(
-            [&] {
-                const core::OnDevice on(0);
-                build_fetch_lookup(fp, 0, NE, lkf[0]);
-                CHECK(t.s->issue_fetch(0, fp, fp.bank_slot, t.err) && t.s->await_fetch(0, fp.bank_slot, t.st[0], t.err) &&
-                      t.s->release_fetch(0, fp.bank_slot, t.st[0], t.err));
-                CHECK(std::memcmp(lkf[0].dev_ptr[(size_t) fp.items[0][0].expert],
-                                  t.s->host_blob(l, fp.items[0][0].expert), (size_t) fp.items[0][0].bytes) == 0);
-            },
-            [&] {
-                build_fetch_lookup(fp, 1, NE, lkf[1]);
-                CHECK(t.s->issue_fetch(1, fp, fp.bank_slot, t.err) && t.s->await_fetch(1, fp.bank_slot, t.st[1], t.err) &&
-                      t.s->release_fetch(1, fp.bank_slot, t.st[1], t.err));
-                CHECK(std::memcmp(lkf[1].dev_ptr[(size_t) fp.items[1][0].expert],
-                                  t.s->host_blob(l, fp.items[1][0].expert), (size_t) fp.items[1][0].bytes) == 0);
-            });
+        const auto fetch = [&](int r) {
+            const core::OnDevice on(r);
+            build_fetch_lookup(fp, r, NE, lkf[r]);
+            CHECK(t.s->issue_fetch(r, fp, fp.bank_slot, t.err) && t.s->await_fetch(r, fp.bank_slot, t.st[r], t.err) &&
+                  t.s->release_fetch(r, fp.bank_slot, t.st[r], t.err));
+            const auto& it = fp.items[r][0];
+            CHECK(std::memcmp(lkf[r].dev_ptr[(size_t) it.expert], t.s->host_blob(l, it.expert), (size_t) it.bytes) == 0);
+        };
+        t.worker.run_pair([&] { fetch(0); }, [&] { fetch(1); });
         g.events_ready = false;
         CHECK(t.s->query_fetch_busy(0, fp.bank_slot) == 1);
         t.s->update_bus_share(true);
@@ -932,19 +914,39 @@ void test_bus() {
         t.s->log_tier_final();
         t.settle();
     }
-    {   // BASALT_TP2_BUS_CAP=0.0 disables bus allocation & fetches
+    for (const bool frozen : {false, true}) {   // BASALT_TP2_BUS_CAP=0.0 and frozen mode each disable the bus
         Rig t(2, 1, /*bus=*/true, 48);
-        setenv("BASALT_TP2_BUS_CAP", "0.0", 1);
-        CHECK(t.start());
-        CHECK(!t.s->bus_enabled() && g.dev_allocs.empty());
-        unsetenv("BASALT_TP2_BUS_CAP");
+        if (!frozen) setenv("BASALT_TP2_BUS_CAP", "0.0", 1);
+        t.cfg.diag_tier_frozen = frozen;
+        CHECK(t.start() && !t.s->bus_enabled() && g.dev_allocs.empty());
     }
-    {   // frozen mode disables bus even when BASALT_TP2_BUS=1
-        Rig t(2, 1, /*bus=*/true, 48);
-        t.cfg.diag_tier_frozen = true;
+}
+
+// One small expert with 2 lookups and one of about twice its bytes with 3: by lookups the small one gives way, by bytes the big.
+void test_by_bytes() {
+    setenv("BASALT_TP2_HALF_LIFE", "9999", 1);   // clamped to 4096: no lookup below decays
+    for (const bool on : {false, true}) {
+        setenv("BASALT_TP2_BY_BYTES", on ? "1" : "0", 1);
+        Rig t;
         CHECK(t.start());
-        CHECK(!t.s->bus_enabled() && g.dev_allocs.empty());
+        const auto look = [&](int e, int n) { for (const int32_t id[K] = {e, -1, -1, -1, -1, -1}; n-- > 0;) t.s->record_picks(2, id, K); };
+        const auto kind = [&](int k, bool cpu) { int e = k; while (e < NE && (t.s->owner(2, e) == kDsOwnerCpu) != cpu) e += 16; return e; };
+        for (int e = 0; e < NE; ++e) look(e, 1);
+        while (t.promote() > 0) t.settle();   // no free room is left
+        t.s->reset_usage();
+        const int small = kind(0, false), big = kind(15, false), cand = kind(0, true);   // kind 0: 1.5 bits, 15: 3 bits
+        for (int e = 0; e < NE; ++e) if (t.s->owner(2, e) != kDsOwnerCpu) look(e, e == small ? 2 : e == big ? 3 : 7);
+        look(cand, 1);
+        CHECK(std::max({small, big, cand}) < NE && t.promote() == 0);   // every resident was just used
+        look(cand, 7);
+        CHECK(t.promote() == 1 && t.s->owner(2, on ? big : small) == kDsOwnerCpu && t.s->owner(2, on ? small : big) != kDsOwnerCpu);
+        t.settle(), t.check();
     }
+    unsetenv("BASALT_TP2_BY_BYTES"), unsetenv("BASALT_TP2_HALF_LIFE");
+    CHECK(module_reserve_bytes(7) == 7 && parse_admit_env().half_life == 256 && parse_admit_env().margin == 2);
+    const auto reserve = [](const char* mib) { return setenv("BASALT_TP2_MOD_RESERVE_MIB", mib, 1), module_reserve_bytes(7) / kMiB; };
+    CHECK(reserve("10") == 64 && reserve("384") == 384 && reserve("9999") == 2048);
+    unsetenv("BASALT_TP2_MOD_RESERVE_MIB");
 }
 
 // The drops of a decode window: experts 8 and 9 are on no card, 2 rows of 3 picks.
@@ -986,7 +988,7 @@ int main() {
     const std::pair<const char*, void (*)()> tests[] = {{"spans", test_spans},     {"seed", test_seed},     {"open", test_open},
                                                         {"promote", test_promote}, {"frozen", test_frozen}, {"lend", test_lend},
                                                         {"bus", test_bus},         {"cpu rows", test_cpu},
-                                                        {"skips", test_skips}};
+                                                        {"skips", test_skips},     {"by bytes", test_by_bytes}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;
         fn();

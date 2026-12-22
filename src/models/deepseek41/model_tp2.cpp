@@ -18,6 +18,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/tp_experts.hpp"
+#include "models/deepseek41/tp_experts_bus.hpp"
 
 #include <cuda_runtime.h>
 
@@ -585,7 +586,11 @@ bool DsModel::open_tp2_experts(core::LoadPlan& reads, std::string& err) {
     c.diag_tier_frozen = tiers_.diag_tier_frozen;
     // what is still to come on each card: the rest of a whole context's caches, the indexer workspace a session has not made
     // yet, and the kernels loaded at their first launch
-    const uint64_t modules = tier_reserve(0).modules, caches = kv.plan.conv(context());
+    const uint64_t mod_room = tier_reserve(0).modules, modules = ds_tp_detail::module_reserve_bytes(mod_room);
+    const uint64_t caches = kv.plan.conv(context());
+    if (std::getenv("BASALT_TP2_MOD_RESERVE_MIB"))
+        log::info("basalt deepseek41", "tensor-mode experts: module reserve %llu MiB a card from BASALT_TP2_MOD_RESERVE_MIB (default %llu MiB)",
+                  (unsigned long long) (modules >> 20), (unsigned long long) (mod_room >> 20));
     const uint64_t shard_vh = tp_vhead_shard_bytes(pack_, tp_shard_);
     uint64_t need[kTpRanks] = {};
     for (int r = 0; r < kTpRanks; ++r) {
