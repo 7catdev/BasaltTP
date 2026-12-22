@@ -13,7 +13,6 @@
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
-#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -80,36 +79,12 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
     return bytes;
 }
 
-// The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
-constexpr int kMxfp4 = 39;
-
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
     return widen ? t.bytes * 2 : t.bytes;
-}
-
-bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
-    bytes = 0;
-    if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
-    const std::string ranking = dspark_ranking_path(profile_dir);
-    uint64_t rbytes = 0;
-    const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
-    try {
-        GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
-        for (const TensorInfo& t : g.tensors()) {
-            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
-            if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
-                b = b / t.shape.back() * (uint64_t) keep;
-            bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
-        }
-    } catch (const std::exception& e) {
-        err = std::string("the drafter's section: ") + e.what();
-        return false;
-    }
-    return true;
 }
 
 DsModel::~DsModel() {

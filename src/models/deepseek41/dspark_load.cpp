@@ -32,7 +32,131 @@ std::string gguf_problem(const GgufFile& g) {
     return {};
 }
 
+// The opt-in EXL3 mul1 routed experts of the drafter (BASALT_DSPARK_EXL3=<path>, BASALT_DSPARK_EXL3_KEEP=<N> of each stage).
+struct Exl3SidecarEntry {
+    uint64_t off, bytes;
+    uint32_t up_off, down_off, vec_off;
+    uint16_t gu_k2, d_k2;
+};
+struct Exl3Sidecar {
+    uint64_t data_off = 0;
+    std::vector<Exl3SidecarEntry> entries;   // [stage][expert]
+};
+
+/// The sidecar's checked table; BASALT_DSPARK_EXL3_KEEP replaces `keep_asked`.
+bool read_exl3_sidecar(const char* path, Exl3Sidecar& out, int& keep_asked, std::string& err) {
+    if (const char* kp_env = std::getenv("BASALT_DSPARK_EXL3_KEEP"); kp_env && kp_env[0]) {
+        const int raw = std::atoi(kp_env);
+        if (raw <= 0 || raw > kExperts || raw % 32 != 0) {
+            err = "dspark: BASALT_DSPARK_EXL3_KEEP must be 32, 64, 96, or 128";
+            return false;
+        }
+        keep_asked = raw;
+    }
+    std::error_code ec;
+    const uint64_t fsz = (uint64_t) std::filesystem::file_size(path, ec);
+    if (ec) {
+        err = std::string("dspark: cannot stat BASALT_DSPARK_EXL3: ") + path;
+        return false;
+    }
+    FILE* ef = std::fopen(path, "rb");
+    if (!ef) {
+        err = std::string("dspark: cannot open BASALT_DSPARK_EXL3: ") + path;
+        return false;
+    }
+    struct { char magic[8]; uint32_t ver, ns, ne, nemb, nff, doff; } hdr{};
+    const uint64_t table_end = sizeof(hdr) + (uint64_t) kStages * kExperts * sizeof(Exl3SidecarEntry);
+    const bool hok = std::fread(&hdr, sizeof(hdr), 1, ef) == 1 &&
+                     std::memcmp(hdr.magic, "DSPXEXL3", 8) == 0 && hdr.ver == 1 &&
+                     hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF &&
+                     hdr.doff >= table_end && hdr.doff <= fsz;
+    if (!hok) {
+        std::fclose(ef);
+        err = "dspark: invalid BASALT_DSPARK_EXL3 header";
+        return false;
+    }
+    out.data_off = hdr.doff;
+    out.entries.resize((size_t) kStages * kExperts);
+    const bool tok = std::fread(out.entries.data(), sizeof(Exl3SidecarEntry), out.entries.size(), ef) == out.entries.size();
+    std::fclose(ef);
+    if (!tok) {
+        err = "dspark: truncated BASALT_DSPARK_EXL3 table";
+        return false;
+    }
+    const uint64_t payload_sz = fsz - out.data_off;
+    const uint64_t tiles = (uint64_t) (kN / 16) * (uint64_t) (kFF / 16);
+    const uint64_t vec_bytes = 6ull * (uint64_t) (kN + kFF);
+    for (size_t i = 0; i < out.entries.size(); ++i) {
+        const Exl3SidecarEntry& en = out.entries[i];
+        const bool k2_ok = en.gu_k2 >= 2 && en.gu_k2 <= 5 && en.d_k2 >= 2 && en.d_k2 <= 5;
+        const uint64_t gu_b = k2_ok ? tiles * 16ull * en.gu_k2 : 0;
+        const uint64_t d_b = k2_ok ? tiles * 16ull * en.d_k2 : 0;
+        const bool layout_ok = k2_ok && (en.off & 255ull) == 0 && en.up_off == gu_b &&
+                               en.down_off == 2ull * gu_b && en.vec_off == 2ull * gu_b + d_b &&
+                               en.bytes == en.vec_off + vec_bytes &&
+                               en.off <= payload_sz && en.bytes <= payload_sz - en.off;
+        if (!layout_ok) {
+            err = "dspark: invalid BASALT_DSPARK_EXL3 entry " + std::to_string(i);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The experts each stage keeps: the ranking's `asked` most routed; every one, and `why`, without a ranking that reads.
+std::vector<std::vector<int>> ranked_experts(const std::string& ranking, int asked, int& keep, std::string& why) {
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    int64_t slots = 0;
+    uint64_t bytes = 0;
+    if (asked > 0 && asked < kExperts) {
+        if (ranking.empty() || !platform::file_size(ranking, bytes) || bytes == 0) why = "no ranking at " + ranking;
+        else core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots, why);
+    }
+    keep = why.empty() && asked > 0 && asked < kExperts ? asked : kExperts;
+    return dspark_kept_experts(ranked, kStages, kExperts, keep);
+}
+
+/// The device bytes of a stage's sidecar experts `kept`: their blobs on 256-byte starts, and a pointer and a descriptor each.
+uint64_t exl3_stage_bytes(const Exl3Sidecar& sc, int stage, const std::vector<int>& kept) {
+    uint64_t blobs = 0;
+    for (const int e : kept) blobs = ((blobs + 255) & ~255ull) + sc.entries[(size_t) stage * kExperts + (size_t) e].bytes;
+    return blobs + kept.size() * (sizeof(unsigned long long) + sizeof(kernels::Exl3ExpertDesc));
+}
+
 }  // namespace
+
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
+    bytes = 0;
+    if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
+    const char* exl3_path = std::getenv("BASALT_DSPARK_EXL3");
+    const bool exl3 = exl3_path != nullptr && exl3_path[0] != '\0';   // the sidecar's experts in place of the section's
+    if (exl3) {
+        Exl3Sidecar sc;
+        int asked = draft_experts, n = 0;
+        std::string why;
+        if (!read_exl3_sidecar(exl3_path, sc, asked, err)) return false;
+        const std::vector<std::vector<int>> kept = ranked_experts(dspark_ranking_path(profile_dir), asked, n, why);
+        for (int l = 0; l < kStages; ++l) bytes += exl3_stage_bytes(sc, l, kept[(size_t) l]);
+    }
+    const std::string ranking = dspark_ranking_path(profile_dir);
+    uint64_t rbytes = 0;
+    const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
+    try {
+        GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
+        for (const TensorInfo& t : g.tensors()) {
+            const bool routed = t.name.find("_exps.") != std::string::npos;
+            if (exl3 && routed) continue;
+            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
+            if (keep > 0 && routed && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
+                b = b / t.shape.back() * (uint64_t) keep;
+            bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("the drafter's section: ") + e.what();
+        return false;
+    }
+    return true;
+}
 
 uint64_t dspark_feature_bytes(const Pack& pack) {
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return 0;
@@ -121,17 +245,11 @@ bool DsparkDrafter::Impl::load(const core::FileRange& section, const std::string
 
 // The experts each stage keeps: the ranking's most routed, every one without a ranking that reads.
 std::vector<std::vector<int>> DsparkDrafter::Impl::kept_experts(const std::string& ranking, int asked) {
-    std::vector<std::pair<int32_t, int32_t>> ranked;
-    int64_t slots = 0;
-    uint64_t bytes = 0;
     std::string why;
-    if (asked > 0 && asked < kExperts) {
-        if (ranking.empty() || !platform::file_size(ranking, bytes) || bytes == 0) why = "no ranking at " + ranking;
-        else core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots, why);
-    }
-    const int keep = why.empty() && asked > 0 && asked < kExperts ? asked : kExperts;
+    int keep = 0;
+    std::vector<std::vector<int>> kept = ranked_experts(ranking, asked, keep, why);
     kept_note = std::to_string(keep) + " of " + std::to_string(kExperts) + " experts per stage" + (why.empty() ? "" : " (" + why + ")");
-    return dspark_kept_experts(ranked, kStages, kExperts, keep);
+    return kept;
 }
 
 bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err) {
@@ -198,72 +316,12 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     };
     // Optional opt-in EXL3 mul1 routed-expert sidecar (BASALT_DSPARK_EXL3=<path>, optional BASALT_DSPARK_EXL3_KEEP=<N>)
     // generated from Mia's 1.50 bpw adaptive mtp-adaptive{0,1,2}.safetensors (keeps MXFP8 dense/BF16 native/bf16_vhead).
-    struct Exl3SidecarEntry {
-        uint64_t off, bytes;
-        uint32_t up_off, down_off, vec_off;
-        uint16_t gu_k2, d_k2;
-    };
     const char* exl3_path = std::getenv("BASALT_DSPARK_EXL3");
     use_exl3 = exl3_path != nullptr && exl3_path[0] != '\0';
     int exl3_file = -1;
-    uint64_t exl3_data_off = 0;
-    std::vector<Exl3SidecarEntry> exl3_entries;
+    Exl3Sidecar exl3;
     if (use_exl3) {
-        if (const char* kp_env = std::getenv("BASALT_DSPARK_EXL3_KEEP"); kp_env && kp_env[0]) {
-            const int raw = std::atoi(kp_env);
-            if (raw <= 0 || raw > kExperts || raw % 32 != 0) {
-                err = "dspark: BASALT_DSPARK_EXL3_KEEP must be 32, 64, 96, or 128";
-                return false;
-            }
-            keep_asked = raw;
-        }
-        std::error_code ec;
-        const uint64_t fsz = (uint64_t) std::filesystem::file_size(exl3_path, ec);
-        if (ec) {
-            err = std::string("dspark: cannot stat BASALT_DSPARK_EXL3: ") + exl3_path;
-            return false;
-        }
-        FILE* ef = std::fopen(exl3_path, "rb");
-        if (!ef) {
-            err = std::string("dspark: cannot open BASALT_DSPARK_EXL3: ") + exl3_path;
-            return false;
-        }
-        struct { char magic[8]; uint32_t ver, ns, ne, nemb, nff, doff; } hdr{};
-        const uint64_t table_end = sizeof(hdr) + (uint64_t) kStages * kExperts * sizeof(Exl3SidecarEntry);
-        const bool hok = std::fread(&hdr, sizeof(hdr), 1, ef) == 1 &&
-                         std::memcmp(hdr.magic, "DSPXEXL3", 8) == 0 && hdr.ver == 1 &&
-                         hdr.ns == kStages && hdr.ne == kExperts && hdr.nemb == kN && hdr.nff == kFF &&
-                         hdr.doff >= table_end && hdr.doff <= fsz;
-        if (!hok) {
-            std::fclose(ef);
-            err = "dspark: invalid BASALT_DSPARK_EXL3 header";
-            return false;
-        }
-        exl3_data_off = hdr.doff;
-        exl3_entries.resize((size_t) kStages * kExperts);
-        const bool tok = std::fread(exl3_entries.data(), sizeof(Exl3SidecarEntry), exl3_entries.size(), ef) == exl3_entries.size();
-        std::fclose(ef);
-        if (!tok) {
-            err = "dspark: truncated BASALT_DSPARK_EXL3 table";
-            return false;
-        }
-        const uint64_t payload_sz = fsz - exl3_data_off;
-        const uint64_t tiles = (uint64_t) (kN / 16) * (uint64_t) (kFF / 16);
-        const uint64_t vec_bytes = 6ull * (uint64_t) (kN + kFF);
-        for (size_t i = 0; i < exl3_entries.size(); ++i) {
-            const Exl3SidecarEntry& en = exl3_entries[i];
-            const bool k2_ok = en.gu_k2 >= 2 && en.gu_k2 <= 5 && en.d_k2 >= 2 && en.d_k2 <= 5;
-            const uint64_t gu_b = k2_ok ? tiles * 16ull * en.gu_k2 : 0;
-            const uint64_t d_b = k2_ok ? tiles * 16ull * en.d_k2 : 0;
-            const bool layout_ok = k2_ok && (en.off & 255ull) == 0 && en.up_off == gu_b &&
-                                   en.down_off == 2ull * gu_b && en.vec_off == 2ull * gu_b + d_b &&
-                                   en.bytes == en.vec_off + vec_bytes &&
-                                   en.off <= payload_sz && en.bytes <= payload_sz - en.off;
-            if (!layout_ok) {
-                err = "dspark: invalid BASALT_DSPARK_EXL3 entry " + std::to_string(i);
-                return false;
-            }
-        }
+        if (!read_exl3_sidecar(exl3_path, exl3, keep_asked, err)) return false;
         exl3_file = reads->file(exl3_path);
         if (exl3_file < 0) {
             err = std::string("dspark: failed to register BASALT_DSPARK_EXL3 reader: ") + exl3_path;
@@ -310,7 +368,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             std::vector<uint64_t> rel(kp.size());
             std::vector<kernels::Exl3ExpertDesc> hdesc(kp.size());
             for (size_t i = 0; i < kp.size(); ++i) {
-                const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                const Exl3SidecarEntry& en = exl3.entries[(size_t) l * kExperts + (size_t) kp[i]];
                 tot_b = (tot_b + 255ull) & ~255ull;
                 rel[i] = tot_b;
                 tot_b += en.bytes;
@@ -326,11 +384,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             if (ok) {
                 std::vector<unsigned long long> hptrs(kp.size());
                 for (size_t i = 0; i < kp.size(); ++i) {
-                    const Exl3SidecarEntry& en = exl3_entries[(size_t) l * kExperts + (size_t) kp[i]];
+                    const Exl3SidecarEntry& en = exl3.entries[(size_t) l * kExperts + (size_t) kp[i]];
                     hptrs[i] = (unsigned long long) ((uint8_t*) arena + rel[i]);
                     core::LoadItem it;
                     it.file = exl3_file;
-                    it.off = exl3_data_off + en.off;
+                    it.off = exl3.data_off + en.off;
                     it.bytes = en.bytes;
                     it.dev = (uint8_t*) arena + rel[i];
                     it.device = dev;

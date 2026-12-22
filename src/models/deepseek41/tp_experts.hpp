@@ -155,12 +155,35 @@ public:
     /// Computes rows for `ids[0..T*top_k)` (skipping local/peer hits and -1) into `h_rows[T*top_k][n_embd]`.
     bool run_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows, std::string& err);
 
+    /// run_cpu_misses in two halves, on one thread: start hands the first batch to the pool's workers and returns; finish joins
+    /// them and, with `rest`, runs the pairs that batch could not hold. `h_x`, `h_ids` and `h_rows` stay untouched and no owner
+    /// changes in between. A start that returned false needs no finish, and a finish without a start does nothing.
+    bool start_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows, std::string& err);
+    void finish_cpu_misses(bool rest);
+
     /// Per-layer counts & bytes summary for startup/shutdown logging.
     void log_summary(const char* area) const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+/// A layer's CPU misses, started; joined on every way out, so nothing writes the rows or holds the pool after it.
+struct DsTpCpuShare {
+    DsTpExpertStore* store = nullptr;
+    DsTpCpuShare() = default;
+    DsTpCpuShare(const DsTpCpuShare&) = delete;
+    DsTpCpuShare& operator=(const DsTpCpuShare&) = delete;
+    ~DsTpCpuShare() { if (store) store->finish_cpu_misses(false); }
+    bool start(DsTpExpertStore* s, int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows, std::string& err) {
+        store = s;   // before the start: an exception inside it joins too
+        return s->start_cpu_misses(layer, h_x, h_ids, T, h_rows, err);
+    }
+    void finish() {
+        if (store) store->finish_cpu_misses(true);
+        store = nullptr;
+    }
 };
 
 }  // namespace basalt::models::deepseek41

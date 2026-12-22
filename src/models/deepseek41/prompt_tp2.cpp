@@ -534,8 +534,8 @@ private:
             const float *ha_fn = wf(r, il, "hc_attn_fn.weight"), *ha_sc = wf(r, il, "hc_attn_scale.weight"),
                         *ha_bs = wf(r, il, "hc_attn_base.weight"), *anorm = wf(r, il, "attn_norm.weight"),
                         *hf_fn = wf(r, il, "hc_ffn_fn.weight"), *hf_sc = wf(r, il, "hc_ffn_scale.weight"),
-                        *hf_bs = wf(r, il, "hc_ffn_base.weight"), *fnorm = wf(r, il, "ffn_norm.weight"),
-                        *r_w = wf(r, il, "ffn_gate_inp.weight");
+                        *hf_bs = wf(r, il, "hc_ffn_base.weight"), *fnorm = wf(r, il, "ffn_norm.weight");
+            const DevTensor* r_w = m_.tp_tensor(r, il, "ffn_gate_inp.weight");
             if (!ha_fn || !ha_sc || !ha_bs || !anorm || !hf_fn || !hf_sc || !hf_bs || !fnorm || !r_w)
                 return fail("deepseek41/tp2: missing layer " + std::to_string(il) + " norm/mHC/router weights");
 
@@ -556,7 +556,7 @@ private:
 
             hc_mixes(rb.x2, hf_fn, hf_sc, hf_bs, S, hca, rb.hc_ws, coef_f, st);
             hc_pre_rms_norm(rb.x2, rb.coef_a, kHcCoef, fnorm, S, (int) n, g_.rms_eps, rb.cur, rb.normed, st);
-            router(rb.normed, r_w, wf(r, il, "exp_probs_b.bias"), S, ra, rb.rlogits, rb.ids, rb.rw, st);
+            route_rows(*r_w, rb.normed, wf(r, il, "exp_probs_b.bias"), S, ra, rb.rlogits, rb.ids, rb.rw, st);
             if (!run_ffn(r, il, S, coord, st, err)) return fail(err);
             kernels::tp_allreduce_f32(rb.ffn_partial, rb.ffn_sum, S * (int) n, m_.tp_dec(r), st);
             { kernels::PdlScope p(false); hc_post(rb.ffn_sum, rb.x2, coef_f, kHcCoef, S, (int) n, rb.x, st); }

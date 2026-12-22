@@ -15,6 +15,7 @@
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/tp_experts.hpp"
@@ -50,6 +51,21 @@ std::string layer_suffix(const std::string& name) {
     return name.substr(name.find('.', 4) + 1);
 }
 
+/// Whether the `bytes` of F32 values at `off` are all exact BF16 values. False with `read` false when the file cannot be read.
+bool f32_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& read) {
+    std::vector<uint32_t> buf(1u << 18);
+    read = true;
+    for (uint64_t at = 0; at < bytes;) {
+        const uint64_t n = std::min<uint64_t>(bytes - at, buf.size() * 4);
+        if (!platform::pread_all(fd, buf.data(), n, off + at)) return read = false;
+        uint32_t any = 0;
+        for (uint64_t i = 0; i < n / 4; ++i) any |= buf[(size_t) i];
+        if (any & 0xffffu) return false;
+        at += n;
+    }
+    return bytes > 0 && bytes % 4 == 0;
+}
+
 int shexp_ff(const Geometry& g) { return g.n_ff_exp * std::max(g.n_shared, 1); }
 
 // A tensor whose halves the loader takes apart on the host: rows of `row_bytes`, each row's two halves to the two cards.
@@ -74,6 +90,35 @@ std::string tp_refusal(const model::LoadRequest& req) {
     return {};
 }
 
+std::set<std::string> tp_bf16_gates(const Pack& pack) {
+    std::set<std::string> out;
+    const char* v = std::getenv("BASALT_TP2_ROUTER_BF16");
+    if (v && std::strcmp(v, "0") == 0) return out;
+    int fd = -1;
+    for (const auto& [name, t] : pack.tensors) {
+        if (layer_suffix(name) != "ffn_gate_inp.weight") continue;
+        if (t.type == kTypeF32) {
+            if (fd < 0) fd = platform::open_fd_utf8(pack.gguf_path);
+            bool read = false;
+            if (fd < 0 || !f32_is_bf16(fd, t.offset, t.bytes, read)) {
+                log::warn("basalt deepseek41", "tp2: %s stays F32: %s", name.c_str(),
+                          read ? "its values are not exact in BF16" : "its values cannot be read to check them");
+                continue;
+            }
+        } else if (t.type != kTypeBF16) {
+            continue;
+        }
+        out.insert(name);
+    }
+    if (fd >= 0) platform::close_fd(fd);
+    return out;
+}
+
+bool DsModel::series_at_max_window() const {
+    const char* v = std::getenv("BASALT_DS41_SERIES");
+    return !(v && std::strcmp(v, "0") == 0);
+}
+
 bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::string& err) {
     const Geometry& g = pack.geo;
     info = DsTpShardInfo{};
@@ -81,7 +126,7 @@ bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::strin
     // a half also has to be whole q8_1 blocks (32 values), the activations of every product, whatever the weights' type
     bool shexp = nf > 0 && nf % 64 == 0;
     for (int l = 0; l < g.n_layers; ++l) {
-        for (const char* s : {"attn_q_b.weight", "attn_sinks.weight", "attn_output_a.weight", "attn_output_b.weight"})
+        for (const char* s : {"attn_q_b.weight", "attn_sinks.weight", "attn_output_a.weight", "attn_output_b.weight", "ffn_gate_inp.weight"})
             if (!pack.find(l, s)) {
                 err = "layer " + std::to_string(l) + " has no " + s;
                 return false;
@@ -401,6 +446,7 @@ const DevTensor* DsModel::tp_tensor(int rank, int layer, const char* suffix) con
 void DsModel::free_tp2() {
     tp_.reset();
     tp_shard_ = {};
+    tp_bf16_gates_.clear();
 }
 
 bool DsModel::load_tp2(core::LoadPlan& plan, bool ple_ram, std::string& err) {
@@ -436,6 +482,7 @@ bool DsModel::load_tp2_parts(core::LoadPlan& plan, bool ple_ram, std::string& er
     for (int i = 0; i < kLinks; ++i)
         if (!bk::tp_sync_alloc(s.sync[i], s.device[0], s.device[1], kElems[i], 0, s.link, err)) return false;
 
+    tp_bf16_gates_ = tp_bf16_gates(pack_);
     const int file = plan.file_fd(embd_fd_);
     const auto read = [&](uint64_t off, uint64_t bytes, void* dst, int r, core::Conv conv = core::Conv::Copy) {
         core::LoadItem it;
@@ -451,14 +498,16 @@ bool DsModel::load_tp2_parts(core::LoadPlan& plan, bool ple_ram, std::string& er
         DsTpShard sh;
         if (!tp_shard_of(name, t, pack_.geo, tp_shard_, sh, err)) return false;
         if (sh.place == DsTpPlace::File) continue;
-        // the router reads its gate as F32, as load() widens it: tensor_dev_bytes says when
-        const bool widen = sh.place == DsTpPlace::Both && t.type == kTypeBF16 && sh.bytes == 2 * t.bytes;
+        // a gate the router reads as BF16 (tp_bf16_gates), else as F32, as load() widens it: tensor_dev_bytes says when
+        const bool bf16 = tp_bf16_gates_.count(name) > 0, narrow = bf16 && t.type == kTypeF32;
+        if (bf16) sh.bytes = narrow ? t.bytes / 2 : t.bytes;
+        const bool widen = !bf16 && sh.place == DsTpPlace::Both && t.type == kTypeBF16 && sh.bytes == 2 * t.bytes;
         void* dst[kTpRanks] = {};
-        if (!s.place(name, widen ? kTypeF32 : t.type, sh, dst, err)) return false;
+        if (!s.place(name, bf16 ? kTypeBF16 : widen ? kTypeF32 : t.type, sh, dst, err)) return false;
         switch (sh.place) {
         case DsTpPlace::File: break;
         case DsTpPlace::Both: {   // one read of the file, then a copy from the first card
-            read(t.offset, t.bytes, dst[0], 0, widen ? core::Conv::Bf16ToF32 : core::Conv::Copy);
+            read(t.offset, t.bytes, dst[0], 0, narrow ? core::Conv::Bf16High : widen ? core::Conv::Bf16ToF32 : core::Conv::Copy);
             core::LoadItem it;
             it.from = static_cast<const uint8_t*>(dst[0]);
             it.from_device = s.device[0];
@@ -533,10 +582,10 @@ bool DsModel::load_tp2_parts(core::LoadPlan& plan, bool ple_ram, std::string& er
     s.experts = std::make_unique<DsTpExpertStore>();
     basalt::log::info("basalt deepseek41",
                       "gpu-mode tensor (GPU %d + GPU %d, link %s): %zu dense tensors, %.2f GiB on each card; shared experts %s, "
-                      "output head %s",
+                      "output head %s, %zu router gates BF16",
                       s.device[0], s.device[1], bk::tp_link_name(s.link), s.dev[0].size(),
                       (double) s.bytes / (1024.0 * 1024.0 * 1024.0), tp_shard_.split_shexp ? "split" : "whole on both",
-                      tp_shard_.striped_head ? "split" : "whole on both");
+                      tp_shard_.striped_head ? "split" : "whole on both", tp_bf16_gates_.size());
     return true;
 }
 

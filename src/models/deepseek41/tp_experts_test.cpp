@@ -970,15 +970,15 @@ void test_skips() {
     d.n = 2, d.pos = 40, d.anchor = 5, d.token[0] = 6, d.token[1] = 7, d.conf[0] = 0.95f, d.conf[1] = 0.99f;
     const int32_t toks[3] = {5, 6, 3};
     c.begin(true, toks, 3, 41, d);
-    CHECK(c.live && !c.row_skip[1]);                      // another position's drafts
+    CHECK(c.live && !c.row_skip[0]);                      // another position's drafts
     c.begin(false, toks, 3, 40, d);
-    CHECK(!c.live && !c.row_skip[1]);                     // a prompt
+    CHECK(!c.live && !c.row_skip[0]);                     // a prompt
     c.begin(true, toks, 3, 40, d);
-    CHECK(!c.row_skip[0] && c.row_skip[1] && !c.row_skip[2]);   // row 2 is not the draft the confidence is about
-    const std::vector<int32_t> in3 = {1, 2, 8, 3, 8, 9, 1, 2, 3};
+    CHECK(c.row_skip[0] && !c.row_skip[1] && !c.row_skip[2]);   // row 1 checks token 3, not the draft; row 2 checks none
+    const std::vector<int32_t> in3 = {3, 8, 9, 1, 2, 8, 1, 2, 3};
     ids = in3;
     c.apply(0, 3, 3, 10, ids.data(), cpu);
-    CHECK((ids == std::vector<int32_t>{1, 2, 8, 3, 8, -1, 1, 2, 3}));   // row 0 needs 8
+    CHECK((ids == std::vector<int32_t>{3, 8, -1, 1, 2, 8, 1, 2, 3}));   // row 1 needs 8
     CHECK(c.conf_checked == 2 && c.conf_dropped == 1 && std::equal(in3.begin(), in3.end(), c.counted(0, ids.data())));
 }
 
