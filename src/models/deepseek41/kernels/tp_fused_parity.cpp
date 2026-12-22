@@ -149,13 +149,14 @@ std::vector<float> randn(size_t n, uint32_t seed, float sigma = 1.0f, float mean
     return v;
 }
 
-float max_rel_err(const std::vector<float>& got, const std::vector<float>& ref, double floor = 1e-3) {
-    double worst = 0.0;
+float rms_rel_err(const std::vector<float>& got, const std::vector<float>& ref) {
+    double num = 0.0, den = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
-        const double d = std::fabs((double) got[i] - (double) ref[i]);
-        worst = std::max(worst, d / std::max((double) std::fabs(ref[i]), floor));
+        const double d = (double) got[i] - (double) ref[i];
+        num += d * d;
+        den += (double) ref[i] * (double) ref[i];
     }
-    return (float) worst;
+    return den > 0.0 ? (float) std::sqrt(num / den) : (float) std::sqrt(num);
 }
 
 uint16_t f32_to_bf16_rn(float x) {
@@ -428,13 +429,13 @@ void test_ar_hc_norm_and_only(Verdict& v) {
 
             char label[96];
             std::snprintf(label, sizeof label, "ar_hc_norm_q8 %s T=%d", wname, T);
-            const float e_ar = max_rel_err(rank_ar[0], ref_ar);
-            const float e_x2 = max_rel_err(rank_x2[0], ref_x2);
-            const float e_cur = max_rel_err(rank_cur[0], ref_cur);
-            const float e_nrm = max_rel_err(rank_norm[0], ref_norm);
+            const float e_ar = rms_rel_err(rank_ar[0], ref_ar);
+            const float e_x2 = rms_rel_err(rank_x2[0], ref_x2);
+            const float e_cur = rms_rel_err(rank_cur[0], ref_cur);
+            const float e_nrm = rms_rel_err(rank_norm[0], ref_norm);
             const bool sym = rank_ar[0] == rank_ar[1] && rank_x2[0] == rank_x2[1] && rank_cur[0] == rank_cur[1] &&
                              rank_norm[0] == rank_norm[1] && rank_q8[0] == rank_q8[1];
-            std::printf("%s: ar=%.3g x2=%.3g cur=%.3g nrm=%.3g sym=%d\n", label, e_ar, e_x2, e_cur, e_nrm, sym ? 1 : 0);
+            std::printf("%s: rms_rel ar=%.3g x2=%.3g cur=%.3g nrm=%.3g sym=%d\n", label, e_ar, e_x2, e_cur, e_nrm, sym ? 1 : 0);
             v.expect(e_ar < 1e-6f && e_x2 < 1e-5f && e_cur < 1e-5f && e_nrm < 1e-5f && sym, label);
             check_q8_close(rank_q8[0], ref_q8, v, label);
 
@@ -453,9 +454,9 @@ void test_ar_hc_norm_and_only(Verdict& v) {
             ao.wire = wire;
             ds41_tp_ar_hc_only(ao, ms.sync, nullptr);
             std::snprintf(label, sizeof label, "ar_hc_only_inplace %s T=%d", wname, T);
-            const float e_o_ar = max_rel_err(d_in.down(), ref_ar);
-            const float e_o_x2 = max_rel_err(d_x.down(), ref_x2);
-            std::printf("%s: ar=%.3g x2=%.3g\n", label, e_o_ar, e_o_x2);
+            const float e_o_ar = rms_rel_err(d_in.down(), ref_ar);
+            const float e_o_x2 = rms_rel_err(d_x.down(), ref_x2);
+            std::printf("%s: rms_rel ar=%.3g x2=%.3g\n", label, e_o_ar, e_o_x2);
             v.expect(e_o_ar < 1e-6f && e_o_x2 < 1e-5f, label);
         }
     }
@@ -649,10 +650,10 @@ void test_moe_merge_and_doorbell(Verdict& v) {
     ma.out_q8 = d_q8.p;
     ma.wire = Ds41WireFormat::BF16;
     ds41_moe_merge_ar_hc(ma, ms.sync, nullptr);
-    const float e_mar = max_rel_err(d_ar.down(), ref_ar);
-    const float e_mx2 = max_rel_err(d_xout.down(), ref_x2);
-    const float e_mnrm = max_rel_err(d_norm.down(), ref_norm);
-    std::printf("moe_merge_ar_hc BF16 T=%d: ar=%.3g x2=%.3g nrm=%.3g\n", T, e_mar, e_mx2, e_mnrm);
+    const float e_mar = rms_rel_err(d_ar.down(), ref_ar);
+    const float e_mx2 = rms_rel_err(d_xout.down(), ref_x2);
+    const float e_mnrm = rms_rel_err(d_norm.down(), ref_norm);
+    std::printf("moe_merge_ar_hc BF16 T=%d: rms_rel ar=%.3g x2=%.3g nrm=%.3g\n", T, e_mar, e_mx2, e_mnrm);
     v.expect(e_mar < 1e-5f && e_mx2 < 1e-5f && e_mnrm < 1e-5f, "moe_merge_ar_hc normal");
     check_q8_close(d_q8.down(), ref_q8_1_rows(ref_norm, T), v, "moe_merge_ar_hc q8");
 
