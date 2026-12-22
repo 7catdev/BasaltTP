@@ -5,8 +5,10 @@
 
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/route_report.hpp"
+#include "basalt/kernels/bf16_vhead.hpp"
 #include "basalt/kernels/route_lossy.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -295,5 +297,73 @@ struct Tp2RouteSkips {
                       (double) conf, conf_rank, conf_dropped, conf_checked, 100.0 * (double) conf_dropped / (double) conf_checked);
     }
 };
+
+/// Runs DSpark's striped TP=2 head across both cards using the shared bf16_vhead shard proxies and `tp_dspark` sync pair.
+/// Uses dedicated `loc[0..1]` buffers so `ensure_full_logits()` on the main head's `local_logits` is never overwritten.
+inline bool tp2_run_dspark_striped_head(DsModel& m, int d0, int dev0, int dev1, cudaStream_t st1,
+                                        void* xq1, float* loc0, float* loc1, float* r1_dev0, float* r1_dev1,
+                                        cudaEvent_t xq_ev, const int32_t* zero_keep_d1, const void* xq, int nc,
+                                        float* out, void* st, std::string& err) {
+    const Geometry& g = m.geo();
+    const int n = g.n_embd, hv = g.n_vocab / kTpRanks, V = g.n_vocab, d1 = 1 - d0;
+    if (nc < 1 || nc > kDsparkBlock) {
+        err = "deepseek41/tp2: striped DSpark head column count out of range: " + std::to_string(nc);
+        return false;
+    }
+    const bool p2p = m.tp_dspark(0).link == kernels::TpLink::P2P;
+    const bool vh = m.tp_vhead_type() == 30 && m.tp_vhead_proxy(0) && m.tp_vhead_proxy(1) &&
+                    kernels::bf16_vhead_supported(n, hv, nc);
+    float* const loc[2] = {loc0, loc1};
+    const auto run_shard = [&](int r, const void* xq_r, float* dst, cudaStream_t cs) {
+        const DevTensor* hd = m.tp_global(r, "output.weight");
+        if (!hd || !hd->ptr) return false;
+        if (vh) {
+            kernels::bf16_vhead_score(m.tp_vhead_proxy(r), xq_r, dst, n, hv, nc, m.tp_vhead_ws(r), cs);
+            kernels::tp_allmax_f32(kernels::bf16_vhead_cutoffs(m.tp_vhead_ws(r)), nc, m.tp_dspark(r), cs);
+            kernels::bf16_vhead_rescore(hd->ptr, xq_r, dst, n, hv, nc, m.tp_vhead_ws(r), cs);
+        } else {
+            kernels::native_mmvq(hd->type, hd->ptr, xq_r, dst, n, hv, nc, cs);
+        }
+        return true;
+    };
+    const cudaStream_t d0_st = (cudaStream_t) st;
+    if (cudaEventRecord(xq_ev, d0_st) != cudaSuccess) {
+        err = "deepseek41/tp2: dspark xq event record failed";
+        return false;
+    }
+    bool ok[2] = {true, true};
+    auto fn_d0 = [&] {
+        const cudaError_t ce0 = cudaGetLastError();
+        (void) ce0;
+        if (!run_shard(d0, xq, loc[d0], d0_st)) { ok[d0] = false; return; }
+        cudaMemcpy2DAsync(out + (d0 == 1 ? 128 : 0), 1024, loc[d0], 512, 512, (size_t) nc * (size_t) (hv / 128),
+                          cudaMemcpyDeviceToDevice, d0_st);
+        kernels::tp_wait_logits(m.tp_dspark(d0), d0_st);
+        if (!p2p)
+            cudaMemcpy2DAsync(out + (d1 == 1 ? 128 : 0), 1024, r1_dev0, 512, 512, (size_t) nc * (size_t) (hv / 128),
+                              cudaMemcpyDeviceToDevice, d0_st);
+        if (cudaGetLastError() != cudaSuccess) ok[d0] = false;
+    };
+    auto fn_d1 = [&] {
+        if (cudaStreamWaitEvent(st1, xq_ev, 0) != cudaSuccess ||
+            cudaMemcpyAsync(xq1, xq, kernels::native_q8_1_bytes(n, nc), cudaMemcpyDefault, st1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok[d1] = false;
+            return;
+        }
+        if (!run_shard(d1, xq1, loc[d1], st1)) { ok[d1] = false; return; }
+        kernels::tp_head_push(loc[d1], p2p ? out : r1_dev1, zero_keep_d1, nc, hv, hv, p2p ? V : hv, m.tp_dspark(d1),
+                              st1, true);
+        if (cudaGetLastError() != cudaSuccess) ok[d1] = false;
+    };
+    m.tp_worker().run_pair(
+        [&] { const core::OnDevice g0(dev0); if (d0 == 0) fn_d0(); else fn_d1(); },
+        [&] { (void) dev1; if (d0 == 0) fn_d1(); else fn_d0(); });
+    if (!ok[0] || !ok[1]) {
+        err = "deepseek41/tp2: striped DSpark head failed";
+        return false;
+    }
+    return true;
+}
 
 }  // namespace basalt::models::deepseek41

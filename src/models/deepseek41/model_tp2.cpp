@@ -416,10 +416,6 @@ bool DsModel::load_tp2(core::LoadPlan& plan, bool ple_ram, std::string& err) {
 
 bool DsModel::load_tp2_parts(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     if (err = tp_refusal(tiers_); !err.empty()) return false;
-    if (tiers_.route.prior != 0.0f)
-        basalt::log::warn("basalt deepseek41", "--route-prior has NO effect with --gpu-mode tensor: this run routes losslessly");
-    if (tiers_.route.tail_skip != 0)
-        basalt::log::warn("basalt deepseek41", "--route-tail-skip has NO effect with --gpu-mode tensor: this run routes losslessly");
     if (!tp_shard_info(pack_, tiers_.draft, tp_shard_, err)) return false;
     tp_ = std::make_shared<DsTpState>();
     DsTpState& s = *tp_;

@@ -194,6 +194,9 @@ private:
     int32_t *h_pos_ = nullptr, *h_next_ = nullptr, *keep_h_ = nullptr, *h_ids_ = nullptr, *d_ids_host_ = nullptr, *d_hist_ = nullptr;
     float *h_emb_ = nullptr, *h_x_ = nullptr, *d_x_host_ = nullptr, *h_rows_[2] = {}, *d_rows_[2] = {};
     float *r1_logits_host_ = nullptr, *r1_logits_dev0_ = nullptr, *r1_logits_dev1_ = nullptr;
+    float *dspark_loc_[2] = {};
+    int32_t* dspark_zero_keep_d1_ = nullptr;
+    cudaEvent_t dspark_xq_ev_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;
     void *h_drawn_raw_ = nullptr, *d_drawn_raw_ = nullptr;
     size_t efirst_ = 0;
@@ -250,6 +253,7 @@ void Tp2Session::free_rank(int rank) {
     const auto d_ev = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
     for (auto [ep, cnt] : std::array<std::pair<cudaEvent_t*, size_t>, 6>{{{rs.mix_ev, 4}, {rs.row_ev, 2}, {rs.br_ev, 6}, {rs.rows_done_ev, 2}, {&rs.eng_go, 1}, {&rs.feat_ev, 1}}})
         for (size_t i = 0; i < cnt; ++i) d_ev(ep[i]);
+    if (rank == drafter_card_) d_ev(dspark_xq_ev_);
     for (cudaEvent_t& e : rs.eng_ev) d_ev(e);
     for (cudaStream_t* sp : {&rs.br[0], &rs.br[1], &rs.eng_st, &rs.row_st, &rs.mix_st, &rs.stream}) if (*sp) { cudaStreamDestroy(*sp); *sp = nullptr; }
 }
@@ -343,6 +347,14 @@ bool Tp2Session::init_drafter(std::string& err) {
         if ((dwin_ = drafter_->open_window()) < 0) { e = "deepseek41/tp2: no free drafter window"; ok = false; return; }
         for (int il = 0; il < g_.n_layers; ++il)
             if (drafter_->feature_slot(il) >= 0) { if (feat_first_ < 0) feat_first_ = il; feat_last_ = il; }
+        if (drafter_->tp_striped_head()) {
+            drafter_->set_tp_head_hook([this](const void* xq, int nc, float* out, void* st, std::string& he) {
+                const int d0 = drafter_card_, d1 = 1 - d0;
+                return tp2_run_dspark_striped_head(m_, d0, r_[0].dev, r_[1].dev, r_[d1].stream, r_[d1].xq,
+                                                   dspark_loc_[0], dspark_loc_[1], r1_logits_dev0_, r1_logits_dev1_,
+                                                   dspark_xq_ev_, dspark_zero_keep_d1_, xq, nc, out, st, he);
+            });
+        }
     });
     if (!ok) err = e;
     return ok;
@@ -423,6 +435,11 @@ bool Tp2Session::init_rank(int rank, std::string& err) {
     }
     if (ok && route_.prior > 0.0f) ok = rs.buf(route_.d_held[rank], (size_t) nl * (size_t) g_.n_expert);
     if (ok && drafter_ && rank == drafter_card_) ok = rs.buf(rs.dfeat, (size_t) drafter_->feature_floats() * (size_t) kDsparkWindow);
+    if (ok && drafter_ && drafter_->tp_striped_head()) {
+        ok = rs.buf(dspark_loc_[rank], (size_t) kDsparkBlock * (size_t) local_vocab_) &&
+             (rank == drafter_card_ ? cudaEventCreateWithFlags(&dspark_xq_ev_, cudaEventDisableTiming) == cudaSuccess
+                                    : rs.buf(dspark_zero_keep_d1_, 1, true));
+    }
     for (size_t k = 0; ok && k < m_.pack().engram.layers.size(); ++k) {
         float *d = nullptr, *ekv = nullptr; uint8_t* eq = nullptr; cudaEvent_t ev = nullptr;
         ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess &&
@@ -695,10 +712,21 @@ bool Tp2Session::run_head(int T, bool want_full_logits, int32_t* next, float* lo
                 else argmax_index(rs.logits, V, rs.am_dev, rs.am_ws, rs.stream);
             }
         } else {
-            dense_f32(*hd, rs.normed, rs.q8, rs.local_logits, n, local_vocab_, T, rs.stream);
-            if (cudaMemcpyAsync(rs.keep_d, keep_h_, 4, cudaMemcpyHostToDevice, rs.stream) != cudaSuccess || !m_.tp_gate().arrive(r)) {
-                er = "deepseek41/tp2: keep_d upload or gate abort before LM head"; return false;
+            const bool vh = m_.tp_vhead_type() == 30 && m_.tp_vhead_proxy(0) && m_.tp_vhead_proxy(1) &&
+                            kernels::bf16_vhead_supported(n, local_vocab_, T);
+            if (cudaMemcpyAsync(rs.keep_d, keep_h_, 4, cudaMemcpyHostToDevice, rs.stream) != cudaSuccess) {
+                er = "deepseek41/tp2: keep_d upload failed before LM head"; return false;
             }
+            if (vh) {
+                kernels::native_quantize_q8_1(rs.normed, rs.q8, n, T, rs.stream);
+                kernels::bf16_vhead_score(m_.tp_vhead_proxy(r), rs.q8, rs.local_logits, n, local_vocab_, T, m_.tp_vhead_ws(r), rs.stream);
+                if (!m_.tp_gate().arrive(r)) { er = "deepseek41/tp2: gate abort before vhead allmax"; return false; }
+                kernels::tp_allmax_f32(kernels::bf16_vhead_cutoffs(m_.tp_vhead_ws(r)), T, m_.tp_dec(r), rs.stream);
+                kernels::bf16_vhead_rescore(hd->ptr, rs.q8, rs.local_logits, n, local_vocab_, T, m_.tp_vhead_ws(r), rs.stream);
+            } else {
+                dense_f32(*hd, rs.normed, rs.q8, rs.local_logits, n, local_vocab_, T, rs.stream);
+            }
+            if (!m_.tp_gate().arrive(r)) { er = "deepseek41/tp2: gate abort before LM head"; return false; }
             const bool p2p = m_.tp_dec(0).link == kernels::TpLink::P2P;
             if (r == 1) {
                 kernels::tp_head_push(rs.local_logits, p2p ? r_[0].logits : r1_logits_dev1_, rs.keep_d, T, local_vocab_, local_vocab_, p2p ? V : local_vocab_, m_.tp_dec(1), rs.stream, true);
