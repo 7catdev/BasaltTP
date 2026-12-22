@@ -1,7 +1,8 @@
 // src/models/deepseek41/model.hpp - a loaded DeepSeek-V4.1 pack: dense tensors on the GPU, the experts section and the
 // Engram table as file ranges. gpu-mode split (model/split_hooks.hpp) divides the layers between two cards: card 0 runs the
 // first layers, card 1 the rest with the output head, and the drafter rides with whichever card's expert tier the byte
-// balance leaves the larger slots (cards(), card_of()).
+// balance leaves the larger slots (cards(), card_of()). gpu-mode tensor (model_tp2.cpp) runs every layer on both cards, each
+// with its half of the dense products (tp2(), tp_tensor()).
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -14,6 +15,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/tp_config.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/pack.hpp"
@@ -29,6 +31,8 @@
 namespace basalt::core {
 class ExpertTier;
 struct ExpertTierSpec;
+class TpWorker;
+struct TpLaunchGate;
 }
 
 namespace basalt::kernels::cpu {
@@ -53,6 +57,26 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class DsparkDrafter;
+class DsTpExpertStore;
+struct DsTpState;
+
+/// How gpu-mode tensor places a tensor: in the file alone, whole on both cards, or half on each: its rows [0, n/2) and
+/// [n/2, n), its columns (the product's input) likewise, or its rows in alternating stripes of 128 (kernels::tp_head_striped).
+enum class DsTpPlace : uint8_t { File, Both, Rows, Cols, Stripes };
+/// One tensor's part on each card (the two parts are of one size).
+struct DsTpShard {
+    DsTpPlace place = DsTpPlace::Both;
+    uint64_t rows = 0, row_bytes = 0;   ///< the whole tensor's, for a split one
+    uint64_t bytes = 0;                 ///< device bytes on each card
+    std::vector<uint64_t> shape;        ///< the part's shape
+};
+/// What of the pack divides between the cards. False with `err` when an attention matrix is missing or cannot be split.
+bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::string& err);
+/// `t`'s place under `info`. False with `err` when a tensor to split is not of the shape and byte size the split reads.
+bool tp_shard_of(const std::string& name, const TensorRef& t, const Geometry& g, const DsTpShardInfo& info, DsTpShard& out,
+                 std::string& err);
+/// Why gpu-mode tensor does not take this request (empty: it does); the start and the dry run ask the same.
+std::string tp_refusal(const model::LoadRequest& req);
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -167,6 +191,31 @@ public:
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
+    // ---- gpu-mode tensor (model_tp2.cpp). Both cards run every layer: cards() stays 1 and tensor() holds nothing, so a
+    // path that knows only whole tensors finds none instead of reading a half. The references below need tp2().
+    bool tp2() const { return tp_ != nullptr; }
+    const DsTpShardInfo& tp_shard() const { return tp_shard_; }
+    core::TpWorker& tp_worker() const;
+    core::TpLaunchGate& tp_gate() const;
+    /// The CUDA device of rank `r`.
+    int tp_device(int r) const;
+    /// Rank `r`'s end of the pairs: the window's own stream, the side stream's, the drafter's. `&tp_dec(0)` is the pair.
+    kernels::TpSync& tp_dec(int r) const;
+    kernels::TpSync& tp_lat(int r) const;
+    kernels::TpSync& tp_dspark(int r) const;
+    /// The routed experts' store: made by load_tp2, holding experts from open_tp2_experts on. Null without tp2().
+    DsTpExpertStore* tp_experts() const;
+    /// Rank `rank`'s part of `blk.<layer>.<suffix>`, or of a global tensor; its shape is the part's. Null when absent.
+    const DevTensor* tp_tensor(int rank, int layer, const char* suffix) const;
+    const DevTensor* tp_global(int rank, const char* name) const;
+    /// load() for gpu-mode tensor: the second card's worker and the links, then every dense tensor's part on each card, their
+    /// reads queued in `plan`. A failure leaves nothing allocated.
+    bool load_tp2(core::LoadPlan& plan, bool ple_ram, std::string& err);
+    /// Opens the expert store in what the weights, the first session and the drafter left on each card, its reads queued in
+    /// `reads`; sets the second card's KV pool budget first, as plan() sets the main card's.
+    bool open_tp2_experts(core::LoadPlan& reads, std::string& err);
+    /// Gives back all that load_tp2 and open_tp2_experts took. The sessions are gone by then.
+    void free_tp2();
     /// The sizes the prompt path's workspaces depend on.
     prefillp::Dims prompt_dims() const;
     /// Device bytes of the compressed caches of a full context.
@@ -218,6 +267,9 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    bool load_tp2_parts(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// plan_memory for gpu-mode tensor; `m` holds the pack, the request and the context asked.
+    static void plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -259,6 +311,8 @@ private:
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
+    DsTpShardInfo tp_shard_;
+    std::shared_ptr<DsTpState> tp_;   ///< gpu-mode tensor's workers, links, tensors and store (last: it goes first)
 };
 
 }  // namespace basalt::models::deepseek41

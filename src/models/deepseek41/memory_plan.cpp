@@ -1,10 +1,12 @@
 // src/models/deepseek41/memory_plan.cpp - the dry run of a DeepSeek V4.1 start (memory_plan.hpp): plan()'s dense tensors from
 // the pack's table, the context check against what they leave, the session's staging and the expert tier's placement
-// (model::plan_tier) from the tier's own spec and reserve.
+// (model::plan_tier) from the tier's own spec and reserve. With gpu-mode tensor, each card's part of load_tp2's split
+// (model_tp2.cpp) and the expert store's slots.
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -15,10 +17,124 @@
 
 namespace basalt::models::deepseek41 {
 
+// Both cards hold every layer: the same caches, a part each of the dense tensors (tp_shard_of), and slots for different
+// experts; the RAM holds every expert.
+void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p) {
+    const model::LoadRequest& req = ask.req;
+    const Geometry& g = m.pack_.geo;
+    const int64_t want = p.context;
+    std::string err;
+    const auto refuse = [&](const std::string& why) {   // the first refusal is the start's
+        if (p.why.empty()) p.why = "deepseek41: " + why;
+    };
+    if (const std::string no = tp_refusal(req); !no.empty()) refuse(no);
+    if (!tp_shard_info(m.pack_, req.draft, m.tp_shard_, err)) {
+        refuse(err);
+        return;
+    }
+    uint64_t dense = 0, stage = 0;
+    for (const auto& [name, t] : m.pack_.tensors) {
+        DsTpShard s;
+        if (!tp_shard_of(name, t, g, m.tp_shard_, s, err)) {
+            refuse(err);
+            return;
+        }
+        dense += core::cuda_malloc_bytes(s.bytes);
+        if (s.place == DsTpPlace::Cols) stage += t.bytes;
+    }
+    // the drafter on its card, with a whole output matrix of its own beside a striped head (dspark_load.cpp)
+    uint64_t drafter = 0;
+    if (req.draft && !m.pack_.dspark.empty()) {
+        if (!dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, drafter, err)) refuse(err);
+        if (m.tp_shard_.dspark_full_head) drafter += core::cuda_malloc_bytes(m.pack_.find("output.weight")->bytes);
+    }
+    const int drafter_dev = req.drafter_device >= 0 ? req.drafter_device : ask.cards[0].device;
+
+    std::vector<int> ratios;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+    const core::KvFloorShape kv = m.kv_floor_shape(0);
+    const uint64_t indexer = ctxp::workspace_bytes(want), modules = m.tier_reserve(0).modules;
+
+    uint64_t ram = 0, slot = 0;
+    for (const ExpertLayer& e : m.pack_.experts) {
+        ram += core::ram_padded(e.total_bytes(g.n_expert));
+        slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
+    }
+    const uint64_t reserve = (uint64_t) m.tiers_.vram_reserve_mib << 20;
+    int64_t avail[kTpRanks] = {0, 0};
+    uint64_t free_after = 0;
+    for (int r = 0; r < kTpRanks; ++r) {
+        const model::CardRoom& room = ask.cards[(size_t) r];
+        model::CardMemory c;
+        c.device = room.device;
+        c.role = r == 0 ? "main" : "tensor";
+        c.free = room.free;
+        c.total = room.total;
+        c.reserve = reserve;
+        c.weights = dense;
+        c.kv = kv.plan.conv(1) + indexer;
+        c.kv_full = kv.plan.conv(want) + indexer;
+        c.kv_per_token = (ctxp::context_bytes(want + 1024, ratios, m.cache_format_) - ctxp::context_bytes(want, ratios, m.cache_format_)) / 1024;
+        c.workspace = m.session_bytes();
+        if (drafter > 0 && room.device == drafter_dev) {
+            c.weights += drafter;
+            c.workspace += kDrafterScratch;
+        }
+        // the links' mailboxes, the kernels loaded late, and the page tables of the pinned experts
+        c.runtime = kTpLinkReserveBytes + modules + core::pin_mapping_bytes(ram);
+        // resolve_context's check on each card: the caches against what the dense tensors leave
+        const uint64_t taken = dense + kTpLinkReserveBytes;
+        const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, c.free > taken ? c.free - taken : 0, ratios, m.cache_format_);
+        const uint64_t need = c.weights + c.kv_full + c.workspace + c.runtime + reserve;
+        const std::string at = "GPU " + std::to_string(c.device);
+        if (c.weights > c.free)
+            refuse("out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on " + at + ", " +
+                   std::to_string(c.free >> 20) + " MiB are free");
+        else if (!cp.error.empty())
+            refuse(at + ": " + cp.error);
+        else if (need > c.free)
+            refuse("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB on " + at + ", " +
+                   std::to_string(c.free >> 20) + " MiB are free");
+        if (need < c.free && slot > 0) avail[r] = (int64_t) ((c.free - need) / slot);
+        free_after += c.free > need ? c.free - need : 0;
+        p.cards.push_back(c);
+    }
+    platform::HostMemory hm;
+    const uint64_t pinnable = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    if (!ds41_tp_ram_fits(ram, req.resident_budget, pinnable, p.host.ple + stage, platform::ram_reserve(), err)) refuse(err);
+    p.host.expert_bytes = ram;
+    p.host.experts = p.experts_total;
+    if (!p.why.empty()) return;
+
+    // the slots: --expert-cache's exact total, a diagnostic count a layer, or all that fit
+    const int64_t fit = std::min(p.experts_total, avail[0] + avail[1]);
+    const bool exact = req.expert_cache > 0;
+    const int64_t count = exact ? req.expert_cache : req.diag_tier_vram >= 0 ? std::min((int64_t) req.diag_tier_vram * g.n_layers, fit) : fit;
+    DsTpSlotSplit split;
+    if (!ds41_tp_exact_slots(split, avail, g.n_layers, g.n_expert, (int) count, exact ? req.diag_tier_vram : -1, free_after,
+                             m.tiers_.vram_reserve_mib, err)) {
+        refuse(err);
+        return;
+    }
+    for (int r = 0; r < kTpRanks; ++r) {
+        model::CardMemory& c = p.cards[(size_t) r];
+        for (const int64_t n : split.counts[r]) c.experts += n;
+        c.experts_full = c.experts;   // sized beside a whole context's caches
+        c.expert_bytes = (uint64_t) c.experts * slot;
+        p.host.experts -= c.experts;
+    }
+}
+
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
-    if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
-        p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
+    if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer && !tensor) {
+        p.reason = "deepseek41: the dry run covers one card, gpu-mode peer and gpu-mode tensor";
+        return;
+    }
+    if (tensor && ask.cards.size() != (size_t) kTpRanks) {
+        p.reason = "deepseek41: gpu-mode tensor takes exactly two cards";
         return;
     }
     struct Read {
@@ -58,6 +174,13 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.experts_total = (int64_t) g.n_layers * g.n_expert;
     for (const ExpertLayer& e : m.pack_.experts) p.experts_total_bytes += e.total_bytes(g.n_expert);
     p.host.available = ask.host_available;
+    if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
+    p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
+    if (tensor) {
+        m.ctx_ = want;
+        plan_tensor(ask, m, p);
+        return;
+    }
     model::CardMemory c;
     c.device = ask.cards[0].device;
     c.role = "main";
@@ -66,8 +189,6 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
     for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
-    if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
-    p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     // resolve_context(): the caches of a full context against what the weights leave
     std::vector<int> ratios;

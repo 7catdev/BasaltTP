@@ -401,31 +401,52 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         return false;
     }
 
-    // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
-    // head, else copied from that card
-    const DevTensor* h = main.tensor("output.weight");
-    if (!h) {
-        err = "dspark: the main model has no output matrix";
-        return false;
-    }
-    const int head_dev = main.card_device(main.head_card());
-    head.type = h->type;
-    if (device == head_dev) {
-        head.p = h->ptr;
-        head_on_main = true;
-    } else {
-        if (!alloc(&head.p, h->bytes)) {
+    // the main model's output matrix (the drafter has none of its own): read in place on a card that holds it whole,
+    // else copied from that card. gpu-mode tensor with a striped head leaves half the rows on each card: neither half
+    // is a matrix this drafter can read, so it takes its own whole copy from the pack (in `allocs`, freed with the rest)
+    if (main.tp2() && main.tp_shard().striped_head) {
+        const TensorRef* t = main.pack().find("output.weight");
+        if (!t || t->bytes == 0) {
+            err = "dspark: the main model has no output matrix";
+            return false;
+        }
+        head.type = t->type;
+        if (!alloc(&head.p, t->bytes)) {
             err = "dspark: out of device memory (output matrix)";
             return false;
         }
-        core::LoadItem it;   // copied from the head card once the pass has placed it there
-        it.from = (const uint8_t*) h->ptr;
-        it.from_device = head_dev;
-        it.bytes = h->bytes;
+        core::LoadItem it;
+        it.file = reads->file(main.pack().gguf_path);
+        it.off = t->offset;
+        it.bytes = t->bytes;
         it.dev = head.p;
         it.device = dev;
-        it.count = 0;
         reads->add(it);
+    } else {
+        const DevTensor* h = main.tensor("output.weight");
+        if (main.tp2()) h = main.tp_global(device == main.tp_device(1) ? 1 : 0, "output.weight");   // whole on both cards
+        if (!h) {
+            err = "dspark: the main model has no output matrix";
+            return false;
+        }
+        head.type = h->type;
+        if (device == h->device) {
+            head.p = h->ptr;
+            head_on_main = true;
+        } else {
+            if (!alloc(&head.p, h->bytes)) {
+                err = "dspark: out of device memory (output matrix)";
+                return false;
+            }
+            core::LoadItem it;   // copied from the head card once the pass has placed it there
+            it.from = (const uint8_t*) h->ptr;
+            it.from_device = h->device;
+            it.bytes = h->bytes;
+            it.dev = head.p;
+            it.device = dev;
+            it.count = 0;
+            reads->add(it);
+        }
     }
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
