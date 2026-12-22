@@ -5,11 +5,14 @@
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tp_worker.hpp"
+#include "basalt/kernels/bf16_vhead.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/memory.hpp"
@@ -19,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -29,7 +33,7 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-constexpr int kTypeF32 = 0, kTypeBF16 = 30;
+constexpr int kTypeF32 = 0, kTypeQ6K = 14, kTypeBF16 = 30;
 constexpr uint64_t kStripeRows = 128;   // kernels::tp_head_stripe_id's stripes
 constexpr int kLinks = 3;               // the pairs below: the window's, the side stream's, the drafter's
 
@@ -103,6 +107,24 @@ bool tp_shard_info(const Pack& pack, bool draft, DsTpShardInfo& info, std::strin
     info.striped_head = bk::tp_head_striped(g.n_vocab) && ds41_quant_split_align(head->type) > 0;
     info.dspark_full_head = info.striped_head && draft && !pack.dspark.empty();
     return true;
+}
+
+/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
+/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
+uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
+uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info) {
+    const TensorRef* head = info.dspark_full_head ? pack.find("output.weight") : nullptr;
+    if (!head) return 0;
+    const int E = (int) pack.geo.n_embd, V = (int) pack.geo.n_vocab;
+    size_t proxy = 0, scratch = 0;
+    if (head->type == kTypeBF16) {
+        const char* v = std::getenv("BASALT_BF16_VHEAD");   // on unless "0", as load() reads it
+        if ((v && v[0] == '0' && v[1] == '\0') || !bk::bf16_vhead_supported(E, V, 1)) return 0;
+        proxy = bk::bf16_vproxy_bytes(E, V), scratch = bk::bf16_vhead_scratch_bytes();
+    } else if (head->type == kTypeQ6K && bk::q6k_vhead_supported(E, V, 1)) {
+        proxy = bk::q6k_vproxy_bytes(E, V), scratch = bk::q6k_vhead_scratch_bytes();
+    }
+    return proxy ? core::cuda_malloc_bytes(proxy) + core::cuda_malloc_bytes(scratch) : 0;
 }
 
 bool tp_shard_of(const std::string& name, const TensorRef& t, const Geometry& g, const DsTpShardInfo& info, DsTpShard& out,
@@ -311,6 +333,10 @@ bool DsModel::load_tp2(core::LoadPlan& plan, bool ple_ram, std::string& err) {
 
 bool DsModel::load_tp2_parts(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     if (err = tp_refusal(tiers_); !err.empty()) return false;
+    if (tiers_.route.prior != 0.0f)
+        basalt::log::warn("basalt deepseek41", "--route-prior has NO effect with --gpu-mode tensor: this run routes losslessly");
+    if (tiers_.route.tail_skip != 0)
+        basalt::log::warn("basalt deepseek41", "--route-tail-skip has NO effect with --gpu-mode tensor: this run routes losslessly");
     if (!tp_shard_info(pack_, tiers_.draft, tp_shard_, err)) return false;
     tp_ = std::make_shared<DsTpState>();
     DsTpState& s = *tp_;
@@ -486,6 +512,8 @@ bool DsModel::open_tp2_experts(core::LoadPlan& reads, std::string& err) {
         const uint64_t held = kv_pool_[(size_t) r].pool.taken();
         need[r] = modules + (caches > held ? caches - held : 0) + (decode_iws_[(size_t) r] ? 0 : ctxp::workspace_bytes(context()));
     }
+    // the drafter's verify-head proxy, which attach() makes once the experts stand
+    need[tiers_.drafter_device == s.device[1] ? 1 : 0] += tp_dspark_vhead_bytes(pack_, tp_shard_);
     c.need_r0 = need[0];
     c.need_r1 = need[1];
 

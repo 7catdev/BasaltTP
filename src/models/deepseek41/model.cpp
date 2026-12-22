@@ -868,9 +868,35 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     return r;
 }
 
+/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
+/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
+uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
+
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
-    if (tp2()) return tp_experts()->attach(tp_worker(), err) ? model::Result{} : model::Result{model::Status::Error, err};
+    if (tp2()) {
+        if (!tp_experts()->attach(tp_worker(), err)) return {model::Status::Error, err};
+        tp_experts()->log_summary("basalt deepseek41");
+        size_t free_b[2] = {0, 0}, tot_b = 0;
+        for (int r = 0; r < 2; ++r) {
+            core::OnDevice here(tp_device(r));
+            if (cudaMemGetInfo(&free_b[r], &tot_b) != cudaSuccess) free_b[r] = 0, cudaGetLastError();
+        }
+        basalt::log::info("basalt deepseek41", "tensor-mode free VRAM: GPU %d %zu MiB, GPU %d %zu MiB", tp_device(0),
+                          free_b[0] >> 20, tp_device(1), free_b[1] >> 20);
+        if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {   // open_tp2_experts left the proxy its room
+            const int r = d->device() == tp_device(1) ? 1 : 0;
+            const uint64_t need = tp_dspark_vhead_bytes(pack_, tp_shard_), held = kv_pool_[(size_t) r].pool.taken();
+            const uint64_t caches = kv_floor_shape(0).plan.conv(context());   // what is left of them still grows
+            const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + (caches > held ? caches - held : 0);
+            const bool fits = need > 0 && free_b[r] >= keep + need;
+            if (need > 0 && !fits)
+                basalt::log::warn("basalt deepseek41", "dspark verify-head proxy skipped: %llu MiB do not fit on GPU %d",
+                                  (unsigned long long) (need >> 20), d->device());
+            d->attach_vhead_proxy(fits);
+        }
+        return {};
+    }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
