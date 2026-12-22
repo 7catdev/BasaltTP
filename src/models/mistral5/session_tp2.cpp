@@ -766,6 +766,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     }
 }
 
+// `embeds` (host rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                           bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
@@ -781,7 +782,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     ++stage_n_;
     int32_t* io_slot = io_h_ + (size_t) slot * 2 * w_.R;
     for (int i = 0; i < rows; ++i) {
-        io_slot[i] = tokens ? tokens[i] : 0;
+        io_slot[i] = tokens ? tokens[i] : g_.img_token;
         io_slot[w_.R + i] = (int32_t) (pos0 + i);
     }
     keep_h_[slot] = keep_mode;
@@ -805,11 +806,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
-    Mode mode = embeds ? Mode::Direct : Mode::Capture;
-    if (!embeds && graphs_.count(key) && r1_.graphs.count(key)) {
+    Mode mode = Mode::Capture;
+    if (graphs_.count(key) && r1_.graphs.count(key)) {
         mode = Mode::Replay;
         graph_lru_[key] = ++graph_use_;
-    } else if (!embeds && (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second))) {
+    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
         mode = Mode::Direct;
     }
 
@@ -893,6 +894,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             mode = Mode::Direct;
         } else { err = !cap0 ? e0 : e1; return false; }
     }
+    if (embeds) mode = Mode::Direct;   // a graph starts from the tokens; the capture above loaded this shape's kernels
     if (mode == Mode::Direct) window_cold_ = true;
 
     bool ok0 = false, ok1 = false;
@@ -904,6 +906,9 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         cudaMemcpyAsync(w.io, io_slot, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, st);
         if (head > 0) cudaMemcpyAsync(keep_d_[rank], keep_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(sev, st);
+        // before the gate: this kernel's first load must not leave the peer spinning in its first exchange
+        try { if (embeds) rows_to_streams_tp2(rank, embeds, rows); }
+        catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode launch gate aborted"; return false; }
         try {
             const bk::PdlScope pdl(true, true);
@@ -911,10 +916,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                if (embeds) {
-                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
-                    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
-                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (!embeds) embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
