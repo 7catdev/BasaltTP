@@ -209,6 +209,19 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
     store_mxfp8_4(make_float4(h(gv.x, uv.x), h(gv.y, uv.y), h(gv.z, uv.z), h(gv.w, uv.w)), r, n_ff, g, lane, codes, scales);
 }
 
+// The weighted scatter-add sums whole multiples of 2^-kFixedBits, so the order of the atomics cannot change a sum. Each
+// term is held to 1 / kFixedTerms of the int range: up to that many terms a row never wrap.
+constexpr int kFixedBits = 17, kFixedTerms = 16;
+__device__ __forceinline__ int to_fixed(float v) {
+    constexpr float cap = (float) (1 << (31 - kFixedBits)) / kFixedTerms - 1.0f;
+    return __float2int_rn(fmaxf(-cap, fminf(v, cap)) * (float) (1 << kFixedBits));
+}
+
+__global__ void fixed_to_f32_kernel(float* x, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        x[i] = (float) reinterpret_cast<const int*>(x)[i] * (1.0f / (float) (1 << kFixedBits));
+}
+
 // ---------------------------------------------------------------------------------------- GEMM
 
 struct GemmArgs {
@@ -658,12 +671,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 const int64_t tok = (int64_t) a.dst_tok[brow0 + lr];
                 const int64_t wi = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                 const float wt = a.dst_weights[wi];
-                float* dst_r = a.dst + tok * a.ld_dst;
+                int* dst_r = reinterpret_cast<int*>(a.dst + tok * a.ld_dst);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kBR + warp_n * 32 + r * 8 + 2 * tig;
-                    atomicAdd(dst_r + col + 0, acc[mt][r][2 * h] * wt);
-                    atomicAdd(dst_r + col + 1, acc[mt][r][2 * h + 1] * wt);
+                    atomicAdd(dst_r + col + 0, to_fixed(acc[mt][r][2 * h] * wt));
+                    atomicAdd(dst_r + col + 1, to_fixed(acc[mt][r][2 * h + 1] * wt));
                 }
             }
         }
@@ -874,8 +887,8 @@ void run(const Product& p, void* stream) {
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;
-    if (p.dst_weights && (!p.dst_tok || p.swiglu || p.relu2_act || p.dst_f16 || !p.dst)) {
-        basalt::log::error("basalt", "prefill mxfp8: weighted scatter-add takes plain FP32 dst + dst_tok");
+    if (p.dst_weights && (!p.dst_tok || p.swiglu || p.relu2_act || p.dst_f16 || !p.dst || p.dst_rows <= 0)) {
+        basalt::log::error("basalt", "prefill mxfp8: weighted scatter-add takes plain FP32 dst + dst_tok + dst_rows");
         std::exit(1);
     }
     if (p.relu2_act) {
@@ -920,6 +933,10 @@ void run(const Product& p, void* stream) {
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
+    if (p.dst_weights) {
+        const int64_t n = p.dst_rows * p.ld_dst;
+        fixed_to_f32_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 8192), 256, 0, s>>>(p.dst, n);
+    }
     ck("run");
 }
 

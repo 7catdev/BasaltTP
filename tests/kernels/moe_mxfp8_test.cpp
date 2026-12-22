@@ -770,6 +770,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < R; ++r)
                 exp_sum[(size_t) htok[i] * R + r] += (double) href[(size_t) hdst[i] * R + r] * (double) hrw[hdst[i]];
         double worst_rm = 0.0, worst_cm = 0.0;
+        bool repeats = true, exact = true;
         for (const bool cm : {false, true}) {
             ck(cudaMemset(dsum, 0, (size_t) tokens * R * 4), "zero");
             mx::Product pa = pr;
@@ -777,6 +778,7 @@ int main(int argc, char** argv) {
             pa.colmajor_w4 = cm;
             pa.dst_tok = dtok;
             pa.dst_weights = drw;
+            pa.dst_rows = tokens;
             pa.dst = dsum;
             mx::run(pa, nullptr);
             ck(cudaDeviceSynchronize(), "scatter-add");
@@ -785,13 +787,27 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < exp_sum.size(); ++i)
                 worst = std::max(worst, std::abs((double) hsum[i] - exp_sum[i]) / std::max(1.0, std::abs(exp_sum[i])));
             (cm ? worst_cm : worst_rm) = worst;
+            // The same bits on every repeat, and the bits of the fixed-point sum the host takes in its own order.
+            const std::vector<float> first = hsum;
+            for (int rep = 0; rep < 8 && repeats; ++rep) {
+                ck(cudaMemset(dsum, 0, (size_t) tokens * R * 4), "zero");
+                mx::run(pa, nullptr);
+                ck(cudaDeviceSynchronize(), "scatter-add");
+                ck(cudaMemcpy(hsum.data(), dsum, hsum.size() * 4, cudaMemcpyDeviceToHost), "cp");
+                repeats = std::memcmp(first.data(), hsum.data(), hsum.size() * 4) == 0;
+            }
+            std::vector<int64_t> fixed((size_t) tokens * R, 0);
+            for (int i = 0; i < pairs; ++i)
+                for (int r = 0; r < R; ++r)
+                    fixed[(size_t) htok[i] * R + r] += std::lrint(href[(size_t) hdst[i] * R + r] * hrw[hdst[i]] * 131072.0f);
+            for (size_t i = 0; i < fixed.size() && exact; ++i) exact = first[i] == (float) fixed[i] * (1.0f / 131072.0f);
         }
-        std::printf("moe_mxfp8 weighted scatter-add: row-major max_rel=%.3e, colmajor_w4 max_rel=%.3e\n", worst_rm,
-                    worst_cm);
+        std::printf("moe_mxfp8 weighted scatter-add: row-major max_rel=%.3e, colmajor_w4 max_rel=%.3e, repeats %s, host "
+                    "sum %s\n", worst_rm, worst_cm, repeats ? "bit for bit" : "DIFFER", exact ? "bit for bit" : "DIFFERS");
         for (void* q : {(void*) dw, (void*) dw_cm, (void*) dx, (void*) drw, (void*) dref, (void*) dsum, da,
                         (void*) db, (void*) dtok, (void*) ddst, (void*) dblk})
             cudaFree(q);
-        if (worst_rm > 2e-6 || worst_cm > 2e-6) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
+        if (worst_rm > 2e-5 || worst_cm > 2e-5 || !repeats || !exact) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
     }
     mxfp4_bench();
     colmajor_bench();

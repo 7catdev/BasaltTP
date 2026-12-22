@@ -66,8 +66,10 @@ struct Product {
     int64_t blocks = 0;                 ///< max GEMM blocks: max_blocks(pairs, n), or max_blocks_w4 (w_mxfp4)
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst] (or weight index with dst_weights)
-    const int32_t* dst_tok = nullptr;   ///< with dst_weights: atomic-add row i * dst_weights[dst_ids ? dst_ids[i] : i] into pre-zeroed dst[dst_tok[i] * ld_dst]
+    const int32_t* dst_tok = nullptr;   ///< with dst_weights: add row i * dst_weights[dst_ids ? dst_ids[i] : i] into pre-zeroed dst[dst_tok[i] * ld_dst],
+                                        ///< at most 16 rows a token, in fixed point: the same bits in any order
     const float* dst_weights = nullptr;
+    int64_t dst_rows = 0;               ///< with dst_weights: the rows of dst
     float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
     int64_t ld_dst = 0;

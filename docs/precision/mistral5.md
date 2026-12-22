@@ -99,8 +99,8 @@ card in the same way as the main card's.
   3e-3 relative state error against FP64, where one card's FP32 scan is within 1e-6); smaller chunks and strip tails under
   64 rows fall back to the FP32 scalar scan. Over P2P the residual is split by rows: each card adds its own FP32 partial to
   the other's 8-bit (block-32) partial, one rounding per update; over the host link the partials cross in BF16. The latent
-  scatter-add of the routed experts uses FP32 atomics, so two runs of the same prompt can differ below 2e-6 while both cards
-  stay bitwise the same within a run.
+  scatter-add of the routed experts sums in fixed point (steps of 2^-17), so the order of the additions does not change a
+  bit: with a fixed expert placement, two runs of the same prompt give the same output.
 - **Drafting:** greedy output is the same with drafting on or off; `mistral5_tp2_parity` checks `--spec 4` against
   `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
 

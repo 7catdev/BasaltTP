@@ -792,6 +792,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
         cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
         dn.dst_tok = b.tok;
         dn.dst_weights = rw;
+        dn.dst_rows = rows;
     }
     dn.dst = out;
     dn.ld_dst = LT;
