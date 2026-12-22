@@ -149,7 +149,7 @@ struct Tp2GraphRank {
 class Tp2FullGraph {
 public:
     enum class RunStatus { Ok, Fallback, Failed };
-    static constexpr size_t kMaxSizes = kDsparkBlock + 1;
+    static constexpr size_t kMaxSizes = kDs41TpMaxT;
     static constexpr uint64_t kColdUses = 64;
 
     Tp2FullGraph(DsModel& m, DsTpExpertStore* ex, Tp2RouteSkips* route, Ds41WireFormat wire, int ctx, CacheFormat fmt,
@@ -169,7 +169,9 @@ public:
 
     bool init(const Tp2GraphRank& r0, const Tp2GraphRank& r1, bool has_v8, bool has_gguf, std::string& err) {
         rv_[0] = r0; rv_[1] = r1;
-        const bool bus_on = ex_ && ex_->bus_enabled();
+        // open_bus_banks() runs after Session::prepare(), so check the env switches instead of ex_->bus_enabled().
+        // When the store later leaves bus off (e.g. --diag-tier-frozen), plan_fetch() returns 0 safely.
+        const bool bus_on = ex_ && tp2_fg_bus_enabled() && !tp2_env_off("BASALT_TP2_BUS");
         auto disable = [&](const std::string& why) {
             enabled_ = fg_bus_ = mul1_ = false;
             log::warn("basalt deepseek41", "tp2 full-window graph disabled: %s", why.c_str());
@@ -178,7 +180,8 @@ public:
         if (!ex_) return disable("no tp expert store");
         if (!has_v8) return disable("model lacks per-expert v8 layout");
         if (has_gguf) return disable("contains non-EXL3 GGUF experts");
-        if (bus_on && !tp2_fg_bus_enabled()) return disable("bus fetch on with BASALT_TP2_FG_BUS=0");
+        if (tp2_env_off("BASALT_TP2_FG_BUS") && !tp2_env_off("BASALT_TP2_BUS"))
+            return disable("bus fetch enabled with BASALT_TP2_FG_BUS=0");
         if (width_ != kDs41TpWidth || (width_ % 128) != 0 || (g_.n_ff_exp % 128) != 0)
             return disable("unsupported shape " + std::to_string(width_) + "x" + std::to_string(g_.n_ff_exp));
         if (nl_ < 1 || nl_ > 255 || ne_ < 1 || ne_ > kDs41TpMaxExperts || k_ < 1 || k_ > kDs41TpMaxK || kDs41TpMaxT * k_ > kDs41TpMaxPairs)
