@@ -155,6 +155,7 @@ template <bool kMulti>
 __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_epoch, uint64_t* peer_sig,
                                                     uint32_t* arrive_cnt) {
     if constexpr (!kMulti) {
+        __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
         return 1u;
     } else {
@@ -209,7 +210,8 @@ __device__ __forceinline__ void q8_1_put4(float4 y, bk::Q81Fm* qrow, int blk_idx
 __device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
                                                  const uint32_t* tp_abort, uint32_t* timeout_flag, int abort_every) {
     const int period = abort_every > 0 ? abort_every : 1;
-    int until_abort = period;
+    // Check abort words before the first done==want poll so a stale done value cannot mask an early abort.
+    int until_abort = 1;
     for (;;) {
         if (--until_abort == 0) {
             if (bell_abort && bk::doorbell_load_relaxed(bell_abort)) {

@@ -288,6 +288,36 @@ struct Tp2RouteSkips {
     const int32_t* counted(int il, const int32_t* saved) const {
         return live && conf > 0.0f ? picks.data() + (size_t) il * (size_t) kWindowRowPtrs : saved;
     }
+    /// Doorbell-thread variant of apply(): `ids_m` holds CPU-miss expert IDs (-1 for GPU hits and inactive slots)
+    /// and `rw_host` holds all T*K router weights. Only CPU-owned misses are dropped (rank-consistent with Rank 1).
+    /// Sets `dropped[i] = 1` for every slot cleared to -1 so the caller zeros `host_rows[i * width]`.
+    void apply_doorbell(int T, int K, int n_expert, int32_t* ids_m, const float* rw_host, uint8_t* dropped) {
+        const int n = T * K;
+        std::fill_n(dropped, n, (uint8_t) 0);
+        if (!live) return;
+        const auto miss = [&](int32_t e) { return e >= 0 && e < n_expert; };
+        if (tail > 0 && rw_host) {
+            int32_t was[kWindowRowPtrs];
+            uint8_t low[kWindowRowPtrs];
+            for (int i = 0; i < n; ++i) was[i] = ids_m[i], low[i] = kernels::route_weight_rank(rw_host, i, K) >= tail;
+            for (int i = 0; i < n; ++i) {
+                const bool m = miss(was[i]), drop = kernels::route_tail_drop(was, low, n, i, m);
+                ++counts[0], counts[1] += m, counts[2] += drop;
+                if (drop) ids_m[i] = -1, dropped[i] = 1;
+            }
+        }
+        if (conf > 0.0f) {
+            int32_t was[kWindowRowPtrs];
+            std::copy_n(ids_m, n, was);
+            for (int i = 0; i < n; ++i) {
+                if (!miss(was[i]) || std::find(was, was + i, was[i]) != was + i) continue;
+                bool drop = true;
+                for (int j = i; drop && j < n; ++j) drop = was[j] != was[i] || (row_skip[j / K] && j % K >= conf_rank);
+                ++conf_checked, conf_dropped += drop;
+                for (int j = i; drop && j < n; ++j) if (was[j] == was[i]) ids_m[j] = -1, dropped[j] = 1;
+            }
+        }
+    }
 
     void report() const {
         for (const std::string& line : core::route_report(counts, tail, prior))
