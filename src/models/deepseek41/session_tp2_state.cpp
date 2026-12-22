@@ -376,8 +376,7 @@ bool tp2_launch_shared_expert(const DsModel& m, int rank, int il, int T, bool sp
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1, sh_g, kAttnEmbd, nf, T, st);
         kernels::native_mmvq(up->type, up->ptr, sh_q1, sh_u, kAttnEmbd, nf, T, st);
     }
-    kernels::swiglu_clamped(sh_g, sh_u, m.geo().clamp_shexp[(size_t) il], sh_h, 1, nf * T, nf * T, st);
-    kernels::native_quantize_q8_1(sh_h, sh_q2, nf, T, st);
+    kernels::swiglu_clamped_q8_1(sh_g, sh_u, m.geo().clamp_shexp[(size_t) il], sh_q2, (int64_t) nf * T, st);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2, sh_out, nf, kAttnEmbd, T, st);
     return true;
 }
