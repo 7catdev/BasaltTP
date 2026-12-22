@@ -79,7 +79,7 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
-             float* q, void* stream);
+             float* q, void* stream, int n_heads = kAttnHeads);
 
 // ---- sparse MQA -------------------------------------------------------------------------------------------------
 
@@ -109,7 +109,8 @@ struct MqaArgs {
     float scale = 0.044194174f;                        ///< 512^-0.5
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
-    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
+    float* out = nullptr;                              ///< [T][n_heads][512], inverse RoPE applied
+    int n_heads = kAttnHeads;
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -145,6 +146,7 @@ struct MqaBatchArgs {
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
+    int n_heads = kAttnHeads;
 };
 static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably in CUDA kernel parameter space");
 
@@ -160,12 +162,12 @@ struct AttnOutWeights {
     int wo_b_type;
 };
 
-size_t attn_out_scratch_bytes(int n_tokens);
-size_t attn_out_scratch_floats(int n_tokens);
+size_t attn_out_scratch_bytes(int n_tokens, int n_groups = kAttnGroups);
+size_t attn_out_scratch_floats(int n_tokens, int n_groups = kAttnGroups);
 
 /// oa[t][g*1024 + r] = wo_a[g] . attn[t][g*4096 ..]; out = wo_b . oa. `xq_scratch`: attn_out_scratch_bytes,
 /// `oa_scratch`: attn_out_scratch_floats.
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-              float* out, void* stream);
+              float* out, void* stream, int n_groups = kAttnGroups);
 
 }  // namespace basalt::models::deepseek41
