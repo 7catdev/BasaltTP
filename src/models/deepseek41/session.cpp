@@ -1,5 +1,6 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
 #include "models/deepseek41/session_internal.hpp"
+#include "models/deepseek41/session_tp2.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -449,6 +450,7 @@ bool Session::carry_feature_slots(Session& s, int T, int src_card, int dst_card)
 }
 
 std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::string& err) {
+    if (model.tp2()) return make_tp2_session(model, err);
     auto s = std::make_unique<Session>(model);
     if (!s->init(err)) return nullptr;
     return s;
