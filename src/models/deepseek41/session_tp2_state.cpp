@@ -924,14 +924,22 @@ model::Result tp2_prefill_chunk(DsModel& m, const model::PrefillRequest& r, cons
     }
     if (drafter && dfeat_drafter) {
         const int n_embd = m.geo().n_embd, ff = drafter->feature_floats();
-        prefill->layer_tap = [drafter, feat_first, dfeat_drafter, n_embd, ff, &tap_rows](int il, const float* x,
-                                                                                         int T, void* st) {
-            if (il == feat_first) drafter->after_staging(st);
+        // run() reads the call in sub-chunks: the rows of its last kDsparkWindow tokens land side by side in dfeat_drafter.
+        // `row0` is the running sub-chunk's first token in the call, `next` the one after it
+        const int tail = std::max(r.n_tokens - kDsparkWindow, 0);
+        prefill->layer_tap = [drafter, feat_first, dfeat_drafter, n_embd, ff, tail, &tap_rows, row0 = 0, next = 0](
+                                 int il, const float* x, int T, void* st) mutable {
+            if (il == feat_first) {
+                drafter->after_staging(st);
+                row0 = next;
+                next += T;
+            }
             const int slot = drafter->feature_slot(il);
-            if (slot < 0) return;
-            tap_rows = std::min(T, kDsparkWindow);
-            dspark_hc_mean(x + (size_t) (T - tap_rows) * (size_t) kHcMult * (size_t) n_embd, tap_rows, n_embd,
-                           dfeat_drafter + (size_t) slot * (size_t) n_embd, ff, st);
+            if (slot < 0 || next <= tail) return;
+            const int skip = std::max(tail - row0, 0), at = row0 + skip - tail;
+            tap_rows = next - tail;
+            dspark_hc_mean(x + (size_t) skip * (size_t) kHcMult * (size_t) n_embd, T - skip, n_embd,
+                           dfeat_drafter + (size_t) at * (size_t) ff + (size_t) slot * (size_t) n_embd, ff, st);
         };
     } else {
         prefill->layer_tap = nullptr;

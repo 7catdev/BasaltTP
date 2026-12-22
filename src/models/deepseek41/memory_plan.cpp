@@ -17,6 +17,10 @@
 
 namespace basalt::models::deepseek41 {
 
+/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
+/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
+uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
+
 // Both cards hold every layer: the same caches, a part each of the dense tensors (tp_shard_of), and slots for different
 // experts; the RAM holds every expert.
 void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p) {
@@ -43,10 +47,11 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
         if (s.place == DsTpPlace::Cols) stage += t.bytes;
     }
     // the drafter on its card, with a whole output matrix of its own beside a striped head (dspark_load.cpp)
-    uint64_t drafter = 0;
+    uint64_t drafter = 0, drafter_vhead = 0;
     if (req.draft && !m.pack_.dspark.empty()) {
         if (!dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, drafter, err)) refuse(err);
         if (m.tp_shard_.dspark_full_head) drafter += core::cuda_malloc_bytes(m.pack_.find("output.weight")->bytes);
+        drafter_vhead = tp_dspark_vhead_bytes(m.pack_, m.tp_shard_);
     }
     const int drafter_dev = req.drafter_device >= 0 ? req.drafter_device : ask.cards[0].device;
 
@@ -79,7 +84,7 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
         c.workspace = m.session_bytes();
         if (drafter > 0 && room.device == drafter_dev) {
             c.weights += drafter;
-            c.workspace += kDrafterScratch;
+            c.workspace += kDrafterScratch + drafter_vhead;
         }
         // the links' mailboxes, the kernels loaded late, and the page tables of the pinned experts
         c.runtime = kTpLinkReserveBytes + modules + core::pin_mapping_bytes(ram);
