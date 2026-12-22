@@ -1,6 +1,6 @@
 // src/models/deepseek41/session_tp2_opt.hpp - what the TP=2 decode session (session_tp2.cpp) keeps outside its class: the
 // session_tp2_state.cpp entry points, the per-rank layer graphs, and the lossy decode routing (--route-prior,
-// --route-tail-skip, the confidence-skip experiment).
+// --route-tail-skip, and the experiments BASALT_CONF_SKIP, BASALT_ACCEPT_MOE and BASALT_TAIL_SKIP_LAYERS).
 #pragma once
 
 #include "basalt/core/graph.hpp"
@@ -15,6 +15,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/session_tp2.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -265,120 +266,164 @@ struct Tp2LayerStats {
 
 /// The opt-in routing changes of a decode window. Prompts, and a run with --diag-tier-frozen, route as the model does.
 ///   prior   both routers prefer the experts either card holds, from one table in the same bytes on both cards
-///   tail    kernels::route_tail_skip's rule, applied on the host to the ids both ranks then share
+///   tail    kernels::route_tail_skip's rule, applied on the host to the ids both ranks then share. BASALT_TAIL_SKIP_LAYERS
+///           ("0-19:4,20-39:2") gives the layers it names a rank of their own (0: none is dropped there)
 ///   conf    BASALT_CONF_SKIP=P (experiment): in a row that checks a draft the confidence head gives P or more, the picks from
-///           place BASALT_CONF_SKIP_RANK (3) down are dropped when no card holds them and no other row needs them
+///           place BASALT_CONF_SKIP_RANK (3) down by router weight are dropped when no card holds them and no other row needs them
+///   accept  BASALT_ACCEPT_MOE=P (experiment): an expert no card holds is dropped when, in every row t that names it, it is not
+///           the row's heaviest and (its share of the row's weight) * reach[t] < P. reach[t] is the chance that row t counts at
+///           all: the product of the confidences of the drafts before it, 1 for the anchor and past a draft without one
+/// The places are taken from the weights before any drop. Without the weights nothing but `prior` changes a window.
 struct Tp2RouteSkips {
-    float prior = 0.0f, conf = 0.0f;
+    float prior = 0.0f, conf = 0.0f, accept = 0.0f;
     int tail = 0, conf_rank = 3;
+    std::vector<int> tail_at;                ///< [layer] BASALT_TAIL_SKIP_LAYERS: its own rank, -1: `tail`; empty: unset
     bool live = false;                       ///< the running window is a decode window that may change its routing
     bool row_skip[kMaxT] = {};
+    float reach[kMaxT] = {};
     int32_t *h_held = nullptr, *d_held[2] = {};      ///< [n_layers * n_expert] 0: a card holds it, -1: none does
-    float *h_w = nullptr, *d_w_host = nullptr;       ///< [T * k] mapped: rank 0's router weights (`tail` ranks by them)
+    float *h_w = nullptr, *d_w_host = nullptr;       ///< [T * k] mapped: rank 0's router weights (needs_weights())
     uint64_t held_epoch = ~0ull;             ///< the owner table's epoch in d_held
     unsigned long long counts[6] = {};       ///< core::route_report's
-    unsigned long long conf_checked = 0, conf_dropped = 0;
+    unsigned long long conf_checked = 0, conf_dropped = 0, accept_checked = 0, accept_dropped = 0;
     Tp2LayerStats stats;
-    std::vector<int32_t> picks;              ///< `conf`: [layer][T * k] the ids before its drops, which the policy counts
+    std::vector<int32_t> picks;              ///< `conf`, `accept`: [layer][T * k] the ids before their drops, which the policy counts
 
-    void open(const model::RouteFlags& f, bool frozen, int n_layers) {
-        if (const char* s = std::getenv("BASALT_CONF_SKIP"); s && *s) conf = std::clamp((float) std::atof(s), 0.0f, 1.0f);
+    /// The flags and the environment.
+    void parse(const model::RouteFlags& f, bool frozen, int n_layers) {
+        const auto unit = [](const char* name) {
+            const char* s = std::getenv(name);
+            const float v = s ? (float) std::atof(s) : 0.0f;
+            return v > 0.0f ? std::min(v, 1.0f) : 0.0f;
+        };
+        conf = unit("BASALT_CONF_SKIP"), accept = unit("BASALT_ACCEPT_MOE");
         if (const char* s = std::getenv("BASALT_CONF_SKIP_RANK"); s && *s) conf_rank = std::clamp(std::atoi(s), 0, 8);
-        stats.open(n_layers);
+        if (const char* s = std::getenv("BASALT_TAIL_SKIP_LAYERS"); s && *s && !parse_tail_layers(s, n_layers, tail_at))
+            log::warn("basalt deepseek41", "tp2: BASALT_TAIL_SKIP_LAYERS=%s is ignored: want first-last:rank,... within layers 0-%d", s, n_layers - 1);
         prior = std::max(f.prior, 0.0f), tail = std::max(f.tail_skip, 0);
-        if (frozen && (prior > 0.0f || tail > 0 || conf > 0.0f)) {
-            log::warn("basalt deepseek41", "tp2: a frozen expert tier routes losslessly: route-prior, route-tail-skip and conf skip are off");
-            prior = conf = 0.0f, tail = 0;
+        if (frozen && any()) {
+            log::warn("basalt deepseek41", "tp2: a frozen expert tier routes losslessly: route-prior, route-tail-skip, conf skip and accept moe are off");
+            prior = 0.0f, drop_nothing();
         }
-        if (conf > 0.0f) {
-            log::info("basalt deepseek41", "conf skip experiment: thresh=%.2f rank>=%d", (double) conf, conf_rank);
-            picks.assign((size_t) n_layers * (size_t) kWindowRowPtrs, -1);
-        }
+        if (conf > 0.0f) log::info("basalt deepseek41", "conf skip experiment: thresh=%.2f rank>=%d by weight", (double) conf, conf_rank);
+        if (accept > 0.0f) log::info("basalt deepseek41", "accept moe experiment: thresh=%.4f", (double) accept);
+        if (conf > 0.0f || accept > 0.0f) picks.assign((size_t) n_layers * (size_t) kWindowRowPtrs, -1);
+    }
+    void open(const model::RouteFlags& f, bool frozen, int n_layers) {
+        stats.open(n_layers);
+        parse(f, frozen, n_layers);
+        if (!needs_weights() || tail > 0 || stats.on) return;   // the session makes h_w for those two, and frees it always
+        if (cudaHostAlloc((void**) &h_w, (size_t) kWindowRowPtrs * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**) &d_w_host, h_w, 0) == cudaSuccess) return;
+        (void) cudaGetLastError();
+        log::warn("basalt deepseek41", "tp2: no pinned memory for the router weights: tail skip by layer, conf skip and accept moe are off");
+        drop_nothing();
+    }
+    void drop_nothing() { conf = accept = 0.0f, tail = 0, tail_at.clear(), picks.clear(); }
+    /// The first rank layer il's tail skip drops, 0: none.
+    int tail_of(int il) const {
+        const int own = (size_t) il < tail_at.size() ? tail_at[(size_t) il] : -1;
+        return own >= 0 ? own : tail;
+    }
+    /// Whether a drop ranks by the router weights, so rank 0 has to copy them to `h_w`.
+    bool needs_weights() const {
+        return tail > 0 || conf > 0.0f || accept > 0.0f || std::any_of(tail_at.begin(), tail_at.end(), [](int r) { return r > 0; });
     }
     /// Whether rank 0 copies its router weights to `h_w` in this window.
-    bool copies_weights(bool in_prompt) const { return (live && tail > 0) || (stats.on && !in_prompt); }
-    bool any() const { return prior > 0.0f || tail > 0 || conf > 0.0f; }
+    bool copies_weights(bool in_prompt) const { return (live && needs_weights()) || (stats.on && !in_prompt); }
+    bool any() const { return prior > 0.0f || needs_weights(); }
 
-    /// Starts a window of `T` rows at `pos`: which rows check a draft the confidence head trusts. d.conf[i] is the chance
-    /// that d.token[i] is accepted. The window is the anchor and then the drafts (tokens[t] == d.token[t - 1]), and row t
-    /// scores the position after tokens[t], so what it decides is d.token[t]: d.conf[t] is row t's. The last row checks no
-    /// draft (its pick goes out unverified) and is never skipped, nor is a row past a token that is not the drafter's.
+    /// Starts a window of `T` rows at `pos`: which rows check a draft the confidence head trusts, and how likely each row is
+    /// reached. d.conf[i] is the chance that d.token[i] is accepted. The window is the anchor and then the drafts (tokens[t] ==
+    /// d.token[t - 1]), and row t scores the position after tokens[t], so what it decides is d.token[t]: d.conf[t] is row t's.
+    /// The last row checks no draft (its pick goes out unverified) and is never skipped, nor is a row past a token that is not
+    /// the drafter's. A suffix or series draft has no confidence, so it lowers no reach.
     void begin(bool decode, const int32_t* tokens, int T, int64_t pos, const DsparkDraft& d) {
         live = decode && any();
         std::fill(std::begin(row_skip), std::end(row_skip), false);
-        if (!live || conf <= 0.0f || d.pos != pos || d.anchor != tokens[0]) return;
-        for (int t = 0; t + 1 < T && t < d.n && d.token[t] == tokens[t + 1]; ++t) row_skip[t] = d.conf[t] >= conf;
+        std::fill(std::begin(reach), std::end(reach), 1.0f);
+        if (!live || (conf <= 0.0f && accept <= 0.0f) || d.pos != pos || d.anchor != tokens[0]) return;
+        int t = 0;
+        for (; t + 1 < T && t < d.n && d.token[t] == tokens[t + 1]; ++t) {
+            row_skip[t] = conf > 0.0f && d.conf[t] >= conf;
+            reach[t + 1] = reach[t] * std::clamp(d.conf[t], 0.0f, 1.0f);
+        }
+        for (; t + 1 < T; ++t) reach[t + 1] = reach[t];
     }
 
     /// Drops picks of layer il's window from `ids` [T * K] (-1) before anything is fetched, computed or summed for them.
     void apply(int il, int T, int K, int n_expert, int32_t* ids, const std::vector<uint8_t>& is_cpu) {
         if (!live) return;
-        const int n = T * K;
-        const auto miss = [&](int32_t e) { return e >= 0 && e < n_expert && is_cpu[(size_t) e] != 0; };
-        if (tail > 0) {
-            int32_t was[kWindowRowPtrs];
-            uint8_t low[kWindowRowPtrs];
-            for (int i = 0; i < n; ++i) was[i] = ids[i], low[i] = kernels::route_weight_rank(h_w, i, K) >= tail;
-            for (int i = 0; i < n; ++i) {
-                const bool m = miss(was[i]), drop = kernels::route_tail_drop(was, low, n, i, m);
-                ++counts[0], counts[1] += m, counts[2] += drop;
-                if (drop) ids[i] = -1;
-            }
-        }
-        if (conf > 0.0f) {
-            int32_t* was = picks.data() + (size_t) il * (size_t) kWindowRowPtrs;
-            std::copy(ids, ids + n, was);
-            for (int i = 0; i < n; ++i) {
-                if (!miss(was[i]) || std::find(was, was + i, was[i]) != was + i) continue;   // each missed expert once
-                bool drop = true;
-                for (int j = i; drop && j < n; ++j) drop = was[j] != was[i] || (row_skip[j / K] && j % K >= conf_rank);
-                ++conf_checked, conf_dropped += drop;
-                for (int j = i; drop && j < n; ++j) if (was[j] == was[i]) ids[j] = -1;
-            }
-        }
+        drop(il, T, K, ids, h_w, [&](int32_t e) { return e >= 0 && e < n_expert && is_cpu[(size_t) e] != 0; }, [](int) {});
     }
-    /// The picks the promotion policy counts: an expert the confidence skip dropped is still wanted, as on one card.
+    /// The picks the promotion policy counts: an expert these experiments dropped is still wanted, as on one card.
     const int32_t* counted(int il, const int32_t* saved) const {
-        return live && conf > 0.0f ? picks.data() + (size_t) il * (size_t) kWindowRowPtrs : saved;
+        return live && !picks.empty() ? picks.data() + (size_t) il * (size_t) kWindowRowPtrs : saved;
     }
     /// Doorbell-thread variant of apply(): `ids_m` holds CPU-miss expert IDs (-1 for GPU hits and inactive slots)
     /// and `rw_host` holds all T*K router weights. Only CPU-owned misses are dropped (rank-consistent with Rank 1).
     /// Sets `dropped[i] = 1` for every slot cleared to -1 so the caller zeros `host_rows[i * width]`.
-    void apply_doorbell(int T, int K, int n_expert, int32_t* ids_m, const float* rw_host, uint8_t* dropped) {
-        const int n = T * K;
-        std::fill_n(dropped, n, (uint8_t) 0);
+    void apply_doorbell(int il, int T, int K, int n_expert, int32_t* ids_m, const float* rw_host, uint8_t* dropped) {
+        std::fill_n(dropped, T * K, (uint8_t) 0);
         if (!live) return;
-        const auto miss = [&](int32_t e) { return e >= 0 && e < n_expert; };
-        if (tail > 0 && rw_host) {
-            int32_t was[kWindowRowPtrs];
-            uint8_t low[kWindowRowPtrs];
-            for (int i = 0; i < n; ++i) was[i] = ids_m[i], low[i] = kernels::route_weight_rank(rw_host, i, K) >= tail;
-            for (int i = 0; i < n; ++i) {
-                const bool m = miss(was[i]), drop = kernels::route_tail_drop(was, low, n, i, m);
-                ++counts[0], counts[1] += m, counts[2] += drop;
-                if (drop) ids_m[i] = -1, dropped[i] = 1;
-            }
-        }
-        if (conf > 0.0f) {
-            int32_t was[kWindowRowPtrs];
-            std::copy_n(ids_m, n, was);
-            for (int i = 0; i < n; ++i) {
-                if (!miss(was[i]) || std::find(was, was + i, was[i]) != was + i) continue;
-                bool drop = true;
-                for (int j = i; drop && j < n; ++j) drop = was[j] != was[i] || (row_skip[j / K] && j % K >= conf_rank);
-                ++conf_checked, conf_dropped += drop;
-                for (int j = i; drop && j < n; ++j) if (was[j] == was[i]) ids_m[j] = -1, dropped[j] = 1;
-            }
-        }
+        drop(il, T, K, ids_m, rw_host, [&](int32_t e) { return e >= 0 && e < n_expert; }, [&](int i) { dropped[i] = 1; });
     }
 
     void report(int K) const {
         stats.report(K);
-        for (const std::string& line : core::route_report(counts, tail, prior))
+        for (const std::string& line : core::route_report(counts, tail_at.empty() ? tail : 0, prior))
             log::info("basalt deepseek41", "TIER final: %s", line.c_str());
+        if (!tail_at.empty() && counts[0] > 0)
+            log::info("basalt deepseek41", "TIER final: tail skip by layer (%d elsewhere): %llu of %llu routed entries no GPU held dropped (%.1f%%)",
+                      tail, counts[2], counts[1], counts[1] > 0 ? 100.0 * (double) counts[2] / (double) counts[1] : 0.0);
         if (conf > 0.0f && conf_checked > 0)
             log::info("basalt deepseek41", "conf skip experiment: thresh=%.2f rank>=%d dropped %llu / %llu missed experts (%.1f%%)",
                       (double) conf, conf_rank, conf_dropped, conf_checked, 100.0 * (double) conf_dropped / (double) conf_checked);
+        if (accept > 0.0f && accept_checked > 0)
+            log::info("basalt deepseek41", "accept moe experiment: thresh=%.4f dropped %llu / %llu missed experts (%.1f%%)",
+                      (double) accept, accept_dropped, accept_checked, 100.0 * (double) accept_dropped / (double) accept_checked);
+    }
+
+private:
+    template <class Miss, class Gone>
+    void drop(int il, int T, int K, int32_t* ids, const float* w, Miss&& miss, Gone&& gone) {
+        const int n = T * K, tail_rank = tail_of(il);
+        if (!picks.empty()) std::copy_n(ids, n, picks.data() + (size_t) il * (size_t) kWindowRowPtrs);
+        if (!w || (tail_rank <= 0 && picks.empty())) return;
+        int32_t was[kWindowRowPtrs];
+        uint8_t place[kWindowRowPtrs], low[kWindowRowPtrs];
+        for (int i = 0; i < n; ++i) place[i] = (uint8_t) kernels::route_weight_rank(w, i, K);
+        if (tail_rank > 0) {
+            for (int i = 0; i < n; ++i) was[i] = ids[i], low[i] = place[i] >= tail_rank;
+            for (int i = 0; i < n; ++i) {
+                const bool m = miss(was[i]), d = kernels::route_tail_drop(was, low, n, i, m);
+                ++counts[0], counts[1] += m, counts[2] += d;
+                if (d) ids[i] = -1, gone(i);
+            }
+            if (!picks.empty()) std::copy_n(ids, n, picks.data() + (size_t) il * (size_t) kWindowRowPtrs);
+        }
+        // Drops each missed expert that is `low` in every slot naming it.
+        const auto each = [&](unsigned long long& checked, unsigned long long& cut) {
+            std::copy_n(ids, n, was);
+            for (int i = 0; i < n; ++i) {
+                if (!miss(was[i]) || std::find(was, was + i, was[i]) != was + i) continue;
+                const bool d = kernels::route_tail_drop(was, low, n, i, true);
+                ++checked, cut += d;
+                for (int j = i; d && j < n; ++j) if (was[j] == was[i]) ids[j] = -1, gone(j);
+            }
+        };
+        if (conf > 0.0f) {
+            for (int i = 0; i < n; ++i) low[i] = row_skip[i / K] && place[i] >= conf_rank;
+            each(conf_checked, conf_dropped);
+        }
+        if (accept > 0.0f) {
+            for (int t = 0; t < T; ++t) {
+                float sum = 0.0f;
+                for (int j = t * K; j < (t + 1) * K; ++j) sum += w[j];
+                for (int j = t * K; j < (t + 1) * K; ++j) low[j] = place[j] >= 1 && w[j] * reach[t] < accept * sum;
+            }
+            each(accept_checked, accept_dropped);
+        }
     }
 };
 

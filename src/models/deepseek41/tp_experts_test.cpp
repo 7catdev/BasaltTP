@@ -554,8 +554,73 @@ void test_skips() {
     const std::vector<int32_t> in3 = {3, 8, 9, 1, 2, 8, 1, 2, 3};
     ids = in3;
     c.apply(0, 3, 3, 10, ids.data(), cpu);
+    CHECK(ids == in3 && c.conf_checked == 0);             // no weights, no drop
+    float w3[9] = {.2f, .3f, .5f, .5f, .3f, .2f, .5f, .3f, .2f};
+    c.h_w = w3;
+    c.apply(0, 3, 3, 10, ids.data(), cpu);
+    CHECK(ids == in3 && c.conf_checked == 2 && c.conf_dropped == 0);   // 9 is in the last slot but leads row 0 by weight
+    c.conf_checked = 0, std::swap(w3[0], w3[2]);
+    c.apply(0, 3, 3, 10, ids.data(), cpu);
     CHECK((ids == std::vector<int32_t>{3, 8, -1, 1, 2, 8, 1, 2, 3}));   // row 1 needs 8
     CHECK(c.conf_checked == 2 && c.conf_dropped == 1 && std::equal(in3.begin(), in3.end(), c.counted(0, ids.data())));
+
+    // the doorbell sees the misses alone and drops the same
+    std::vector<int32_t> bell = {-1, 8, 9, -1, -1, 8, -1, -1, -1};
+    uint8_t gone[9];
+    c.apply_doorbell(0, 3, 3, 10, bell.data(), w3, gone);
+    CHECK((bell == std::vector<int32_t>{-1, 8, -1, -1, -1, 8, -1, -1, -1}) && gone[2] == 1 && std::count(gone, gone + 9, 1) == 1);
+}
+
+// AcceptMoE, the tail skip by layer, and what they take from the environment.
+void test_accept() {
+    const std::vector<uint8_t> cpu = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1};
+    const int32_t toks[4] = {5, 6, 7, 3};
+    ds::DsparkDraft d{};
+    d.n = 3, d.pos = 40, d.anchor = 5, d.token[0] = 6, d.token[1] = 7, d.token[2] = 8, d.conf[0] = 0.5f, d.conf[1] = 0.4f, d.conf[2] = 0.1f;
+    ds::Tp2RouteSkips a;
+    CHECK(!a.any() && !a.needs_weights());
+    a.accept = 0.15f, a.picks.assign(ds::kWindowRowPtrs, -1);
+    CHECK(a.any() && a.needs_weights() && !a.copies_weights(false));
+    a.begin(true, toks, 4, 41, d);
+    CHECK(a.copies_weights(false) && std::all_of(a.reach, a.reach + 4, [](float r) { return r == 1.0f; }));   // drafts of another kind
+    a.begin(true, toks, 4, 40, d);
+    CHECK(a.reach[0] == 1.0f && a.reach[1] == 0.5f && std::abs(a.reach[2] - 0.2f) < 1e-6f && a.reach[3] == a.reach[2]);   // 3 is not a draft
+    CHECK(!a.row_skip[0]);
+    // weights at twice their share: only the share counts
+    float w[12] = {1.2f, .4f, .4f, 1.2f, .5f, .3f, 1.f, .6f, .4f, .4f, 1.f, .6f};
+    a.h_w = w;
+    const std::vector<int32_t> in = {1, 2, 8, 1, 2, 9, 3, 9, 8, 1, 8, 2};
+    std::vector<int32_t> ids = in;
+    a.apply(0, 4, 3, 10, ids.data(), cpu);
+    // 9: .15 * .5 and .3 * .2 are below; 8: .2 in the anchor row is not
+    CHECK((ids == std::vector<int32_t>{1, 2, 8, 1, 2, -1, 3, -1, 8, 1, 8, 2}) && a.accept_checked == 2 && a.accept_dropped == 1);
+    CHECK(std::equal(in.begin(), in.end(), a.counted(0, ids.data())));
+    a.accept = 1.0f, ids = in;
+    a.apply(0, 4, 3, 10, ids.data(), cpu);
+    CHECK(ids[1] == 2 && ids[5] == -1 && ids[2] == 8 && ids[10] == 8);   // 8 leads row 3; what a card holds stays
+
+    ds::Tp2RouteSkips l;
+    l.tail = 2, l.tail_at = {1, 0, -1}, l.h_w = w, l.live = true;
+    const auto left = [&](int il) { std::vector<int32_t> v = {1, 8, 9}; l.apply(il, 1, 3, 10, v.data(), cpu); return v; };
+    CHECK((left(0) == std::vector<int32_t>{1, -1, -1}) && (left(1) == std::vector<int32_t>{1, 8, 9}));
+    CHECK((left(2) == std::vector<int32_t>{1, 8, -1}));   // the layer it does not name: the uniform rank
+
+    const auto env = [](const char* conf, const char* acc, const char* tail) {
+        setenv("BASALT_CONF_SKIP", conf, 1), setenv("BASALT_ACCEPT_MOE", acc, 1), setenv("BASALT_TAIL_SKIP_LAYERS", tail, 1);
+    };
+    basalt::model::RouteFlags f{};
+    const auto parsed = [&](bool frozen) { ds::Tp2RouteSkips s; s.parse(f, frozen, 40); return s; };
+    env("", "", "");
+    CHECK(!parsed(false).any() && parsed(false).picks.empty());
+    env("", "1.5", "");
+    CHECK(parsed(false).accept == 1.0f && parsed(false).needs_weights() && !parsed(false).picks.empty() && !parsed(true).any());
+    env("0.9", "-1", "");
+    CHECK(parsed(false).conf == 0.9f && parsed(false).accept == 0.0f && parsed(false).needs_weights());
+    env("", "nan", "0-19:4,20-39:2");
+    CHECK(parsed(false).accept == 0.0f && parsed(false).tail_of(19) == 4 && parsed(false).tail_of(20) == 2 && !parsed(true).any());
+    env("", "", "0-40:4");
+    CHECK(!parsed(false).any());
+    unsetenv("BASALT_CONF_SKIP"), unsetenv("BASALT_ACCEPT_MOE"), unsetenv("BASALT_TAIL_SKIP_LAYERS");
 }
 
 }  // namespace
@@ -564,7 +629,8 @@ int main() {
     const std::pair<const char*, void (*)()> tests[] = {{"spans", test_spans},     {"seed", test_seed},     {"open", test_open},
                                                         {"promote", test_promote}, {"frozen", test_frozen}, {"lend", test_lend},
                                                         {"bus", test_bus},         {"cpu rows", test_cpu},
-                                                        {"skips", test_skips},     {"by bytes", test_by_bytes}};
+                                                        {"skips", test_skips},     {"accept", test_accept},
+                                                        {"by bytes", test_by_bytes}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;
         fn();

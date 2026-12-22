@@ -708,7 +708,7 @@ private:
             router(rv.normed, (const float*) gate_t->ptr, wf(r, il, "exp_probs_b.bias"), T, ra, rv.rlogits, rv.rids, rv.rw, rv.stream);
         if (r == 0) {
             copy_words(rv.rids, d_log_ + (size_t) il * (size_t) n_ids, n_ids, rv.stream);
-            if (route_ && route_->tail > 0) copy_words(rv.rw, route_->d_w_host, n_ids, rv.stream);
+            if (route_ && route_->needs_weights()) copy_words(rv.rw, route_->d_w_host, n_ids, rv.stream);
         }
         // Plan + ring doorbell BEFORE local/shared experts so PCIe DMAs and CPU misses overlap GPU compute.
         Ds41PlanV8Args pa{};
@@ -861,7 +861,7 @@ private:
         const int slot = layer & 1;
         bool any_cpu = false;
         for (int p = 0; p < pairs; ++p) { ids_work_[p] = h_ids_m_[p]; any_cpu |= (ids_work_[p] >= 0); }
-        if (route_ && any_cpu) route_->apply_doorbell(T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
+        if (route_ && any_cpu) route_->apply_doorbell(layer, T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
         else std::fill_n(dropped_.data(), pairs, (uint8_t) 0);
         const int n_fetch = any_cpu ? ex_->plan_fetch(layer, ids_work_.data(), T, fp_) : 0;
         const bool has_fetch = n_fetch > 0;
@@ -940,7 +940,7 @@ private:
                 } else {
                     const int pairs = T * k_;
                     std::copy_n(h_ids_m_, pairs, ids_work_.data());
-                    if (route_) route_->apply_doorbell(T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
+                    if (route_) route_->apply_doorbell(layer, T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
                     for (int p = 0; p < pairs; ++p)
                         if (route_ && dropped_[(size_t) p])
                             std::memset(h_host_rows_ + (size_t) p * (size_t) width_, 0, (size_t) width_ * sizeof(float));

@@ -104,8 +104,19 @@ inline SolePlan choose_sole(const SoleInput& in) {
 
 constexpr size_t kRescuesPerCard = 8;    // the most rescues of a card a pass
 constexpr size_t kHomesOut = 16;         // the most homes that wait for a rescue, free or parked
-constexpr int64_t kRehomeMargin = 4;     // the lookups a donor leads the sole copy by that gets its home
+constexpr int kRehomeHot = 64;           // the hottest experts a pass looks for donors among
+constexpr int kRehomeMargin = 4;         // the lookups a donor leads the sole copy by that gets its home
 constexpr int kRescueFailures = 8;       // failed batches after which the store stops re-homing
+
+/// How re-homing picks its donors (read once in DsTpExpertStore::open()).
+struct RehomeCfg {
+    int hot = kRehomeHot;         ///< BASALT_TP2_REHOME_HOT, 16..1024
+    int margin = kRehomeMargin;   ///< BASALT_TP2_REHOME_MARGIN, 1..256
+};
+
+inline RehomeCfg parse_rehome_env() {
+    return {env_int("BASALT_TP2_REHOME_HOT", 16, 1024, kRehomeHot), env_int("BASALT_TP2_REHOME_MARGIN", 1, 256, kRehomeMargin)};
+}
 
 /// The homes no expert has. Sizes stay as the start made them: a home is never split or joined, so nothing fragments, and it
 /// takes any expert up to its size. One that was just given up is parked first: a card may still read it.
@@ -169,14 +180,14 @@ inline void pick_rescues(std::vector<RehomeCand>& cold, HomePool& pool, const bo
     cold.resize(keep);
 }
 /// The donors whose homes the coldest sole copies need, past the first `served` of them that homes wait for already, `most` at
-/// most: the hottest that holds the sole copy and leads it by the margin. `may(donor)`: its layer can spare one more.
+/// most: the hottest that holds the sole copy and leads it by `margin` lookups. `may(donor)`: its layer can spare one more.
 template <class May>
 inline std::vector<int32_t> pick_donors(const std::vector<RehomeCand>& cold, const std::vector<RehomeCand>& hot, size_t served,
-                                        size_t most, May&& may) {
+                                        size_t most, May&& may, int margin = kRehomeMargin) {
     std::vector<int32_t> out;
     std::vector<uint8_t> used(hot.size(), 0);
     for (size_t i = served; i < cold.size() && out.size() < most; ++i)
-        for (size_t k = 0; k < hot.size() && hot[k].score >= cold[i].score + kRehomeMargin * kScoreOne; ++k) {
+        for (size_t k = 0; k < hot.size() && hot[k].score >= cold[i].score + (int64_t) margin * kScoreOne; ++k) {
             if (used[k] || hot[k].room < cold[i].room) continue;
             used[k] = 1;
             if (!may(hot[k].idx)) continue;

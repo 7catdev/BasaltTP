@@ -452,13 +452,15 @@ inline bool queue_raw_copies_impl(cudaStream_t st, const std::vector<void*>& dst
 }
 
 /// Selects and deals CPU-owned pinned misses across both cards' scratch banks under the global `bus_share` budget.
+/// `leaves(idx)`: the expert has a RAM copy, so a promotion may replace it; a sole copy sets no bar to beat.
+template <class Leaves>
 inline int select_fetch_plan(int layer, int NE, int T, const int32_t* ids, int n_ids, const uint8_t* owner,
                              const uint64_t* blob_bytes_arr, const uint16_t* looks, const uint32_t* weight,
                              int admit_margin, const uint64_t* stamp, uint64_t pass0, bool has_free_room, float bus_share,
                              float bus_cap, uint32_t& probe_tick,
                              uint8_t* const bank_slot_ptr[2], const uint64_t bank_bytes[2],
                              std::vector<FetchCand>& cands, std::vector<int32_t>& pos_map,
-                             DsTpExpertStore::FetchPlan& out) {
+                             DsTpExpertStore::FetchPlan& out, Leaves&& leaves) {
     const size_t base = (size_t) layer * (size_t) NE;
     cands.clear();
     for (int i = 0; i < n_ids; ++i) {
@@ -485,7 +487,7 @@ inline int select_fetch_plan(int layer, int NE, int T, const int32_t* ids, int n
     int64_t min_score = kNoVictim;
     if (!has_free_room) {
         for (size_t x = base; x < base + (size_t) NE; ++x)
-            if (owner[x] != kDsOwnerCpu && stamp[x] <= pass0) min_score = std::min(min_score, score_of(looks[x], weight[x]));
+            if (owner[x] != kDsOwnerCpu && stamp[x] <= pass0 && leaves(x)) min_score = std::min(min_score, score_of(looks[x], weight[x]));
     }
     for (FetchCand& c : cands) {
         const size_t idx = base + (size_t) c.expert;

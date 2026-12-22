@@ -46,6 +46,9 @@ struct DsTpExpertStore::Impl {
     uint64_t sole_bytes = 0;
     // re-homing (BASALT_TP2_REHOME): both experts stay on their cards, so no owner changes
     bool rehome_on = false;
+    RehomeCfg rehome_cfg;
+    std::vector<uint8_t> moved;            // [idx] its RAM copy was given away or came back before
+    int64_t stat_moved_again = 0, stat_sole_looks = 0;   // such moves of a `moved` expert; lookups of sole copies
     uint64_t line[2] = {0, 0};             // a donor ends below its card's loan line, as every sole copy does
     std::vector<uint64_t> sole_len;        // [l] the sole copies' arena bytes
     HomePool pool_homes;
@@ -188,7 +191,7 @@ struct DsTpExpertStore::Impl {
         for (const Rescue& x : landing[r]) {
             const size_t idx = (size_t) x.idx;
             inflight_flag[idx] = 0;
-            if (landed) home_[idx] = x.to, count_sole(idx, -1), ++stat_rescued;
+            if (landed) home_[idx] = x.to, count_sole(idx, -1), ++stat_rescued, count_move(idx);
             else pool_homes.put(x.to);
         }
         if (!landed && !landing[r].empty() && ++stat_rescue_failed == kRescueFailures) {
@@ -196,6 +199,10 @@ struct DsTpExpertStore::Impl {
             log::warn(kTag, "tensor-mode experts: re-homing is off after %d failed copies to RAM", kRescueFailures);
         }
         landing[r].clear();
+    }
+    void count_move(size_t idx) {
+        if (moved.empty()) moved.assign(owner_.size(), 0);
+        stat_moved_again += moved[idx], moved[idx] = 1;
     }
     void count_sole(size_t idx, int by) {
         sole_n += by;
@@ -553,12 +560,12 @@ struct DsTpExpertStore::Impl {
             const int64_t s = score(i);
             any = any || s > 0;
             if (!home_[i].ptr) cold.push_back({(int32_t) i, r, s, stamp[i], blob_[i]});
-            else if (s >= kRehomeMargin * kScoreOne && off_[i] + len_[i] <= line[r])
+            else if (s >= (int64_t) rehome_cfg.margin * kScoreOne && off_[i] + len_[i] <= line[r])
                 hot.push_back({(int32_t) i, r, s, stamp[i], home_[i].cap});
         }
         if (!any) return;
         rehome_order(cold, 2 * kHomesOut + 2 * kRescuesPerCard, false);
-        rehome_order(hot, 4 * kHomesOut, true);
+        rehome_order(hot, (size_t) rehome_cfg.hot, true);
         pick_rescues(cold, pool_homes, copy_busy, landing);
         for (const std::vector<Rescue>& l : landing)
             for (const Rescue& x : l) inflight_flag[(size_t) x.idx] = 1;
@@ -569,10 +576,10 @@ struct DsTpExpertStore::Impl {
             count_sole((size_t) idx, 1);
             return true;
         };
-        for (const int32_t d : pick_donors(cold, hot, out, kHomesOut - std::min(out, kHomesOut), may)) {
+        for (const int32_t d : pick_donors(cold, hot, out, kHomesOut - std::min(out, kHomesOut), may, rehome_cfg.margin)) {
             pool_homes.park(home_[(size_t) d]);
             home_[(size_t) d] = {};
-            ++stat_donated;
+            ++stat_donated, count_move((size_t) d);
         }
     }
 
