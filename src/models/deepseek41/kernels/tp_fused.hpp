@@ -20,6 +20,11 @@ inline constexpr int kDs41TpMaxK = 8;              ///< max routed experts per t
 inline constexpr int kDs41TpMaxPairs = 128;        ///< kDs41TpMaxT * kDs41TpMaxK
 inline constexpr int kDs41TpMaxExperts = 512;      ///< max routed expert count supported by 9-bit ballot radix sort
 inline constexpr int kDs41TpDsparkMaxRows = 5;     ///< max rows per DSpark broadcast (kDsparkBlock)
+inline constexpr int kDs41TpSplit = 10;            ///< CTAs/row for T <= 4 (128 thr x 1 float4 = 512 floats/CTA)
+inline constexpr int kDs41TpSplitMaxT = 4;         ///< max T using row-split grid (T * 10 <= 40 CTAs)
+inline constexpr int kDs41TpSplitThreads = 128;    ///< 4 warps = 16 Q8_1 blocks per split CTA
+inline constexpr int kDs41TpRowSsFloats = 2 * kDs41TpMaxT * kDs41TpSplit;  ///< double-buffered partial ss [320]
+inline constexpr int kDs41TpRowCntWords = 2 * kDs41TpMaxT + 1;             ///< double-buffered counters + norm epoch [33]
 
 /// Wire format for TP=2 all-reduce and DSpark broadcast payloads inside TpSync's 4-slot ring.
 /// Both formats are rank-symmetric: each rank computes decode(encode(mine)) + decode(peer) in rank-0-first order.
@@ -36,6 +41,18 @@ struct Ds41MoeBell {
     uint32_t ticket;
     alignas(64) uint32_t done;
     uint32_t abort;
+};
+
+/// Mapped pinned host bus-fetch plan written by the doorbell thread and copied to local VRAM by ds41_doorbell_spin_plan.
+/// `pair_flag[p]` tells ds41_moe_merge_ar_hc where pair p comes from: 0=normal, 1=bus_rows[p], 2=skip (peer/dropped).
+struct Ds41BusPlan {
+    unsigned long long grp_ptr[kDs41TpMaxPairs];
+    int32_t grp_start[kDs41TpMaxPairs + 1];
+    int32_t n_groups;
+    int32_t ent_dst[kDs41TpMaxPairs];
+    int32_t ent_tok[kDs41TpMaxPairs];
+    int32_t ent_expert_ids[kDs41TpMaxPairs];
+    uint8_t pair_flag[kDs41TpMaxPairs];
 };
 
 /// Arguments for `ds41_tp_ar_hc_norm_q8` (640 threads, grid = T).
@@ -56,6 +73,8 @@ struct Ds41TpArHcNormQ8Args {
     float* cur = nullptr;                  ///< optional [T][5120] collapsed row before norm (may be null)
     float* out_norm = nullptr;             ///< [T][5120] normalized output row
     void* out_q8 = nullptr;                ///< optional [T][160] Q8_1 blocks (36 B each, may be null)
+    float* row_ss = nullptr;               ///< optional [kDs41TpRowSsFloats] deterministic split-norm scratch
+    uint32_t* row_cnt = nullptr;           ///< optional [kDs41TpRowCntWords] split-norm counters + epoch (zeroed)
     int T = 0;                             ///< 1..kDs41TpMaxT
     Ds41WireFormat wire = Ds41WireFormat::F32;
 };
@@ -79,6 +98,8 @@ struct Ds41TpArHcOnlyArgs {
 /// then fuses TP all-reduce + `hc_post`, and (when `out_norm != nullptr`) fuses `hc_pre_rms_norm` + optional `out_q8`.
 struct Ds41MoeMergeArHcArgs {
     const float* ex_rows = nullptr;        ///< [T * K][5120] local GPU routed expert outputs
+    const float* bus_rows = nullptr;       ///< optional [T * K][5120] local GPU bus-fetched expert outputs
+    const uint8_t* d_bus_mask = nullptr;   ///< optional [T * K]: 0=normal, 1=bus_rows, 2=skip (peer-fetched/dropped)
     const float* host_rows = nullptr;      ///< optional [T * K][5120] mapped host CPU miss outputs (ld.global.cv)
     const float* rw = nullptr;             ///< [T * K] router weights
     const int32_t* rids = nullptr;         ///< [T * K] routed expert IDs (-1 = inactive)
@@ -87,6 +108,7 @@ struct Ds41MoeMergeArHcArgs {
     const float* sh_out = nullptr;         ///< optional [T][5120] shared expert output to add
     Ds41MoeBell* bell = nullptr;           ///< optional Rank 0 host doorbell (null on Rank 1)
     const uint32_t* seq = nullptr;         ///< device ticket counter written by ds41_plan_v8_kernel (required if bell)
+    bool wait_bell_always = false;         ///< FG_BUS=1 on Rank 0: always wait bell->done so next layer cannot race
     int abort_every = 8;                   ///< poll period for bell->abort / sync.d_abort inside doorbell_spin_tp
     int T = 0;                             ///< 1..kDs41TpMaxT
     int K = 0;                             ///< 1..kDs41TpMaxK
@@ -105,6 +127,8 @@ struct Ds41MoeMergeArHcArgs {
     float* cur = nullptr;                  ///< optional [T][5120] collapsed row before norm
     float* out_norm = nullptr;             ///< optional [T][5120]; non-null enables fused hc_pre_rms_norm (+ out_q8)
     void* out_q8 = nullptr;                ///< optional [T][160] Q8_1 blocks (used when out_norm != null)
+    float* row_ss = nullptr;               ///< optional [kDs41TpRowSsFloats] deterministic split-norm scratch
+    uint32_t* row_cnt = nullptr;           ///< optional [kDs41TpRowCntWords] split-norm counters + epoch (zeroed)
 
     Ds41WireFormat wire = Ds41WireFormat::F32;
 };
@@ -137,7 +161,8 @@ struct Ds41PlanV8Args {
     float* x_host = nullptr;               ///< optional [T][x_width] mapped host activation buffer for CPU misses
     int x_width = kDs41TpWidth;
     Ds41MoeBell* bell = nullptr;           ///< optional Rank 0 host doorbell (null on Rank 1)
-    uint32_t* seq = nullptr;               ///< device ticket counter (required if bell != nullptr)
+    uint32_t* seq = nullptr;               ///< device ticket counter (required if bell != nullptr or always_ring)
+    bool always_ring = false;              ///< FG_BUS=1: bump seq (and ring bell on Rank 0) even when off_rows == 0
 };
 
 void ds41_tp_ar_hc_norm_q8(const Ds41TpArHcNormQ8Args& a, const kernels::TpSync& sync, void* stream);
@@ -156,5 +181,13 @@ void ds41_tp_dspark_bcast_bf16(const float* src, float* dst, int n, int width, c
 /// tp_detail::give_up on bell->abort). `ok_out` (optional [1]) receives 1 on done, 0 on abort.
 void ds41_doorbell_spin_tp(Ds41MoeBell* bell, const uint32_t* seq, const kernels::TpSync& sync, void* stream,
                            int abort_every = 8, uint32_t* ok_out = nullptr);
+
+/// 1-CTA (128-thread) TP-aware doorbell spin + copy of mapped `Ds41BusPlan` into local VRAM for `exl3_v8_dev`.
+/// When `h_plan->n_groups <= 0` or on abort, skips copying group/entry arrays and stores `*d_n_groups = 0`.
+void ds41_doorbell_spin_plan(Ds41MoeBell* bell, const uint32_t* seq, const Ds41BusPlan* h_plan,
+                             unsigned long long* d_grp_ptr, int32_t* d_grp_start, int32_t* d_n_groups,
+                             int32_t* d_ent_dst, int32_t* d_ent_tok, int32_t* d_ent_expert_ids,
+                             uint8_t* d_bus_mask, int pairs, const kernels::TpSync& sync, void* stream,
+                             int abort_every = 8);
 
 }  // namespace basalt::models::deepseek41

@@ -378,7 +378,7 @@ canonicalize_plan(const std::vector<unsigned long long>& ptr, const std::vector<
 void test_ar_hc_norm_and_only(Verdict& v) {
     for (Ds41WireFormat wire : {Ds41WireFormat::F32, Ds41WireFormat::BF16}) {
         const char* wname = wire == Ds41WireFormat::F32 ? "F32" : "BF16";
-        for (int T : {1, 2, 4, 16}) {
+        for (int T : {1, 2, 3, 4, 5, 16}) {
             const auto r0_h = randn((size_t) T * kDs41TpWidth, 100 + (uint32_t) T, 1.5f);
             const auto r1_h = randn((size_t) T * kDs41TpWidth, 200 + (uint32_t) T, 1.5f);
             auto x_h = randn((size_t) T * kDs41TpHcMult * kDs41TpWidth, 300 + (uint32_t) T, 0.8f);
@@ -403,7 +403,10 @@ void test_ar_hc_norm_and_only(Verdict& v) {
                 ms.reset(0, 1);
                 upload_peer_slot(ms, 1, rank == 0 ? r1_h : r0_h, wire);
                 Dev<float> d_in(rank == 0 ? r0_h : r1_h), d_out_ar(ref_ar.size()), d_x(x_h), d_x_out(ref_x2.size()),
-                    d_cur(ref_cur.size()), d_norm(ref_norm.size());
+                    d_cur(ref_cur.size()), d_norm(ref_norm.size()), d_row_ss(kDs41TpRowSsFloats);
+                Dev<uint32_t> d_row_cnt(kDs41TpRowCntWords);
+                d_row_ss.up(std::vector<float>(kDs41TpRowSsFloats, 0.0f));
+                d_row_cnt.up(std::vector<uint32_t>(kDs41TpRowCntWords, 0u));
                 Dev<uint8_t> d_q8((size_t) T * kDs41TpQ8Blocks * kDs41TpQ8BlockBytes);
                 Ds41TpArHcNormQ8Args a{};
                 a.in_local = d_in.p;
@@ -417,6 +420,8 @@ void test_ar_hc_norm_and_only(Verdict& v) {
                 a.cur = d_cur.p;
                 a.out_norm = d_norm.p;
                 a.out_q8 = d_q8.p;
+                a.row_ss = d_row_ss.p;
+                a.row_cnt = d_row_cnt.p;
                 a.T = T;
                 a.wire = wire;
                 ds41_tp_ar_hc_norm_q8(a, ms.sync, nullptr);
@@ -458,6 +463,43 @@ void test_ar_hc_norm_and_only(Verdict& v) {
             const float e_o_x2 = rms_rel_err(d_x.down(), ref_x2);
             std::printf("%s: rms_rel ar=%.3g x2=%.3g\n", label, e_o_ar, e_o_x2);
             v.expect(e_o_ar < 1e-6f && e_o_x2 < 1e-5f, label);
+        }
+    }
+    // Exercise double-buffered norm_ep/clr reuse across varying T <= 4 interleaved with ar_hc_only calls.
+    {
+        Dev<float> d_row_ss(kDs41TpRowSsFloats), d_nw(randn(kDs41TpWidth, 701, 0.4f, 1.0f));
+        Dev<uint32_t> d_row_cnt(kDs41TpRowCntWords);
+        d_row_ss.up(std::vector<float>(kDs41TpRowSsFloats, 0.0f));
+        d_row_cnt.up(std::vector<uint32_t>(kDs41TpRowCntWords, 0u));
+        MockSync ms(0, 131072, TpLink::P2P);
+        ms.reset(0, 0);
+        uint64_t ep = 0;
+        for (int T : {2, 4, 1, 3, 2, 4}) {
+            const auto r0_h = randn((size_t) T * kDs41TpWidth, 710 + (uint32_t) ep, 1.0f);
+            const auto r1_h = randn((size_t) T * kDs41TpWidth, 720 + (uint32_t) ep, 1.0f);
+            const auto x_h = randn((size_t) T * kDs41TpHcMult * kDs41TpWidth, 730 + (uint32_t) ep, 0.5f);
+            const auto cp_h = randn((size_t) T * kDs41TpHcCoef, 740 + (uint32_t) ep, 0.2f, 0.25f);
+            const auto cpre_h = randn((size_t) T * kDs41TpHcCoef, 750 + (uint32_t) ep, 0.2f, 0.25f);
+            std::vector<float> ref_ar((size_t) T * kDs41TpWidth), ref_x2, ref_cur, ref_norm;
+            for (size_t i = 0; i < ref_ar.size(); ++i) ref_ar[i] = r0_h[i] + r1_h[i];
+            ref_hc_post(ref_ar, x_h, cp_h, T, ref_x2);
+            ref_hc_pre_rms_norm(ref_x2, cpre_h, d_nw.down(), T, kEps, ref_cur, ref_norm);
+            ++ep;
+            upload_peer_slot(ms, (int) (ep & 3), r1_h, Ds41WireFormat::F32);
+            ms.my_sig.up({ep});
+            Dev<float> d_in(r0_h), d_x(x_h), d_cp(cp_h), d_cpre(cpre_h), d_norm(ref_norm.size());
+            Ds41TpArHcNormQ8Args a{};
+            a.in_local = d_in.p; a.x = d_x.p; a.coef_post = d_cp.p; a.x_out = d_x.p;
+            a.coef_pre = d_cpre.p; a.norm_w = d_nw.p; a.rms_eps = kEps; a.out_norm = d_norm.p;
+            a.row_ss = d_row_ss.p; a.row_cnt = d_row_cnt.p; a.T = T; a.wire = Ds41WireFormat::F32;
+            ds41_tp_ar_hc_norm_q8(a, ms.sync, nullptr);
+            v.expect(rms_rel_err(d_norm.down(), ref_norm) < 1e-5f, "split norm_ep cycling");
+            ++ep;
+            upload_peer_slot(ms, (int) (ep & 3), r1_h, Ds41WireFormat::F32);
+            ms.my_sig.up({ep});
+            Ds41TpArHcOnlyArgs ao{};
+            ao.in_local = d_in.p; ao.x = d_x.p; ao.coef_post = d_cp.p; ao.x_out = d_x.p; ao.T = T;
+            ds41_tp_ar_hc_only(ao, ms.sync, nullptr);
         }
     }
 }
@@ -567,11 +609,39 @@ void test_plan_v8(Verdict& v) {
         v.expect(plan_ok && rmask == ref.ring_mask && bell.h->ring == expect_ring && seq_after == expect_seq && rows_ok,
                  label);
     }
+    // Check always_ring=true with all GPU-owned picks (off_rows == 0) on both Rank 0 (rings bell) and Rank 1 (seq only).
+    {
+        constexpr int T = 2, pairs = T * K;
+        std::vector<int32_t> rids((size_t) pairs);
+        for (int p = 0; p < pairs; ++p) rids[(size_t) p] = (p % 2 == 0) ? 0 : 1;
+        Dev<int32_t> d_rids(rids), d_gstart((size_t) pairs + 1), d_ng(1), d_dst((size_t) pairs), d_tok((size_t) pairs),
+            d_eids((size_t) pairs), d_ids_m((size_t) pairs);
+        Dev<unsigned long long> d_gptr((size_t) pairs);
+        d_seq.up({11u});
+        bell.h->ring = 0u; bell.h->ticket = 0u; bell.h->done = 0u; bell.h->abort = 0u;
+        Ds41PlanV8Args pa{};
+        pa.rids = d_rids.p; pa.d_tab = d_tab.p; pa.d_mask = d_mask.p; pa.d_ring_tab = d_rtab.p;
+        pa.T = T; pa.K = K; pa.n_expert = n_expert; pa.layer = 5;
+        pa.grp_ptr = d_gptr.p; pa.grp_start = d_gstart.p; pa.n_groups = d_ng.p;
+        pa.ent_dst = d_dst.p; pa.ent_tok = d_tok.p; pa.ent_expert_ids = d_eids.p;
+        pa.d_ring_mask = d_rmask.p; pa.ids_m = d_ids_m.p;
+        pa.bell = bell.d; pa.seq = d_seq.p; pa.always_ring = true;
+        ds41_plan_v8_kernel(pa, nullptr);
+        const uint32_t expect_r = 1u | (5u << 8) | ((uint32_t) T << 16);
+        const auto m_after = d_ids_m.down();
+        const bool all_neg = std::all_of(m_after.begin(), m_after.end(), [](int32_t x) { return x == -1; });
+        v.expect(bell.h->ring == expect_r && d_seq.down()[0] == 12u && d_rmask.down()[0] == 0u && all_neg,
+                 "plan_v8 always_ring rank0");
+        pa.bell = nullptr; pa.d_ring_tab = nullptr;
+        ds41_plan_v8_kernel(pa, nullptr);
+        v.expect(d_seq.down()[0] == 13u, "plan_v8 always_ring rank1 seq");
+    }
 }
 
 void test_moe_merge_and_doorbell(Verdict& v) {
     constexpr int T = 2, K = 4, n_expert = 32;
     const auto ex_h = randn((size_t) T * K * kDs41TpWidth, 2001);
+    const auto bus_h = randn((size_t) T * K * kDs41TpWidth, 2009);
     const auto host_h = randn((size_t) T * K * kDs41TpWidth, 2002);
     const auto sh_h = randn((size_t) T * kDs41TpWidth, 2003);
     const auto rw_h = std::vector<float>{0.3f, 0.2f, 0.4f, 0.1f, 0.25f, 0.35f, 0.15f, 0.25f};
@@ -677,6 +747,86 @@ void test_moe_merge_and_doorbell(Verdict& v) {
     ms.abort_w.h[0] = 1u;
     ds41_doorbell_spin_tp(bell.d, d_seq.p, ms.sync, nullptr, 4, d_ok.p);
     v.expect(d_ok.down()[0] == 0u && ms.timeout_w.h[0] == 0u, "doorbell tp_abort");
+
+    // Bus-fetched moe_merge_ar_hc with split row_ss/row_cnt, 3-state d_bus_mask (0=normal, 1=bus_rows, 2=skip).
+    {
+        std::vector<uint8_t> bmask((size_t) (T * K), 0u);
+        bmask[1] = 1u;  // peer-masked expert 1 overridden to local bus_rows[1]
+        bmask[2] = 2u;  // CPU miss expert 2 skipped (fetched on peer / dropped)
+        bmask[6] = 1u;  // expert 6 fetched on this rank -> bus_rows[6]
+        std::vector<float> bsum((size_t) T * kDs41TpWidth, 0.0f);
+        for (int r = 0; r < T; ++r) {
+            for (int c = 0; c < kDs41TpWidth; ++c) {
+                double s = 0.0;
+                for (int j = 0; j < K; ++j) {
+                    const int p = r * K + j, e = rids_h[(size_t) p];
+                    const uint8_t bf = bmask[(size_t) p];
+                    if (bf == 2u) continue;
+                    const bool own = (bf == 1u) || mask[(size_t) e] != 0;
+                    if (!own) continue;
+                    const float* src = (bf == 1u) ? bus_h.data()
+                                     : (rtab[(size_t) e] == 0ULL) ? host_h.data()
+                                     : ex_h.data();
+                    s += (double) rw_h[(size_t) p] * (double) src[(size_t) p * kDs41TpWidth + c];
+                }
+                bsum[(size_t) r * kDs41TpWidth + c] = (float) (s + (double) sh_h[(size_t) r * kDs41TpWidth + c]);
+            }
+        }
+        std::vector<float> br_ar((size_t) T * kDs41TpWidth), br_x2, br_cur, br_norm;
+        for (size_t i = 0; i < br_ar.size(); ++i)
+            br_ar[i] = wire_roundtrip(bsum[i], Ds41WireFormat::BF16) +
+                       wire_roundtrip(r1_peer[i], Ds41WireFormat::BF16);
+        ref_hc_post(br_ar, x_h, cp_h, T, br_x2);
+        ref_hc_pre_rms_norm(br_x2, cpre_h, nw_h, T, kEps, br_cur, br_norm);
+        Dev<float> d_bus(bus_h), d_row_ss(kDs41TpRowSsFloats);
+        Dev<uint32_t> d_row_cnt(kDs41TpRowCntWords);
+        Dev<uint8_t> d_bmask(bmask);
+        d_row_ss.up(std::vector<float>(kDs41TpRowSsFloats, 0.0f));
+        d_row_cnt.up(std::vector<uint32_t>(kDs41TpRowCntWords, 0u));
+        ms.reset(0, 1);
+        upload_peer_slot(ms, 1, r1_peer, Ds41WireFormat::BF16);
+        d_seq.up({55u}); bell.h->done = 55u; bell.h->abort = 0u;
+        Ds41MoeMergeArHcArgs mb = ma;
+        mb.bus_rows = d_bus.p; mb.d_bus_mask = d_bmask.p; mb.wait_bell_always = true;
+        mb.row_ss = d_row_ss.p; mb.row_cnt = d_row_cnt.p;
+        ds41_moe_merge_ar_hc(mb, ms.sync, nullptr);
+        const float e_bar = rms_rel_err(d_ar.down(), br_ar);
+        const float e_bx2 = rms_rel_err(d_xout.down(), br_x2);
+        const float e_bnrm = rms_rel_err(d_norm.down(), br_norm);
+        std::printf("moe_merge_ar_hc bus+split BF16 T=%d: rms_rel ar=%.3g x2=%.3g nrm=%.3g\n", T, e_bar, e_bx2, e_bnrm);
+        v.expect(e_bar < 1e-5f && e_bx2 < 1e-5f && e_bnrm < 1e-5f, "moe_merge_ar_hc bus+split");
+    }
+    // ds41_doorbell_spin_plan: ng > 0 copy, ng == 0 mask-only, and abort.
+    {
+        Mapped<Ds41BusPlan> hp(1);
+        hp.h->n_groups = 2;
+        hp.h->grp_ptr[0] = 0x11110000ULL; hp.h->grp_ptr[1] = 0x22220000ULL;
+        hp.h->grp_start[0] = 0; hp.h->grp_start[1] = 2; hp.h->grp_start[2] = 3;
+        hp.h->ent_dst[0] = 1; hp.h->ent_dst[1] = 5; hp.h->ent_dst[2] = 6;
+        hp.h->ent_tok[0] = 0; hp.h->ent_tok[1] = 1; hp.h->ent_tok[2] = 1;
+        for (int i = 0; i < T * K; ++i) hp.h->ent_expert_ids[i] = (i == 1 || i == 5) ? 7 : (i == 6 ? 9 : -1);
+        for (int i = 0; i < T * K; ++i) hp.h->pair_flag[i] = (i == 1 || i == 5 || i == 6) ? 1u : (i == 2 ? 2u : 0u);
+        Dev<unsigned long long> d_gptr(kDs41TpMaxPairs);
+        Dev<int32_t> d_gstart(kDs41TpMaxPairs + 1), d_ng(1), d_dst(kDs41TpMaxPairs), d_tok(kDs41TpMaxPairs),
+            d_eids(kDs41TpMaxPairs);
+        Dev<uint8_t> d_bmask(kDs41TpMaxPairs);
+        d_seq.up({77u}); bell.h->done = 77u; bell.h->abort = 0u; ms.reset(0, 0);
+        ds41_doorbell_spin_plan(bell.d, d_seq.p, hp.d, d_gptr.p, d_gstart.p, d_ng.p, d_dst.p, d_tok.p, d_eids.p,
+                                d_bmask.p, T * K, ms.sync, nullptr, 4);
+        const auto bm = d_bmask.down(), gp_ok = std::vector<uint8_t>{0, 1, 2, 0, 0, 1, 1, 0};
+        v.expect(d_ng.down()[0] == 2 && d_gptr.down()[1] == 0x22220000ULL && d_gstart.down()[2] == 3 &&
+                 d_dst.down()[2] == 6 && d_eids.down()[5] == 7 &&
+                 std::equal(gp_ok.begin(), gp_ok.end(), bm.begin()), "doorbell_spin_plan ng=2");
+        hp.h->n_groups = 0; hp.h->pair_flag[1] = 2u;
+        d_seq.up({78u}); bell.h->done = 78u; bell.h->abort = 0u; ms.reset(0, 0);
+        ds41_doorbell_spin_plan(bell.d, d_seq.p, hp.d, d_gptr.p, d_gstart.p, d_ng.p, d_dst.p, d_tok.p, d_eids.p,
+                                d_bmask.p, T * K, ms.sync, nullptr, 4);
+        v.expect(d_ng.down()[0] == 0 && d_bmask.down()[1] == 2u, "doorbell_spin_plan ng=0");
+        hp.h->n_groups = 2; d_seq.up({79u}); bell.h->done = 0u; bell.h->abort = 1u; ms.reset(0, 0);
+        ds41_doorbell_spin_plan(bell.d, d_seq.p, hp.d, d_gptr.p, d_gstart.p, d_ng.p, d_dst.p, d_tok.p, d_eids.p,
+                                d_bmask.p, T * K, ms.sync, nullptr, 4);
+        v.expect(d_ng.down()[0] == 0 && ms.abort_w.h[0] == 1u && ms.timeout_w.h[0] == 1u, "doorbell_spin_plan abort");
+    }
 }
 
 void test_dspark_bcast(Verdict& v) {
