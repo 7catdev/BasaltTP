@@ -157,7 +157,8 @@ inline bool pick_plan(DsModel& m, const uint64_t free_b[kTpRanks], const uint64_
             for (int r = 0; r < kTpRanks; ++r) {
                 if (need <= free_b[r]) continue;
                 lend[r] = round_up_seg(need - free_b[r]);
-                if (lend[r] > kFastMaxLendBytes || arena_b[r] < lend[r] + kFastMinArenaKeep) { ok = false; break; }
+                if (lend[r] > kFastMaxLendBytes || arena_b[r] < lend[r] + kFastMinArenaKeep ||
+                    lend[r] > m.tp_experts()->lendable_bytes(r)) { ok = false; break; }
             }
             if (ok) { out = p; out.lend[0] = lend[0]; out.lend[1] = lend[1]; return true; }
         }

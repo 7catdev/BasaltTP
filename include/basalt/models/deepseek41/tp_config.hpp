@@ -105,15 +105,29 @@ inline bool ds41_tp_exact_slots(DsTpSlotSplit& sp, const int64_t avail[2], int n
     return true;
 }
 
+/// The most bytes of experts a start pins in RAM: what `available` leaves past the bytes the start still takes (`pending`),
+/// their pins' tracking and the reserve, and no more than `budget` (--resident-budget-gib; 0: no limit).
+inline uint64_t ds41_tp_ram_room(uint64_t budget, uint64_t available, uint64_t pending, uint64_t reserve) {
+    const uint64_t taken = pending + core::pin_tracking_bytes(pending);
+    const uint64_t room = available > taken ? core::ram_tier_room(available - taken, core::plan_reserve(reserve), true) : 0;
+    return budget ? std::min(room, budget) : room;
+}
+
+/// What `bytes` of experts are over that room: the experts that live on a card alone make up for it. The start
+/// (tp_experts_impl.hpp) and the dry run (memory_plan.cpp) both ask here.
+inline uint64_t ds41_tp_ram_deficit(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending, uint64_t reserve) {
+    const uint64_t room = ds41_tp_ram_room(budget, available, pending, reserve);
+    return bytes > room ? bytes - room : 0;
+}
+
+/// Whether every expert fits in RAM; `err` says what it does not fit.
 inline bool ds41_tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending, uint64_t reserve,
                              std::string& err) {
     if (budget && bytes > budget) {
         err = "tensor mode needs " + std::to_string(bytes >> 20) + " MiB of expert RAM, above --resident-budget-gib";
         return false;
     }
-    const uint64_t remaining = available > pending ? available - pending : 0;
-    const uint64_t tracking = core::pin_tracking_bytes(pending);
-    if (remaining <= tracking || bytes > core::ram_tier_room(remaining - tracking, core::plan_reserve(reserve), true)) {
+    if (ds41_tp_ram_deficit(bytes, budget, available, pending, reserve) > 0) {
         err = "tensor mode cannot pin the full expert store above the RAM reserve";
         return false;
     }

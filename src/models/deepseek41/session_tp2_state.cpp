@@ -712,9 +712,12 @@ model::Result tp2_set_low_memory(DsModel& m, cudaStream_t st0, cudaStream_t st1,
     if (!sync_both_streams(m, st0, st1, err)) return {model::Status::Error, err};
     const cudaStream_t sts[2] = {st0, st1};
     for (int r = 0; r < kTpRanks; ++r) {
-        if (low ? !ex->lend(r, (uint64_t) std::max<int64_t>(ex->total_bytes(r), 0), sts[r], m.tp_worker(), err)
-                : !ex->reclaim(r, sts[r], m.tp_worker(), err))
+        // all but the experts that have no RAM copy
+        if (low ? !ex->lend(r, ex->lendable_bytes(r), sts[r], m.tp_worker(), err) : !ex->reclaim(r, sts[r], m.tp_worker(), err))
             return {model::Status::Error, err};
+        if (low && ex->total_bytes(r) > 0)
+            basalt::log::info("basalt deepseek41", "low memory: GPU %d keeps %lld MiB of experts that have no RAM copy",
+                              m.tp_device(r), (long long) (ex->total_bytes(r) >> 20));
     }
     expert_slots = ex->resident_count(0) + ex->resident_count(1);
     return {};
@@ -727,6 +730,8 @@ model::Result tp2_set_vram_reserve(DsModel& m, cudaStream_t st0, cudaStream_t st
     if (!sync_both_streams(m, st0, st1, err)) return {model::Status::Error, err};
     const uint64_t want = (uint64_t) std::max<int64_t>(mib < 0 ? (int64_t) m.tiers().vram_reserve_mib : mib, 0) << 20;
     const cudaStream_t sts[2] = {st0, st1};
+    bool less[2] = {false, false};
+    uint64_t need[2] = {0, 0};   // of both cards before either changes: a request the experts cannot meet changes nothing
     for (int r = 0; r < kTpRanks; ++r) {
         size_t free_b = 0, total_b = 0;
         cudaError_t ce = cudaSuccess;
@@ -735,9 +740,15 @@ model::Result tp2_set_vram_reserve(DsModel& m, cudaStream_t st0, cudaStream_t st
             (void) cudaGetLastError();
             return {model::Status::Error, "deepseek41/tp2: cannot query free VRAM on GPU " + std::to_string(m.tp_device(r))};
         }
-        if (free_b < want) {
-            const uint64_t need = std::min(want - free_b, (uint64_t) std::max<int64_t>(ex->total_bytes(r), 0));
-            if (!ex->lend(r, need, sts[r], m.tp_worker(), err)) return {model::Status::Error, err};
+        if ((less[r] = free_b < want)) need[r] = std::min(want - free_b, (uint64_t) std::max<int64_t>(ex->total_bytes(r), 0));
+        if (const uint64_t most = ex->lendable_bytes(r); need[r] > most)
+            return {model::Status::Error, "deepseek41/tp2: GPU " + std::to_string(m.tp_device(r)) + " can free " + std::to_string(most >> 20) +
+                                              " MiB of experts, the reserve needs " + std::to_string(need[r] >> 20) +
+                                              " MiB: the others have no RAM copy"};
+    }
+    for (int r = 0; r < kTpRanks; ++r) {
+        if (less[r]) {
+            if (!ex->lend(r, need[r], sts[r], m.tp_worker(), err)) return {model::Status::Error, err};
         } else if (ex->lent_bytes(r) > 0 && !ex->reclaim(r, sts[r], m.tp_worker(), err)) {
             return {model::Status::Error, err};
         }

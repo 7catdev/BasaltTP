@@ -10,11 +10,11 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/tp_config.hpp"
-#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 #include "models/deepseek41/tp_experts_bus.hpp"
 #include "models/deepseek41/tp_experts_cpu.hpp"
+#include "models/deepseek41/tp_experts_home.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -32,11 +32,18 @@ struct DsTpExpertStore::Impl {
     int dev[2] = {0, 1};
     bool attached = false;
     std::vector<int32_t> rank;
-    // the RAM tier: one span a layer, laid out as the pack has it
+    // the RAM tier: one span a layer, its experts in the pack's order
     std::vector<core::RamAllocation> ram;
     std::vector<core::RamPin> pins;
     std::vector<uint8_t> pinned;           // [l]
-    uint64_t ram_total = 0;
+    uint64_t ram_total = 0;                // the tier's bytes
+    uint64_t pack_ram = 0;                 // what every expert would take
+    uint64_t ram_room = 0;                 // the most the tier may take
+    std::vector<uint64_t> blob_;           // [idx] an expert's bytes
+    std::vector<Home> home_;               // [idx] its place in RAM, none for a sole copy
+    SolePlan sole;                         // the start's sole copies; `place` is spent by attach
+    int64_t sole_n = 0;                    // the sole copies now
+    uint64_t sole_bytes = 0;
     // the placement
     Arena arena[2];
     SeedPlan plan;                         // its places are spent by attach, its budgets stay
@@ -115,11 +122,8 @@ struct DsTpExpertStore::Impl {
     int64_t score(size_t idx) const { return score_of(looks[idx], weight[idx]); }
     size_t at(int l, int e) const { return (size_t) l * (size_t) NE + (size_t) e; }
     bool inside(int l, int e) const { return l >= 0 && l < NL && e >= 0 && e < NE && !owner_.empty(); }
-    const uint8_t* host(size_t idx) const {
-        const ExpertLayer& el = cfg.layers[idx / (size_t) NE];
-        return ram[idx / (size_t) NE].data() + (el.blob_offset((int) (idx % (size_t) NE)) - el.offset);
-    }
-    uint64_t blob(size_t idx) const { return cfg.layers[idx / (size_t) NE].blob_size((int) (idx % (size_t) NE)); }
+    const uint8_t* host(size_t idx) const { return home_[idx].ptr; }
+    uint64_t blob(size_t idx) const { return blob_[idx]; }
 
     template <class F>
     void on_rank(int r, core::TpWorker& worker, F&& f) {
@@ -196,17 +200,6 @@ struct DsTpExpertStore::Impl {
 
     // ---- open -------------------------------------------------------------------------------------------------------
 
-    bool load_rank(std::string& err) {
-        if (cfg.expert_profile.empty()) return true;
-        uint64_t bytes = 0;
-        if (!platform::file_size(cfg.expert_profile, bytes))
-            return refuse(err, "cannot read the expert profile " + cfg.expert_profile);
-        std::vector<std::pair<int32_t, int32_t>> pairs;
-        int64_t slots = 0;
-        return core::read_expert_profile(core::FileRange{cfg.expert_profile, 0, bytes}, NL, NE, pairs, slots, err) &&
-               core::build_expert_rank(pairs, NL, 0, NL, NE, rank, err);
-    }
-
     /// Every expert's CPU format. Uses cfg.clamp_exp when given; else reads the pack's meta section at cfg.path.
     bool load_formats(std::string& err) {
         std::vector<float> clamp;
@@ -240,34 +233,88 @@ struct DsTpExpertStore::Impl {
         return true;
     }
 
-    bool open_ram(core::LoadPlan& reads, std::string& err) {
-        std::vector<uint64_t> span((size_t) NL, 0);
+    /// The RAM every expert would take and the room there is; `why` says what is short when the room is smaller.
+    bool size_ram(const core::LoadPlan& reads, std::string& why, std::string& err) {
+        pack_ram = 0;
         for (int l = 0; l < NL; ++l) {
             const ExpertLayer& el = cfg.layers[(size_t) l];
-            for (int e = 0; e < NE; ++e)
-                span[(size_t) l] = std::max(span[(size_t) l], el.blob_offset(e) - el.offset + el.blob_size(e));
-            if (el.offset > cfg.experts_range.bytes || span[(size_t) l] > cfg.experts_range.bytes - el.offset)
+            uint64_t span = 0;
+            for (int e = 0; e < NE; ++e) span = std::max(span, el.blob_offset(e) - el.offset + el.blob_size(e));
+            if (el.offset > cfg.experts_range.bytes || span > cfg.experts_range.bytes - el.offset)
                 return refuse(err, "layer " + std::to_string(l) + " runs past the experts section");
-            ram_total += core::ram_padded(span[(size_t) l]);
+            if (span != el.total_bytes(NE)) return refuse(err, "layer " + std::to_string(l) + "'s experts are not packed end to end");
+            pack_ram += core::ram_padded(span);
         }
+        const uint64_t free = platform::pinnable_memory(), keep = platform::ram_reserve();
+        ram_room = ds41_tp_ram_room(cfg.resident_budget, free, reads.planned_ram_bytes, keep);
+        (void) ds41_tp_ram_fits(pack_ram, cfg.resident_budget, free, reads.planned_ram_bytes, keep, why);
+        return true;
+    }
+
+    /// Picks the experts that live on a card alone, once the arenas say what is where.
+    bool choose_homes(const core::LoadPlan& reads, std::string& err) {
         std::string why;
-        if (!ds41_tp_ram_fits(ram_total, cfg.resident_budget, platform::pinnable_memory(), reads.planned_ram_bytes,
-                              platform::ram_reserve(), why))
-            return refuse(err, why + " (" + std::to_string(ram_total >> 20) + " MiB of experts)");
+        if (!size_ram(reads, why, err)) return false;   // the RAM as it is now: the arenas took some
+        SoleInput in;
+        in.n_layers = NL, in.n_expert = NE, in.bytes = &blob_, in.len = &len_, in.places = &plan.places;
+        for (int r = 0; r < 2; ++r) in.arena[r] = arena[r].full(), in.seg[r] = arena[r].seg();
+        in.room = ram_room, in.loans = cfg.loans;
+        sole = choose_sole(in);
+        if (sole.short_of > 0) return refuse(err, sole_refusal(why, sole, pack_ram, ram_room));
+        sole_n = sole.n, sole_bytes = sole.bytes;
+        if (sole_n == 0) return true;
+        log::info(kTag, "tensor-mode experts: %s", sole_text(sole, pack_ram, ram_room).c_str());
+        if (sole.loan < cfg.loans.front())
+            log::warn(kTag, "tensor-mode experts: prompts can borrow %s a card, not %s: long prompts may read in smaller chunks",
+                      gib_text(sole.loan).c_str(), gib_text(cfg.loans.front()).c_str());
+        return true;
+    }
+
+    /// Allocates the RAM tier and queues the experts' reads: neighbours with a home as one read into RAM, a sole copy straight
+    /// into its place on its card (the arenas are mapped by then).
+    bool open_ram(core::LoadPlan& reads, std::string& err) {
+        const auto on_card = [&](size_t idx) { return !sole.place.empty() && sole.place[idx] >= 0; };
+        std::vector<uint64_t> span((size_t) NL, 0);
+        for (size_t i = 0; i < blob_.size(); ++i)
+            if (!on_card(i)) span[i / (size_t) NE] += blob_[i];
+        ram_total = 0;
+        for (const uint64_t s : span) ram_total += core::ram_padded(s);
         const bool huge = !core::pin_reaches_cma(ram_total);
         const int file = cfg.fd >= 0 ? reads.file_fd(cfg.fd) : reads.file(cfg.experts_range.path);
         ram.resize((size_t) NL);
+        home_.assign(blob_.size(), {});
         uint64_t committed = 0;
         for (size_t l = 0; l < (size_t) NL; ++l) {
             if (!ram[l].allocate(span[l], true, huge, /*all_devices=*/true))
                 return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(ram_total >> 20) + " MiB)");
             if (ram[l].allocation_pinned()) committed += ram[l].capacity();
-            core::LoadItem it;
-            it.file = file;
-            it.off = cfg.experts_range.offset + cfg.layers[l].offset;
-            it.bytes = span[l];
-            it.host = ram[l].data();
-            reads.add(it);
+            uint8_t* at = ram[l].data();
+            core::LoadItem run;
+            const auto flush = [&] {
+                if (run.bytes > 0) reads.add(run);
+                run = {};
+            };
+            for (int e = 0; e < NE; ++e) {
+                const size_t idx = l * (size_t) NE + (size_t) e;
+                core::LoadItem it;
+                it.file = file;
+                it.off = cfg.experts_range.offset + cfg.layers[l].blob_offset(e);
+                it.bytes = blob_[idx];
+                if (on_card(idx)) {
+                    const Place& p = plan.places[(size_t) sole.place[idx]];
+                    it.dev = arena[p.rank].ptr(p.off);
+                    it.device = dev[p.rank];
+                    flush();
+                    reads.add(it);
+                    continue;
+                }
+                home_[idx] = {at, blob_[idx]};
+                it.host = at;
+                at += blob_[idx];
+                if (run.bytes > 0) run.bytes += it.bytes;
+                else run = it;
+            }
+            flush();
         }
         reads.planned_ram_bytes += ram_total - std::min(ram_total, committed);   // the OS already counts what is committed
         return true;
@@ -303,7 +350,7 @@ struct DsTpExpertStore::Impl {
         SeedInput in;
         in.n_layers = NL, in.n_expert = NE, in.len = &len_, in.rank = &rank;
         const uint64_t need[2] = {cfg.need_r0, cfg.need_r1};
-        const uint64_t side = floor_bytes() + core::pin_mapping_bytes(ram_total);
+        const uint64_t side = floor_bytes() + core::pin_mapping_bytes(pack_ram);
         uint64_t seg[2] = {0, 0}, room[2] = {0, 0};
         for (int r = 0; r < 2; ++r) {
             bool ok = false;
@@ -344,12 +391,9 @@ struct DsTpExpertStore::Impl {
         } else {
             plan = plan_seed(in);
         }
-        const bool grows = in.by_bytes && plan.places.size() < len_.size();
         for (int r = 0; r < 2; ++r) {
             cap[r] = in.counts[r];
-            const uint64_t bytes = plan.n[r] == 0 ? 0
-                                 : grows ? in.arena[r]
-                                         : (plan.high[r] + kReadPast + seg[r] - 1) / seg[r] * seg[r];
+            const uint64_t bytes = seed_arena_bytes(in, plan, r, seg[r]);
             if (bytes == 0) continue;
             bool ok = false;
             std::string e;
@@ -411,7 +455,7 @@ struct DsTpExpertStore::Impl {
     }
 
     /// Claims a span for candidate `idx`: free room on the card its layer has more left on, else the coldest expert of the
-    /// layer on either card not used since the last promotions (without the admit margin for T <= 3).
+    /// layer on either card not used since the last promotions (without the admit margin for T <= 3). A sole copy never leaves.
     bool claim(size_t idx, const size_t room[2], Place& out) {
         const size_t l = idx / (size_t) NE;
         const uint64_t len = len_[idx];
@@ -430,7 +474,7 @@ struct DsTpExpertStore::Impl {
         int64_t least = 0;   // the victim's score
         for (size_t x = l * (size_t) NE; x < (l + 1) * (size_t) NE; ++x) {
             const int r = owner_[x];
-            if (r == kDsOwnerCpu || room[r] == 0 || stamp[x] > pass0) continue;
+            if (r == kDsOwnerCpu || !home_[x].ptr || room[r] == 0 || stamp[x] > pass0) continue;
             const int64_t sx = score(x);
             if (sx > bar || (victim != kNone && (sx != least ? sx > least : stamp[x] >= stamp[victim]))) continue;
             if (!within(r, l, len, len_[x], 1) || arena[r].spans.merged_span(off_[x], len_[x], arena[r].limit()) < len)

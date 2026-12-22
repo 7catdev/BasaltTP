@@ -145,12 +145,36 @@ void ram_fits() {
     CHECK(!ds41_tp_ram_fits(room + 1, 0, 160 * kGiB, 0, 8 * kGiB, err));
 }
 
+void ram_deficit() {
+    using basalt::core::pin_tracking_bytes;
+    // what is over the room, to the byte, and nothing when every expert fits
+    const uint64_t room = ds41_tp_ram_room(0, 110 * kGiB, 2 * kGiB, 2 * kGiB);
+    CHECK(room == basalt::core::ram_tier_room(108 * kGiB - pin_tracking_bytes(2 * kGiB), 4 * kGiB, true));
+    CHECK(ds41_tp_ram_deficit(room, 0, 110 * kGiB, 2 * kGiB, 2 * kGiB) == 0);
+    CHECK(ds41_tp_ram_deficit(room + 7, 0, 110 * kGiB, 2 * kGiB, 2 * kGiB) == 7);
+    // the budget is a second limit: the smaller one counts
+    CHECK(ds41_tp_ram_deficit(100 * kGiB, 87 * kGiB, 160 * kGiB, 0, 2 * kGiB) == 13 * kGiB);
+    CHECK(ds41_tp_ram_deficit(100 * kGiB, 100 * kGiB, 160 * kGiB, 0, 2 * kGiB) == 0);
+    CHECK(ds41_tp_ram_room(200 * kGiB, 110 * kGiB, 2 * kGiB, 2 * kGiB) == room);
+    // what is pending counts byte for byte, with its tracking
+    CHECK(ds41_tp_ram_room(0, 110 * kGiB + kGiB + pin_tracking_bytes(3 * kGiB) - pin_tracking_bytes(2 * kGiB), 3 * kGiB, 2 * kGiB) == room);
+    CHECK(ds41_tp_ram_deficit(5, 0, 10 * kGiB, 20 * kGiB, 0) == 5);   // no room at all
+    for (uint64_t avail = 90; avail <= 130; avail += 5)               // both answers agree
+        for (const uint64_t budget : {uint64_t(0), 80 * kGiB, 120 * kGiB}) {
+            std::string err;
+            const uint64_t want = 100 * kGiB;
+            CHECK(ds41_tp_ram_fits(want, budget, avail * kGiB, kGiB, 2 * kGiB, err) ==
+                  (ds41_tp_ram_deficit(want, budget, avail * kGiB, kGiB, 2 * kGiB) == 0));
+        }
+}
+
 }  // namespace
 
 int main() {
     split_types();
     exact_slots();
     ram_fits();
+    ram_deficit();
     std::printf("%s\n", g_fail ? "tp_config_test: FAILED" : "tp_config_test: ok");
     return g_fail ? 1 : 0;
 }

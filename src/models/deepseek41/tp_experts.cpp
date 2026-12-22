@@ -1,9 +1,10 @@
-// src/models/deepseek41/tp_experts.cpp - the TP=2 routed-expert store of DeepSeek-V4.1: the RAM tier that holds every
-// expert, a byte arena on each card with the hot ones, the one owner table over both, async promotions, dual-card PCIe
+// src/models/deepseek41/tp_experts.cpp - the TP=2 routed-expert store of DeepSeek-V4.1: the RAM tier that holds the
+// experts, a byte arena on each card with the hot ones, the one owner table over both, async promotions, dual-card PCIe
 // DMA-on-miss, and the CPU path of remaining misses.
 //
-// An expert is on at most one card. Its RAM copy stays for the store's life, so taking it off a card is a table change
-// and never a copy. CUDA calls for the second card run on the TpWorker's thread, the first card's on the caller's.
+// An expert is on at most one card. Its RAM copy stays while it is there, so taking it off a card is a table change and
+// never a copy. Where RAM is too small for every expert, some of the cards' experts have no RAM copy and stay on their card
+// (tp_experts_home.hpp): an expert the CPU owns always has one. CUDA calls for the second card run on the TpWorker's thread, the first card's on the caller's.
 #include "models/deepseek41/tp_experts.hpp"
 
 #include "models/deepseek41/tp_experts_impl.hpp"
@@ -42,14 +43,23 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
     p.dev[0] = cfg.dev0, p.dev[1] = cfg.dev1;
     const size_t n = (size_t) p.NL * (size_t) p.NE;
     p.len_.resize(n);
-    for (size_t i = 0; i < n; ++i) p.len_[i] = align256(p.blob(i));
+    p.blob_.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        p.blob_[i] = cfg.layers[i / (size_t) p.NE].blob_size((int) (i % (size_t) p.NE));
+        p.len_[i] = align256(p.blob_[i]);
+    }
     p.admit = parse_admit_env();
     p.weight = score_weights(p.len_, p.admit.by_bytes);
     if (const AdmitCfg& a = p.admit; a.by_bytes || a.half_life != kVictimHalfLife || a.margin != kAdmitMargin)
         log::info(kTag, "tensor-mode experts: policy override: by_bytes %d, half-life %d rows, admit margin %d (T > 3)",
                   (int) a.by_bytes, a.half_life, a.margin);
-    if (!p.load_rank(err) || !p.load_formats(err) || !p.open_ram(reads, err) ||
-        !p.open_bus_banks(worker, err) || !p.open_arenas(worker, err))
+    std::string why;
+    if (!load_expert_rank(cfg.expert_profile, p.NL, p.NE, p.rank, err) || !p.load_formats(err) || !p.size_ram(reads, why, err))
+        return false;
+    // RAM that holds every expert is taken first; else the arenas say which experts the RAM can leave out
+    const bool all = p.pack_ram <= p.ram_room;
+    if ((all && !p.open_ram(reads, err)) || !p.open_bus_banks(worker, err) || !p.open_arenas(worker, err) ||
+        (!all && (!p.choose_homes(reads, err) || !p.open_ram(reads, err))))
         return false;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(
@@ -82,7 +92,8 @@ bool DsTpExpertStore::attach(core::TpWorker& worker, std::string& err) {
     }
     if (loose) log::warn(kTag, "tensor-mode experts: %d of %d RAM layers not pinned (never promoted)", loose, p.NL);
     std::vector<Place> seed[2];
-    for (const Place& s : p.plan.places) seed[s.rank].push_back(s);
+    for (const Place& s : p.plan.places)
+        if (p.home_[(size_t) s.idx].ptr) seed[s.rank].push_back(s);   // the loader put the sole copies in place
     bool ok[2] = {true, true};
     std::string e[2];
     p.on_both(worker, [&](int r) {
@@ -100,7 +111,7 @@ bool DsTpExpertStore::attach(core::TpWorker& worker, std::string& err) {
     for (int r = 0; r < 2; ++r)
         if (!ok[r]) return refuse(err, "GPU " + std::to_string(p.dev[r]) + ": " + e[r]);
     for (const Place& s : p.plan.places) p.assign((size_t) s.idx, s.rank, s.off);
-    p.plan.places = {};
+    p.plan.places = {}, p.sole.place = {};
     p.attached = true;
     return true;
 }
@@ -307,6 +318,10 @@ void DsTpExpertStore::log_tier_final() const {
               100.0 * (double) p.stat_cpu / (double) n,
               (unsigned long long) p.stat_promoted,
               100.0 * avg, 100.0 * cap);
+    if (p.sole.n > 0)
+        log::info(kTag, "TIER final: %lld sole copies (%s), RAM tier %s, %s short, loan line %s a card", (long long) p.sole_n,
+                  gib_text(p.sole_bytes).c_str(), gib_text(p.ram_total).c_str(), gib_text(p.pack_ram - p.ram_room).c_str(),
+                  gib_text(p.sole.loan).c_str());
     if (p.pool && p.pool->multi_bytes > 0) {
         const double ms = p.pool->ms_multi_gu + p.pool->ms_multi_down;
         log::info(kTag, "TIER final: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s",
@@ -335,6 +350,10 @@ bool DsTpExpertStore::lend(int rank, uint64_t bytes, cudaStream_t stream, core::
     for (size_t i = 0; i < p.owner_.size(); ++i)
         if (p.owner_[i] == rank && p.off_[i] + p.len_[i] > arena_limit(keep))
             tail.push_back({(int32_t) i, rank, p.off_[i]});
+    for (const Place& t : tail)
+        if (!p.home_[(size_t) t.idx].ptr)
+            return refuse(err, gpu + " can lend " + std::to_string(lendable_bytes(rank) >> 20) + " MiB, not " +
+                                   std::to_string(bytes >> 20) + ": the experts below have no RAM copy");
     for (const Place& t : tail) p.evict((size_t) t.idx);
     p.on_rank(rank, worker, [&] { ok = a.unmap_to(keep, e); });
     for (const Place& t : tail) {
@@ -398,6 +417,17 @@ bool DsTpExpertStore::reclaim(int rank, cudaStream_t stream, core::TpWorker& wor
 }
 
 uint64_t DsTpExpertStore::lent_bytes(int rank) const { return impl_->arena[rank & 1].full() - impl_->arena[rank & 1].mapped(); }
+
+uint64_t DsTpExpertStore::lendable_bytes(int rank) const {
+    const Impl& p = *impl_;
+    const Arena& a = p.arena[rank & 1];
+    uint64_t end = 0;
+    for (size_t i = 0; p.sole_n > 0 && i < p.owner_.size(); ++i)
+        if (p.owner_[i] == (rank & 1) && !p.home_[i].ptr) end = std::max(end, p.off_[i] + p.len_[i]);
+    const uint64_t keep = end > 0 ? (end + kReadPast + a.seg() - 1) / a.seg() * a.seg() : 0;
+    return a.mapped() > keep ? a.mapped() - keep : 0;
+}
+int64_t DsTpExpertStore::sole_count() const { return impl_->sole_n; }
 
 bool DsTpExpertStore::run_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows,
                                      std::string& err) {

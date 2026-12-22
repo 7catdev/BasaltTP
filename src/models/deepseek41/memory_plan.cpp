@@ -1,26 +1,82 @@
 // src/models/deepseek41/memory_plan.cpp - the dry run of a DeepSeek V4.1 start (memory_plan.hpp): plan()'s dense tensors from
 // the pack's table, the context check against what they leave, the session's staging and the expert tier's placement
 // (model::plan_tier) from the tier's own spec and reserve. With gpu-mode tensor, each card's part of load_tp2's split
-// (model_tp2.cpp) and the expert store's slots.
+// (model_tp2.cpp), the expert store's slots and, where RAM is short, its sole copies (tp_experts_home.hpp).
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/deepseek41/context_policy.hpp"
-#include "models/deepseek41/tp_experts_bus.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/tp_experts_home.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 
 namespace basalt::models::deepseek41 {
 
+namespace {
+
+// The prompt path's host buffers (PromptHost::open without a ring): a tensor-mode start has them before its store reads the
+// free RAM, the dry run reads it before them.
+uint64_t prompt_host_bytes(const Pack& pack) {
+    const Geometry& g = pack.geo;
+    const uint64_t n = (uint64_t) g.n_embd;
+    uint64_t slot = 0;
+    bool stq = !pack.experts.empty();
+    for (const ExpertLayer& e : pack.experts) {
+        slot = std::max(slot, staged_stride(e));
+        stq = stq && ds_tp_detail::exl3_family(e.gu_type);
+    }
+    const uint64_t rows = (uint64_t) std::min(g.n_expert, prefillp::kShareRows);
+    uint64_t b = 2 * (stq ? 1 : (uint64_t) prefillp::kStageExperts) * slot +
+                 rows * (n * sizeof(float) + kernels::cpu::kNativeActBytes) + (uint64_t) prefillp::kEmbedRows * n * sizeof(float);
+    if (const EngramInfo& en = pack.engram; !en.layers.empty()) {
+        const uint64_t cols = (uint64_t) en.hash.n_cols();
+        b += (uint64_t) prefillp::kEngramRows * cols * (uint64_t) en.row_values * sizeof(float) +
+             2 * (uint64_t) prefillp::kMaxChunk * cols * en.row_bytes * en.layers.size();
+    }
+    return b;
+}
+
+// The store's sole copies (DsTpExpertStore::open) for `room` bytes of RAM, `free` bytes for each card's arena and `counts`
+// experts a layer at most (empty: all that fit). False with `err` when they do not make up for the RAM.
+bool plan_sole(const Pack& pack, const std::string& profile, const uint64_t free[kTpRanks], const std::vector<int64_t> counts[kTpRanks],
+               uint64_t room, ds_tp_detail::SolePlan& out, std::string& err) {
+    using namespace ds_tp_detail;
+    const int NL = pack.geo.n_layers, NE = pack.geo.n_expert;
+    std::vector<uint64_t> bytes, len;
+    for (const ExpertLayer& e : pack.experts)
+        for (int x = 0; x < NE; ++x) bytes.push_back(e.blob_size(x)), len.push_back(align256(bytes.back()));
+    std::vector<int32_t> rank;
+    if (!load_expert_rank(profile, NL, NE, rank, err)) return false;
+    SeedInput in;
+    in.n_layers = NL, in.n_expert = NE, in.len = &len, in.rank = &rank, in.by_bytes = counts[0].empty();
+    for (int r = 0; r < kTpRanks; ++r) {
+        in.arena[r] = free[r] / kSegBytes * kSegBytes;
+        in.counts[r] = in.by_bytes ? std::vector<int64_t>((size_t) NL, NE) : counts[r];
+    }
+    const SeedPlan seeds = plan_seed(in);
+    SoleInput s;
+    s.n_layers = NL, s.n_expert = NE, s.bytes = &bytes, s.len = &len, s.places = &seeds.places, s.room = room;
+    s.loans = DsTpExpertConfig{}.loans;
+    for (int r = 0; r < kTpRanks; ++r) s.arena[r] = seed_arena_bytes(in, seeds, r, kSegBytes), s.seg[r] = kSegBytes;
+    out = choose_sole(s);
+    return true;
+}
+
+}  // namespace
+
 // Both cards hold every layer: the same caches, a part each of the dense tensors (tp_shard_of), and slots for different
-// experts; the RAM holds every expert.
+// experts; the RAM holds every expert, or all but the sole copies on the cards.
 void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const Geometry& g = m.pack_.geo;
@@ -69,7 +125,9 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
     const uint64_t reserve = (uint64_t) m.tiers_.vram_reserve_mib << 20;
     const uint64_t shard_vh = tp_vhead_shard_bytes(m.pack_, m.tp_shard_);
     int64_t avail[kTpRanks] = {0, 0};
-    uint64_t free_after = 0;
+    uint64_t free_after = 0, arena[kTpRanks] = {0, 0};
+    const ds_tp_detail::BusCfg bus = ds_tp_detail::parse_bus_env();   // its banks come before the arenas
+    const uint64_t banks = bus.enabled && !req.diag_tier_frozen ? (uint64_t) bus.mib << 21 : 0;
     for (int r = 0; r < kTpRanks; ++r) {
         const model::CardRoom& room = ask.cards[(size_t) r];
         model::CardMemory c;
@@ -104,11 +162,14 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
                    std::to_string(c.free >> 20) + " MiB are free");
         if (need < c.free && slot > 0) avail[r] = (int64_t) ((c.free - need) / slot);
         free_after += c.free > need ? c.free - need : 0;
+        arena[r] = c.free > need + banks ? c.free - need - banks : 0;
         p.cards.push_back(c);
     }
     platform::HostMemory hm;
     const uint64_t pinnable = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    if (!ds41_tp_ram_fits(ram, req.resident_budget, pinnable, p.host.ple + stage, platform::ram_reserve(), err)) refuse(err);
+    const uint64_t pending = p.host.ple + stage + prompt_host_bytes(m.pack_), ram_reserve = platform::ram_reserve();
+    std::string ram_why;
+    const bool all_in_ram = ds41_tp_ram_fits(ram, req.resident_budget, pinnable, pending, ram_reserve, ram_why);
     p.host.expert_bytes = ram;
     p.host.experts = p.experts_total;
     if (!p.why.empty()) return;
@@ -130,6 +191,16 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
         c.expert_bytes = (uint64_t) c.experts * slot;
         p.host.experts -= c.experts;
     }
+    if (all_in_ram) return;
+    const uint64_t room = ds41_tp_ram_room(req.resident_budget, pinnable, pending, ram_reserve);
+    const std::vector<int64_t> whole[kTpRanks];
+    ds_tp_detail::SolePlan sole;
+    if (!plan_sole(m.pack_, req.expert_profile, arena, exact || req.diag_tier_vram >= 0 ? split.counts : whole, room, sole, err)) refuse(err);
+    else if (sole.short_of > 0) refuse(ds_tp_detail::sole_refusal(ram_why, sole, ram, room));
+    p.host.expert_bytes = sole.ram;
+    static std::atomic<bool> told{false};   // the asked flags are planned first, the driver's alternatives after them
+    if (p.why.empty() && !told.exchange(true))
+        basalt::log::info("basalt deepseek41", "tensor-mode dry run: %s", ds_tp_detail::sole_text(sole, ram, room).c_str());
 }
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {

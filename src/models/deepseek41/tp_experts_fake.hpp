@@ -34,6 +34,7 @@ struct Fake {
     std::map<void*, DevAlloc> dev_allocs;
     std::vector<Op> ops;
     int streams = 0, events = 0, ram_spans = 0, pins = 0;
+    uint64_t ram_bytes = 0;   // all the store's RAM allocations
     int copies_left = -1, unmaps_left = -1, maps_left = -1, mallocs_left = -1;
     bool events_ready = true;
     bool closing = false;   // the store's destructor frees both cards from the caller's thread
@@ -232,6 +233,7 @@ void RamAllocation::reset() {
 bool RamAllocation::allocate(uint64_t bytes, bool, bool, bool) {
     data_ = (uint8_t*) std::malloc((size_t) bytes);
     bytes_ = bytes;
+    g.ram_bytes += ram_padded(bytes);
     return ++g.ram_spans, data_ != nullptr;
 }
 uint64_t ram_padded(uint64_t n) { return (n + 2 * kMiB - 1) / (2 * kMiB) * (2 * kMiB); }
@@ -376,17 +378,27 @@ struct Rig {
     bool start() {
         core::LoadPlan plan;
         if (!open(plan)) return false;
-        CHECK(plan.items().size() == (size_t) NL);
+        if (cfg.resident_budget == 0) CHECK(plan.items().size() == (size_t) NL && s->sole_count() == 0);
+        // the items in the pack's order, each one or more whole experts, every expert read once
         std::vector<uint8_t> b;
+        size_t i = 0, solo = 0;
         for (int l = 0; l < NL; ++l) {
-            const core::LoadItem& it = plan.items()[(size_t) l];
             const ds::ExpertLayer& el = cfg.layers[(size_t) l];
-            CHECK(it.off == 4096 + el.offset && it.bytes == el.total_bytes(NE));
+            if (cfg.resident_budget == 0) CHECK(plan.items()[i].off == 4096 + el.offset && plan.items()[i].bytes == el.total_bytes(NE));
             for (int e = 0; e < NE; ++e) {
+                const uint64_t off = 4096 + el.blob_offset(e), n = el.blob_size(e);
+                CHECK(i < plan.items().size());
+                if (i >= plan.items().size()) return false;
+                const core::LoadItem& it = plan.items()[i];
+                CHECK(off >= it.off && off + n <= it.off + it.bytes && (it.host != nullptr) != (it.dev != nullptr));
+                if (it.dev) CHECK(it.off == off && it.bytes == n && is_mapped((const uint8_t*) it.dev, n + kReadPast, it.device));
+                solo += it.dev != nullptr;
                 make_blob(el, l, e, b);
-                std::memcpy(it.host + (el.blob_offset(e) - el.offset), b.data(), b.size());
+                std::memcpy((it.dev ? (uint8_t*) it.dev : it.host) + (off - it.off), b.data(), b.size());
+                if (off + n == it.off + it.bytes) ++i;
             }
         }
+        CHECK(i == plan.items().size() && solo == (size_t) s->sole_count());
         g.free[0] -= cfg.need_r0, g.free[1] -= cfg.need_r1;   // the session's own allocations
         return s->attach(worker, err);
     }
@@ -400,8 +412,8 @@ struct Rig {
             }
         return p;
     }
-    // one owner for each expert, every lookup agreeing with it, no two spans of a card sharing bytes, and each card's
-    // copy equal to the RAM's
+    // one owner for each expert, every lookup agreeing with it, no two spans of a card sharing bytes, each card's copy equal
+    // to the RAM's, and an expert without a RAM copy on a card
     void check(bool contents = true) {
         std::vector<std::pair<const uint8_t*, const uint8_t*>> at[2];
         int64_t n[2] = {0, 0};
@@ -421,8 +433,9 @@ struct Rig {
                     ++n[r];
                     CHECK(is_mapped(p, bytes + kReadPast, r));
                     at[r].push_back({p, p + align256(bytes)});
-                    if (contents) CHECK(std::memcmp(p, s->host_blob(l, e), (size_t) bytes) == 0);
+                    if (contents && s->host_blob(l, e)) CHECK(std::memcmp(p, s->host_blob(l, e), (size_t) bytes) == 0);
                 }
+                CHECK(s->host_blob(l, e) || o != kDsOwnerCpu);
             }
         }
         for (int r = 0; r < 2; ++r) {

@@ -1,7 +1,8 @@
 // src/models/deepseek41/tp_experts.hpp - Dual-GPU TP=2 owner-split routed-expert store for DeepSeek-V4.1.
 //
 // Disjoint experts reside on dev0 (owner=0) or dev1 (owner=1); remaining experts sit in the shared pinned RAM tier
-// (owner=2) and run once on the host CPU pool. Supports v8 per-expert variable blob sizes and mixed EXL3/STQ types.
+// (owner=2) and run once on the host CPU pool. RAM also keeps a copy of the cards' experts, except the sole copies that make
+// up for RAM too small for every expert (tp_experts_home.hpp). Supports v8 per-expert variable blob sizes and mixed EXL3/STQ types.
 #pragma once
 
 #include "basalt/core/loader.hpp"
@@ -51,6 +52,8 @@ struct DsTpExpertConfig {
     uint64_t need_r1 = 0;   // non-expert fixed bytes needed on dev1 beside weights
     std::vector<float> clamp_exp;   // per-layer SwiGLU limit (empty falls back to open_pack(path))
     uint64_t resident_budget = 0;   // --resident-budget-gib cap (0 = unlimited)
+    // what each card should still be able to lend beside its sole copies, the preferred size first (prompts borrow up to 2 GiB)
+    std::vector<uint64_t> loans = {2ull << 30, 1ull << 30, 512ull << 20};
 };
 
 class DsTpExpertStore {
@@ -69,6 +72,7 @@ public:
     /// Current residency queries (thread-safe read-only after open/attach/settle).
     uint8_t owner(int layer, int expert) const;
     const uint8_t* resident_dev(int rank, int layer, int expert) const;
+    /// The expert's RAM copy; null for a sole copy, which a card owns.
     const uint8_t* host_blob(int layer, int expert) const;
     bool host_pinned(int layer, int expert) const;
     int64_t resident_count(int rank) const;
@@ -150,6 +154,10 @@ public:
     bool lend(int rank, uint64_t bytes, cudaStream_t stream, core::TpWorker& worker, std::string& err);
     bool reclaim(int rank, cudaStream_t stream, core::TpWorker& worker, std::string& err);
     uint64_t lent_bytes(int rank) const;
+    /// The most bytes lend() gives now: what the arena has mapped above its last sole copy.
+    uint64_t lendable_bytes(int rank) const;
+    /// The experts that live on a card alone.
+    int64_t sole_count() const;
 
     /// CPU pool runner for misses (owner == kDsOwnerCpu) executed once on host by Rank 0 coordinator.
     /// Computes rows for `ids[0..T*top_k)` (skipping local/peer hits and -1) into `h_rows[T*top_k][n_embd]`.

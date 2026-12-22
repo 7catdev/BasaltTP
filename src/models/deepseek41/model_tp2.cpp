@@ -652,12 +652,6 @@ bool DsModel::open_tp2_experts(core::LoadPlan& reads, std::string& err) {
     c.need_r0 = need[0];
     c.need_r1 = need[1];
 
-    uint64_t ram = 0;
-    for (const ExpertLayer& e : pack_.experts) ram += core::ram_padded(e.total_bytes(g.n_expert));
-    if (!ds41_tp_ram_fits(ram, tiers_.resident_budget, platform::pinnable_memory(), reads.planned_ram_bytes, platform::ram_reserve(), err)) {
-        err = "deepseek41: " + err;
-        return false;
-    }
     if (!s.experts->open(c, s.worker, reads, err)) return false;
     warm_token_table();   // no expert stays in the file, so the file cache is the embedding's
     return true;
