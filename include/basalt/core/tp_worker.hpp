@@ -46,8 +46,8 @@ public:
                 std::lock_guard<std::mutex> lk(init_mu);
                 init_err = ce;
                 init_done = true;
+                init_cv.notify_one();
             }
-            init_cv.notify_one();
             if (ce != cudaSuccess) return;
             constexpr auto kSpin = std::chrono::microseconds(200);
             auto last_busy = std::chrono::steady_clock::now();

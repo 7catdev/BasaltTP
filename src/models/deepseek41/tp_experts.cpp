@@ -412,12 +412,20 @@ struct DsTpExpertStore::Impl {
                core::build_expert_rank(pairs, NL, 0, NL, NE, rank, err);
     }
 
-    /// Every expert's CPU format. The layers' SwiGLU limits are the pack's own (its meta section, at cfg.path).
+    /// Every expert's CPU format. Uses cfg.clamp_exp when given; else reads the pack's meta section at cfg.path.
     bool load_formats(std::string& err) {
-        Pack pack;
-        if (!open_pack(cfg.path, pack, err)) return refuse(err, "the SwiGLU limits: " + err);
-        if (pack.geo.n_layers != NL || pack.geo.n_expert != NE || (int) pack.geo.clamp_exp.size() != NL)
-            return refuse(err, cfg.path + " is not the pack of these experts");
+        std::vector<float> clamp;
+        if (!cfg.clamp_exp.empty()) {
+            if ((int) cfg.clamp_exp.size() != NL)
+                return refuse(err, "clamp_exp size does not match n_layers");
+            clamp = cfg.clamp_exp;
+        } else {
+            Pack pack;
+            if (!open_pack(cfg.path, pack, err)) return refuse(err, "the SwiGLU limits: " + err);
+            if (pack.geo.n_layers != NL || pack.geo.n_expert != NE || (int) pack.geo.clamp_exp.size() != NL)
+                return refuse(err, cfg.path + " is not the pack of these experts");
+            clamp = std::move(pack.geo.clamp_exp);
+        }
         fmt.resize(len_.size());
         act_stride = cpu::native_act_stride();
         for (int l = 0; l < NL; ++l)
@@ -425,7 +433,7 @@ struct DsTpExpertStore::Impl {
                 const ExpertLayer& el = cfg.layers[(size_t) l];
                 cpu::NativeFmt& f = fmt[at(l, e)];
                 if (!cpu::native_fmt(el.gu_type_of(e), el.d_type_of(e), cfg.n_embd, cfg.n_ff_exp, f, err,
-                                     pack.geo.clamp_exp[(size_t) l]))
+                                     clamp[(size_t) l]))
                     return false;
                 if (f.bytes > el.blob_size(e))
                     return refuse(err, "layer " + std::to_string(l) + " expert " + std::to_string(e) + " has " +
@@ -447,7 +455,7 @@ struct DsTpExpertStore::Impl {
             ram_total += core::ram_padded(span[(size_t) l]);
         }
         std::string why;
-        if (!ds41_tp_ram_fits(ram_total, 0, platform::pinnable_memory(), reads.planned_ram_bytes, platform::ram_reserve(), why))
+        if (!ds41_tp_ram_fits(ram_total, cfg.resident_budget, platform::pinnable_memory(), reads.planned_ram_bytes, platform::ram_reserve(), why))
             return refuse(err, why + " (" + std::to_string(ram_total >> 20) + " MiB of experts)");
         const bool huge = !core::pin_reaches_cma(ram_total);
         const int file = cfg.fd >= 0 ? reads.file_fd(cfg.fd) : reads.file(cfg.experts_range.path);

@@ -43,15 +43,15 @@ inline int ds41_quant_split_align(int type) {
     }
 }
 
-/// True when `nf` splits cleanly into two equal halves aligned for `type` (e.g. 2304->1152 works for MXFP8/BF16/Q8_0,
-/// not for Q5_K/Q6_K whose super-block is 256).
+/// True when `nf` splits cleanly into two equal halves aligned for `type` AND whole q8_1 activation blocks (32 values),
+/// e.g. 2304->1152 works for MXFP8/BF16/Q8_0, not for Q5_K/Q6_K whose super-block is 256.
 inline bool ds41_shexp_can_split(int gate_type, int up_type, int down_type, int nf) {
     if (nf <= 0 || (nf & 1) != 0) return false;
     const int half = nf / 2;
     const int ag = ds41_quant_split_align(gate_type);
     const int au = ds41_quant_split_align(up_type);
     const int ad = ds41_quant_split_align(down_type);
-    return ag > 0 && au > 0 && ad > 0 && (half % ag) == 0 && (half % au) == 0 && (half % ad) == 0;
+    return (half % 32) == 0 && ag > 0 && au > 0 && ad > 0 && (half % ag) == 0 && (half % au) == 0 && (half % ad) == 0;
 }
 
 /// True when `wo_b` `[n_embd][width]` K-splits evenly into two halves aligned for `type` (8192->4096 is always clean).

@@ -28,6 +28,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tp_experts.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -112,6 +113,7 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }
 
 DsModel::~DsModel() {
+    free_tp2();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -795,7 +797,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!(req.gpus.mode == program::GpuMode::Tensor ? load_tp2(reads, req.ple_io == "ram", err) : load(reads, req.ple_io == "ram", err)))
+        return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
@@ -847,6 +850,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     };
     // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
     if (r.ok() && req.sessions <= 1) check_floors();
+    if (r.ok() && tp2() && !open_tp2_experts(reads, err)) r = {model::Status::Error, err};
     if (r.ok()) r = sessions.front()->prepare();
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
@@ -866,6 +870,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if (tp2()) return tp_experts()->attach(tp_worker(), err) ? model::Result{} : model::Result{model::Status::Error, err};
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));

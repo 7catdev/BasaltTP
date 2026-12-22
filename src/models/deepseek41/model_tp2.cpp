@@ -63,6 +63,9 @@ std::string tp_refusal(const model::LoadRequest& req) {
     if (req.sessions > 1) return "--gpu-mode tensor supports --max-running 1 only";
     if (req.vision) return "--gpu-mode tensor does not support --vision";
     if (req.kv_floor != 0) return "--gpu-mode tensor does not support --kv-pool N|full";
+    if (req.drafter_device >= 0 && req.drafter_device != req.gpus.cards[0].device &&
+        req.drafter_device != req.gpus.cards[1].device)
+        return "--drafter-device must be one of the two --gpu-mode tensor cards";
     return {};
 }
 
@@ -462,9 +465,11 @@ bool DsModel::open_tp2_experts(core::LoadPlan& reads, std::string& err) {
     c.n_embd = g.n_embd;
     c.n_ff_exp = g.n_ff_exp;
     c.fd = experts_fd_;
-    c.path = pack_.experts_range.path;
+    c.path = path_;
     c.experts_range = pack_.experts_range;
     c.layers = pack_.experts;
+    c.clamp_exp = g.clamp_exp;
+    c.resident_budget = tiers_.resident_budget;
     c.expert_profile = tiers_.expert_profile;
     c.pool_workers = tiers_.pool_workers;
     c.pool_affinity = tiers_.pool_affinity;

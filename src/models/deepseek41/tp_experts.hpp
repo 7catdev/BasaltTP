@@ -48,6 +48,8 @@ struct DsTpExpertConfig {
     bool diag_tier_frozen = false;
     uint64_t need_r0 = 0;   // non-expert fixed bytes needed on dev0 beside weights
     uint64_t need_r1 = 0;   // non-expert fixed bytes needed on dev1 beside weights
+    std::vector<float> clamp_exp;   // per-layer SwiGLU limit (empty falls back to open_pack(path))
+    uint64_t resident_budget = 0;   // --resident-budget-gib cap (0 = unlimited)
 };
 
 class DsTpExpertStore {
@@ -74,7 +76,7 @@ public:
     bool is_frozen() const;
 
     /// Per-layer ownership & address snapshot for one rank's routed-expert dispatch.
-    /// `dev_ptr[e]` is non-null iff owner(l,e) == rank; `host_ptr[e]` is non-null iff owner(l,e) == kDsOwnerCpu.
+    /// `dev_ptr[e]` is non-null iff owner(l,e) == rank; CPU-owned experts are read via `host_blob(layer, e)`.
     struct LayerLookup {
         int layer = 0;
         int rank = 0;

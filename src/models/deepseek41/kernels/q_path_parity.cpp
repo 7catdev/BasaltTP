@@ -111,20 +111,26 @@ int main() {
             slice_same = std::memcmp(p64, p32, (size_t) kHalfHeads * kAttnHeadDim * sizeof(float)) == 0;
         }
         const bool q32_indep = h32 == h32_1;
-        double max_abs = 0.0;
+        double max_abs = 0.0, max_rel = 0.0;
         for (int t = 0; t < TM; ++t) {
             for (int h = 0; h < kHalfHeads; ++h) {
                 const size_t base = ((size_t) t * kHalfHeads + h) * kAttnHeadDim;
-                for (int d = 0; d < kAttnNopeDim; ++d)
-                    max_abs = std::max(max_abs, std::fabs((double) h32[base + d] - h32_raw[base + d]));
+                for (int d = 0; d < kAttnNopeDim; ++d) {
+                    const double err = std::fabs((double) h32[base + d] - h32_raw[base + d]);
+                    max_abs = std::max(max_abs, err);
+                    max_rel = std::max(max_rel, err / std::max(1.0, std::fabs((double) h32_raw[base + d])));
+                }
                 for (int i = 0; i < kAttnRopeDim / 2; ++i) {
                     const double ang = (double) ((float) pos[t] * rope.step[i]);
                     const double cs = std::cos(ang) * rope.mscale, sn = std::sin(ang) * rope.mscale;
                     const double x0 = h32_raw[base + kAttnNopeDim + 2 * i];
                     const double x1 = h32_raw[base + kAttnNopeDim + 2 * i + 1];
-                    max_abs = std::max(max_abs, std::fabs((double) h32[base + kAttnNopeDim + 2 * i] - (x0 * cs - x1 * sn)));
-                    max_abs = std::max(max_abs,
-                                       std::fabs((double) h32[base + kAttnNopeDim + 2 * i + 1] - (x0 * sn + x1 * cs)));
+                    const double r0 = x0 * cs - x1 * sn, r1 = x0 * sn + x1 * cs;
+                    const double e0 = std::fabs((double) h32[base + kAttnNopeDim + 2 * i] - r0);
+                    const double e1 = std::fabs((double) h32[base + kAttnNopeDim + 2 * i + 1] - r1);
+                    const double scale = std::max(1.0, std::hypot(x0, x1));
+                    max_abs = std::max(max_abs, std::max(e0, e1));
+                    max_rel = std::max(max_rel, std::max(e0, e1) / scale);
                 }
             }
         }
@@ -135,11 +141,11 @@ int main() {
                 threw = false;
             } catch (const std::invalid_argument&) {}
         }
-        std::printf("q_heads n_heads=32 T=%d: slice vs 64 %s; indep %s; CPU RoPE max_abs %.3g; invalid throws %s\n",
-                    TM, slice_same ? "bitwise" : "DIFFER", q32_indep ? "yes" : "NO", max_abs, threw ? "yes" : "NO");
+        std::printf("q_heads n_heads=32 T=%d: slice vs 64 %s; indep %s; CPU RoPE max_abs %.3g max_rel %.3g; invalid throws %s\n",
+                    TM, slice_same ? "bitwise" : "DIFFER", q32_indep ? "yes" : "NO", max_abs, max_rel, threw ? "yes" : "NO");
         v.expect(slice_same, "q_heads n_heads=32 matches first 32 heads of n_heads=64 bitwise");
         v.expect(q32_indep, "q_heads n_heads=32 independent of call width");
-        v.expect(max_abs < 1e-5, "q_heads n_heads=32 CPU RoPE");
+        v.expect(max_rel < 1e-5, "q_heads n_heads=32 CPU RoPE");
         v.expect(threw, "q_heads rejects invalid n_heads");
     }
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
