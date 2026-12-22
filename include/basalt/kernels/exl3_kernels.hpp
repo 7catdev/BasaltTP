@@ -67,6 +67,8 @@ struct Exl3ExpertDesc {
 
 /// Build one `Exl3ExpertDesc` for a PAIR1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)`.
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+/// Build one `Exl3ExpertDesc` for an EXL3 mul1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)` (`gu_n = gu_k2`, `d_n = d_k2`).
+Exl3ExpertDesc exl3_expert_desc_mul1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 
 /// Device-planned, CUDA-graph-capturable multi-rate v8 PAIR1 grouped dispatch: reads each active group's
 /// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate dispatch.
@@ -76,6 +78,15 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f);
+
+/// External-plan, CUDA-graph-capturable multi-rate v8 EXL3 mul1 grouped dispatch (same plan contract as
+/// `exl3_expert_grouped_v8_dev`; requires every descriptor's `gu_n`/`d_n` in 2..8 for band-pair SMEM).
+void exl3_mul1_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
+                                     const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                     const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
+                                     void* scratch, float* out, void* stream, int64_t grid_groups = 0,
+                                     float swiglu_limit = 0.f);
 
 /// Bytes of device workspace `exl3_mul1_expert_grouped_dev` needs for `cap_entries` routed pairs.
 size_t exl3_mul1_dev_plan_bytes(int64_t cap_entries);

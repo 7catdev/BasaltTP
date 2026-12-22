@@ -144,8 +144,8 @@ struct Tp2GraphRank {
     RopeTable rope[2]{};
 };
 
-/// Mode 2: full-window persistent-doorbell CUDA graph engine for PAIR1 v8 TP=2 decode, with optional dual-card
-/// PCIe DMA bus fetch overlapped with local routed experts, shared expert, and the CPU pool.
+/// Mode 2: full-window persistent-doorbell CUDA graph engine for PAIR1 or EXL3 mul1 v8 TP=2 decode, with optional
+/// dual-card PCIe DMA bus fetch overlapped with local routed experts, shared expert, and the CPU pool.
 class Tp2FullGraph {
 public:
     enum class RunStatus { Ok, Fallback, Failed };
@@ -170,24 +170,46 @@ public:
     bool init(const Tp2GraphRank& r0, const Tp2GraphRank& r1, bool has_v8, bool has_gguf, std::string& err) {
         rv_[0] = r0; rv_[1] = r1;
         const bool bus_on = ex_ && ex_->bus_enabled();
-        if (!ex_ || !has_v8 || has_gguf || (bus_on && !tp2_fg_bus_enabled()) || width_ != kDs41TpWidth ||
-            (width_ % 128) != 0 || (g_.n_ff_exp % 128) != 0 || nl_ < 1 || nl_ > 255 || ne_ < 1 ||
-            ne_ > kDs41TpMaxExperts || k_ < 1 || k_ > kDs41TpMaxK || kDs41TpMaxT * k_ > kDs41TpMaxPairs) {
-            enabled_ = false; return true;
-        }
-        fg_bus_ = bus_on;
-        // exl3_expert_desc_pair1() aborts on non-PAIR1 experts, so verify every expert across all layers up front.
+        auto disable = [&](const std::string& why) {
+            enabled_ = fg_bus_ = mul1_ = false;
+            log::warn("basalt deepseek41", "tp2 full-window graph disabled: %s", why.c_str());
+            return true;
+        };
+        if (!ex_) return disable("no tp expert store");
+        if (!has_v8) return disable("model lacks per-expert v8 layout");
+        if (has_gguf) return disable("contains non-EXL3 GGUF experts");
+        if (bus_on && !tp2_fg_bus_enabled()) return disable("bus fetch on with BASALT_TP2_FG_BUS=0");
+        if (width_ != kDs41TpWidth || (width_ % 128) != 0 || (g_.n_ff_exp % 128) != 0)
+            return disable("unsupported shape " + std::to_string(width_) + "x" + std::to_string(g_.n_ff_exp));
+        if (nl_ < 1 || nl_ > 255 || ne_ < 1 || ne_ > kDs41TpMaxExperts || k_ < 1 || k_ > kDs41TpMaxK || kDs41TpMaxT * k_ > kDs41TpMaxPairs)
+            return disable("unsupported topology nl=" + std::to_string(nl_) + " ne=" + std::to_string(ne_) + " k=" + std::to_string(k_));
+        // Verify all experts across all layers are uniformly PAIR1 or uniformly EXL3 mul1 (k2 in 2..8).
+        const int g0 = m_.pack().experts[0].gu_type_of(0), d0 = m_.pack().experts[0].d_type_of(0);
+        const bool is_pair = kernels::cpu::stq_pair_supported(g0), is_mul1 = kernels::cpu::exl3_supported(g0);
+        if (!is_pair && !is_mul1)
+            return disable("layer 0 expert 0 unsupported types gu=" + std::to_string(g0) + " d=" + std::to_string(d0));
         const size_t total = (size_t) nl_ * (size_t) ne_;
         std::vector<kernels::Exl3ExpertDesc> descs(total);
         for (int il = 0; il < nl_; ++il) {
             const ExpertLayer& el = m_.pack().experts[(size_t) il];
             for (int e = 0; e < ne_; ++e) {
                 const int gt = el.gu_type_of(e), dt = el.d_type_of(e);
-                if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt) ||
-                    !kernels::exl3_expert_supported(gt, dt, width_, g_.n_ff_exp)) { enabled_ = fg_bus_ = false; return true; }
-                descs[(size_t) il * (size_t) ne_ + (size_t) e] = kernels::exl3_expert_desc_pair1(gt, dt, width_, g_.n_ff_exp);
+                const std::string tag = "layer " + std::to_string(il) + " expert " + std::to_string(e) +
+                                        " (gu=" + std::to_string(gt) + " d=" + std::to_string(dt) + ")";
+                if (!kernels::exl3_expert_supported(gt, dt, width_, g_.n_ff_exp)) return disable(tag + " unsupported");
+                if (is_pair) {
+                    if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt))
+                        return disable(tag + " not PAIR1");
+                    descs[(size_t) il * (size_t) ne_ + (size_t) e] = kernels::exl3_expert_desc_pair1(gt, dt, width_, g_.n_ff_exp);
+                } else {
+                    const int gk2 = kernels::cpu::exl3_k2(gt), dk2 = kernels::cpu::exl3_k2(dt);
+                    if (gk2 < 2 || gk2 > 8 || dk2 < 2 || dk2 > 8) return disable(tag + " mul1 k2 out of 2..8");
+                    descs[(size_t) il * (size_t) ne_ + (size_t) e] = kernels::exl3_expert_desc_mul1(gt, dt, width_, g_.n_ff_exp);
+                }
             }
         }
+        fg_bus_ = bus_on;
+        mul1_ = is_mul1;
         if (!alloc_host_staging(total, err) || !alloc_rank_dev(0, total, descs, err)) return false;
         bool ok1 = false; std::string e1;
         m_.tp_worker().run([&] { ok1 = alloc_rank_dev(1, total, descs, e1); });
@@ -197,8 +219,8 @@ public:
         bell_thread_ = std::thread([this] { doorbell_loop(); });
         if (fg_bus_) bus_watch_thread_ = std::thread([this] { bus_watch_loop(); });
         enabled_ = true;
-        log::info("basalt deepseek41", "tp2 full-window graph enabled: %zu segments, wire=%s, fg_bus=%d",
-                  segs_.size(), wire_ == Ds41WireFormat::BF16 ? "bf16" : "f32", fg_bus_ ? 1 : 0);
+        log::info("basalt deepseek41", "tp2 full-window graph enabled: %zu segments, fmt=%s, wire=%s, fg_bus=%d",
+                  segs_.size(), mul1_ ? "mul1" : "pair1", wire_ == Ds41WireFormat::BF16 ? "bf16" : "f32", fg_bus_ ? 1 : 0);
         return true;
     }
 
@@ -670,7 +692,12 @@ private:
                  wf(r, il, "hc_ffn_base.weight"), T, hca, rv.hc_ws, rv.coef_f[il & 1], rv.mix_st);
         if (cudaEventRecord(rv.mix_ev[3], rv.mix_st) != cudaSuccess) { err = "deepseek41/tp2: full-graph ffn mix ev failed"; return false; }
         hc_pre_rms_norm(rv.x2, rv.coef_a, kHcCoef, wf(r, il, "ffn_norm.weight"), T, n, g_.rms_eps, rv.cur, rv.normed, rv.stream);
-        router(rv.normed, wf(r, il, "ffn_gate_inp.weight"), wf(r, il, "exp_probs_b.bias"), T, ra, rv.rlogits, rv.rids, rv.rw, rv.stream);
+        const DevTensor* gate_t = m_.tp_tensor(r, il, "ffn_gate_inp.weight");
+        if (!gate_t || !gate_t->ptr) { err = "deepseek41/tp2: layer " + std::to_string(il) + " lacks router gate"; return false; }
+        if (gate_t->type == 30)
+            kernels::router_bf16(rv.normed, (const uint16_t*) gate_t->ptr, wf(r, il, "exp_probs_b.bias"), T, ra, rv.rlogits, rv.rids, rv.rw, rv.stream);
+        else
+            router(rv.normed, (const float*) gate_t->ptr, wf(r, il, "exp_probs_b.bias"), T, ra, rv.rlogits, rv.rids, rv.rw, rv.stream);
         if (r == 0) {
             copy_words(rv.rids, d_log_ + (size_t) il * (size_t) n_ids, n_ids, rv.stream);
             if (route_ && route_->tail > 0) copy_words(rv.rw, route_->d_w_host, n_ids, rv.stream);
@@ -689,14 +716,20 @@ private:
         pa.bell = (r == 0) ? d_bell_ : nullptr;
         pa.seq = (r == 0 || fg_bus_) ? d_seq_[r] : nullptr;
         pa.always_ring = fg_bus_;
-        { const kernels::PdlScope no_pdl(false); ds41_plan_v8_kernel(pa, rv.stream); }
-        {
+        const auto run_ex = [&](const RankPlan& pl, float* dst_rows) {
             const kernels::PdlScope pdl(true);
-            kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_descs_[r] + (size_t) il * (size_t) ne_,
-                                                rp.ent_expert_ids, rp.grp_ptr, rp.grp_start, rp.n_groups, rp.ent_dst,
-                                                rp.ent_tok, n_ids, n_ids, rv.normed, rv.ex_scr, rv.ex_rows,
-                                                rv.stream, 0, g_.clamp_exp[(size_t) il]);
-        }
+            const kernels::Exl3ExpertDesc* ds = d_descs_[r] + (size_t) il * (size_t) ne_;
+            if (mul1_)
+                kernels::exl3_mul1_expert_grouped_v8_dev(n, g_.n_ff_exp, ds, pl.ent_expert_ids, pl.grp_ptr, pl.grp_start,
+                                                         pl.n_groups, pl.ent_dst, pl.ent_tok, n_ids, n_ids, rv.normed,
+                                                         rv.ex_scr, dst_rows, rv.stream, 0, g_.clamp_exp[(size_t) il]);
+            else
+                kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, ds, pl.ent_expert_ids, pl.grp_ptr, pl.grp_start,
+                                                    pl.n_groups, pl.ent_dst, pl.ent_tok, n_ids, n_ids, rv.normed,
+                                                    rv.ex_scr, dst_rows, rv.stream, 0, g_.clamp_exp[(size_t) il]);
+        };
+        { const kernels::PdlScope no_pdl(false); ds41_plan_v8_kernel(pa, rv.stream); }
+        run_ex(rp, rv.ex_rows);
         if (cudaStreamWaitEvent(rv.stream, rv.mix_ev[3], 0) != cudaSuccess) {
             err = "deepseek41/tp2: full-graph ffn mix join failed"; return false;
         }
@@ -712,13 +745,7 @@ private:
                                         bp.n_groups, bp.ent_dst, bp.ent_tok, bp.ent_expert_ids, d_bus_mask_[r], n_ids,
                                         m_.tp_dec(r), rv.stream, 8);
             }
-            {
-                const kernels::PdlScope pdl(true);
-                kernels::exl3_expert_grouped_v8_dev(n, g_.n_ff_exp, d_descs_[r] + (size_t) il * (size_t) ne_,
-                                                    bp.ent_expert_ids, bp.grp_ptr, bp.grp_start, bp.n_groups,
-                                                    bp.ent_dst, bp.ent_tok, n_ids, n_ids, rv.normed, rv.ex_scr,
-                                                    bus_rows_[r], rv.stream, 0, g_.clamp_exp[(size_t) il]);
-            }
+            run_ex(bp, bus_rows_[r]);
         }
         Ds41MoeMergeArHcArgs ma{};
         ma.ex_rows = rv.ex_rows;
@@ -930,7 +957,7 @@ private:
     DsModel& m_; const Geometry& g_; DsTpExpertStore* ex_ = nullptr; Tp2RouteSkips* route_ = nullptr;
     Ds41WireFormat wire_ = Ds41WireFormat::F32; int ctx_ = 0; CacheFormat fmt_ = CacheFormat::Fp8;
     int local_heads_ = 0, local_groups_ = 0; bool split_shexp_ = false; int nf_local_ = 0, nf_full_ = 0;
-    bool enabled_ = false, fg_bus_ = false;
+    bool enabled_ = false, fg_bus_ = false, mul1_ = false;
     DsparkDrafter* drafter_ = nullptr; int drafter_card_ = 0, feat_first_ = -1, feat_last_ = -1;
     float *h_x_host_ = nullptr, *d_x_host_ = nullptr, *h_host_rows_ = nullptr, *d_host_rows_ = nullptr;
     int nl_ = 0, ne_ = 0, k_ = 0, width_ = 0;
