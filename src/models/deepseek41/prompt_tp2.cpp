@@ -247,7 +247,7 @@ public:
         if (n >= tp2_batch::kFastMinTokens && tp2_batch::fast_prefill_enabled()) {
             bool fell_back = false;
             if (tp2_batch::run_fast_tp2(m_, ctx_, layer_tap, drafter_rank_, local_heads_, local_groups_, split_shexp_,
-                                        local_shexp_ff_, ctx_len_, has_engram_, engram_at0_, tokens, n, pos0, hist,
+                                        local_shexp_ff_, ctx_len_, has_engram_, tokens, n, pos0, hist,
                                         callbacks, fell_back, err)) return true;
             if (!fell_back) return false;
         }
