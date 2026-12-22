@@ -22,6 +22,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/session_tp2_graph.hpp"
 #include "models/deepseek41/session_tp2_opt.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 #include "models/deepseek41/tp_experts_bus.hpp"
@@ -151,7 +152,10 @@ private:
     }
     const float* wf(int r, int il, const char* s) const { const DevTensor* t = m_.tp_tensor(r, il, s); return t ? (const float*) t->ptr : nullptr; }
     bool engram_at(int il) const { for (int l : m_.pack().engram.layers) if (l == il) return true; return false; }
-    bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0); }
+    bool drafter_tap_at(int il) const { return drafter_ && drafter_->feature_slot(il) >= 0; }
+    bool need_x0() const { return engram_at(0) || drafter_tap_at(0); }
+    bool can_fuse_ar_hc(int T) const { return !in_prompt_ && fused_on_ && g_.n_embd == kDs41TpWidth && T >= 1 && T <= kDs41TpMaxT; }
+    bool fuse_next_attn(int il, int T) const { return can_fuse_ar_hc(T) && il + 1 < g_.n_layers && !engram_at(il + 1) && !drafter_tap_at(il + 1); }
     void engram_prev(int64_t pos, int32_t* prev) const {
         const int np = m_.pack().engram.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) { const int64_t q = pos - np + j; prev[j] = q >= 0 ? hist_[(size_t) q] : 0; }
@@ -183,7 +187,9 @@ private:
     int ctx_ = 0, local_heads_ = 0, local_groups_ = 0, nf_local_ = 0, nf_full_ = 0, local_vocab_ = 0;
     int last_head_T_ = 0, history_len_ = 0, drafter_card_ = 0, drafter_dev_ = 0, dwin_ = 0;
     int feat_first_ = -1, feat_last_ = -1, feat_n_ = 0, tap_rows_ = 0;
-    bool has_exl3_ = false, has_gguf_ = false, has_v8_ = false, striped_head_ = false, split_shexp_ = false;
+    bool has_exl3_ = false, has_gguf_ = false, has_v8_ = false, striped_head_ = false, split_shexp_ = false, fused_on_ = true;
+    Ds41WireFormat wire_ = Ds41WireFormat::F32;
+    std::unique_ptr<Tp2FullGraph> full_graph_;
     bool ids_read_ = false, in_prompt_ = false, row0_ = false, head_full_ = true, has_sampling_ = false, draw_kernel_ = false, staged_ = false;
     uint64_t lat_b_ = 0, idx_b_ = 0;
     uint32_t join_seq_ = 0;
@@ -218,6 +224,7 @@ private:
 };
 
 Tp2Session::~Tp2Session() {
+    if (full_graph_) full_graph_->abort_and_wait();
     auto drain = [&](int r) {
         RankState& rs = r_[r];
         if (drafter_ && r == drafter_card_ && rs.stream) drafter_->after_staging(rs.stream);
@@ -225,6 +232,7 @@ Tp2Session::~Tp2Session() {
     };
     if (m_.tp_worker().active()) m_.tp_worker().run_pair([&] { const core::OnDevice d(r_[0].dev); drain(0); }, [&] { drain(1); });
     else for (int r = 0; r < kTpRanks; ++r) { const core::OnDevice d(r_[r].dev); drain(r); }
+    full_graph_.reset();
     if (DsTpExpertStore* ex = m_.tp_experts()) ex->log_tier_final();
     route_.report();
     for (auto& reads : eread_) for (auto& t : reads) tp2_engram_finish(m_, t);
@@ -327,6 +335,14 @@ bool Tp2Session::init(std::string& err) {
     bool ok1 = false; std::string e1;
     m_.tp_worker().run([&] { ok1 = init_rank(1, e1); });
     if (!ok1) { err = e1; return false; }
+    fused_on_ = tp2_fused_enabled(); wire_ = tp2_wire_format();
+    if (tp2_full_graph_enabled()) {
+        auto mk = [](const RankState& s) -> Tp2GraphRank {
+            return {s.rank, s.dev, s.stream, s.mix_st, {s.br[0], s.br[1]}, {s.mix_ev[0], s.mix_ev[1], s.mix_ev[2], s.mix_ev[3]}, {s.br_ev[0], s.br_ev[1], s.br_ev[2], s.br_ev[3], s.br_ev[4], s.br_ev[5]}, s.feat_ev, s.dpos, s.rids, s.idx_ids, s.idx_n, s.cand, s.cand_n, {s.freq[0], s.freq[1]}, s.x, s.x2, s.cur, s.normed, s.attn_out, s.sh_out, s.coef_a, {s.coef_f[0], s.coef_f[1]}, s.hc_ws, s.rlogits, s.rw, s.kvraw, s.qr, s.q, s.attn, s.oa, s.mws, s.sh_g, s.sh_u, s.sh_h, s.ex_rows, s.dfeat, s.iws, s.xq, s.xq2, s.cws, s.sh_q1, s.sh_q2, s.ex_scr, &s.cws_l, &s.ring, &s.comp_kv, &s.comp_ik, &s.st_kv, &s.st_sc, &s.erow_d, &s.ekv, &s.eq8, {s.rope[0], s.rope[1]}};
+        };
+        full_graph_ = std::make_unique<Tp2FullGraph>(m_, m_.tp_experts(), &route_, wire_, ctx_, fmt_, local_heads_, local_groups_, split_shexp_, nf_local_, nf_full_, drafter_.get(), drafter_card_, feat_first_, feat_last_, h_x_, d_x_host_, h_rows_[0], d_rows_[0]);
+        if (!full_graph_->init(mk(r_[0]), mk(r_[1]), has_v8_, has_gguf_, err)) return false;
+    }
     return true;
 }
 
@@ -535,6 +551,7 @@ bool Tp2Session::take_row0(int32_t token, int64_t pos) {
 }
 
 void Tp2Session::recover_pair(std::string& err) {
+    if (full_graph_) full_graph_->abort_and_wait();
     m_.tp_gate().abort(); kernels::tp_sync_abort(m_.tp_dec(0)); kernels::tp_sync_abort(m_.tp_dec(1));
     std::string rec_err;
     if (!kernels::tp_sync_recover(&m_.tp_dec(0), 2000, rec_err)) {
@@ -548,6 +565,7 @@ void Tp2Session::recover_pair(std::string& err) {
         r_[r].graphs.clear();
     };
     m_.tp_worker().run_pair([&] { const core::OnDevice d(r_[0].dev); drain(0); }, [&] { drain(1); });
+    if (full_graph_) full_graph_->reset_after_recover();
     if (DsTpExpertStore* ex = m_.tp_experts()) ex->sync_async_ops(m_.tp_worker());
     r_[0].rows_done_armed[0] = r_[0].rows_done_armed[1] = false;
     std::fill_n(h_ids_, kTpLookupK, kIdPending);
@@ -586,12 +604,7 @@ bool Tp2Session::await_ids(cudaStream_t st, int n_ids) {
 
 bool Tp2Session::run_layer_phase_a(RankState& rs, int il, int T, const std::vector<size_t>& eng_here, std::string& err) {
     const int r = rs.rank, n = g_.n_embd;
-    for (size_t k : eng_here) {
-        const DevTensor *kvw = m_.tp_tensor(r, il, "engram_kv.weight"), *gw = m_.tp_tensor(r, il, "engram_gate.weight");
-        if (!kvw || !gw) { err = "deepseek41/tp2: layer " + std::to_string(il) + " lacks Engram tensors"; return false; }
-        dense_f32(*kvw, rs.erow_d[k], rs.eq8[k], rs.ekv[k], m_.pack().engram.hash.n_cols() * 256, 5 * n, T, rs.stream);
-        engram_apply(rs.ekv[k], (const float*) gw->ptr, nullptr, T, EngramArgs{n, 1e-20f}, rs.x, rs.stream);
-    }
+    if (!tp2_run_engram_stage(m_, r, il, T, n, eng_here, rs.erow_d, rs.eq8, rs.ekv, rs.x, rs.stream, err)) return false;
     if (drafter_ && r == drafter_card_) {
         if (il == feat_first_) drafter_->after_staging(rs.stream);
         if (const int slot = drafter_->feature_slot(il); slot >= 0)
@@ -620,8 +633,9 @@ bool Tp2Session::phase_a_body(RankState& rs, int il, int T, bool gate, std::stri
     if (route_.live && route_.prior > 0.0f) { ra.prior = route_.prior; ra.held.add(route_.d_held[r] + (size_t) il * (size_t) g_.n_expert); }
 
     if (!after_ev(rs.stream, rs.mix_st, rs.mix_ev[0])) { err = "deepseek41/tp2: mix fork failed"; return false; }
-    if (pre_prev) hc_pre_rms_norm(rs.x, pre_prev, kHcCoef, wf(r, il, "attn_norm.weight"), T, n, g_.rms_eps, rs.cur, rs.normed, rs.stream);
-    else {
+    if (pre_prev) {
+        if (!fuse_next_attn(il - 1, T)) hc_pre_rms_norm(rs.x, pre_prev, kHcCoef, wf(r, il, "attn_norm.weight"), T, n, g_.rms_eps, rs.cur, rs.normed, rs.stream);
+    } else {
         if (engram_at(0)) for (int t = 0; t < T; ++t) copy_rows(rs.x + (size_t) t * kHcMult * (size_t) n, rs.cur + (size_t) t * (size_t) n, n, rs.stream);
         rms_norm(rs.cur, wf(r, il, "attn_norm.weight"), T, n, g_.rms_eps, rs.normed, rs.stream);
     }
@@ -634,10 +648,7 @@ bool Tp2Session::phase_a_body(RankState& rs, int il, int T, bool gate, std::stri
                            rs.kvraw, rs.qr, rs.q, rs.attn, rs.oa, rs.mws, rs.iws, rs.cws, rs.cws_l, rs.ring,
                            rs.comp_kv, rs.comp_ik, rs.st_kv, rs.st_sc, rs.freq, rs.rope, rs.idx_ids, rs.idx_n,
                            rs.cand, rs.cand_n, rs.attn_out, rs.br, rs.br_ev, rs.stream, err)) return false;
-    kernels::tp_allreduce_f32(rs.attn_out, rs.attn_out, T * n, m_.tp_dec(r), rs.stream);
-    if (cudaStreamWaitEvent(rs.stream, rs.mix_ev[1], 0) != cudaSuccess) { err = "deepseek41/tp2: mix join failed"; return false; }
-    { const kernels::PdlScope no_pdl(false); hc_post(rs.attn_out, rs.x, rs.coef_a, kHcCoef, T, n, rs.x2, rs.stream); }
-
+    if (!tp2_phase_a_ar_hc(can_fuse_ar_hc(T), wire_, T, n, rs.attn_out, rs.x, rs.coef_a, rs.x2, m_.tp_dec(r), rs.mix_ev[1], rs.stream, err)) return false;
     if (!after_ev(rs.stream, rs.mix_st, rs.mix_ev[2])) { err = "deepseek41/tp2: ffn mix fork failed"; return false; }
     hc_mixes(rs.x2, wf(r, il, "hc_ffn_fn.weight"), wf(r, il, "hc_ffn_scale.weight"), wf(r, il, "hc_ffn_base.weight"), T, hca, rs.hc_ws, rs.coef_f[il & 1], rs.mix_st);
     if (cudaEventRecord(rs.mix_ev[3], rs.mix_st) != cudaSuccess) { err = "deepseek41/tp2: ffn mix ev failed"; return false; }
@@ -652,8 +663,7 @@ bool Tp2Session::phase_a_body(RankState& rs, int il, int T, bool gate, std::stri
     if (r == 0 && route_.live && route_.tail > 0) copy_words(rs.rw, route_.d_w_host, T * g_.n_used, rs.stream);   // the ids land last
     if (r == 0) copy_words(rs.rids, d_ids_host_, T * g_.n_used, rs.stream);
     if (cudaStreamWaitEvent(rs.stream, rs.mix_ev[3], 0) != cudaSuccess) { err = "deepseek41/tp2: ffn mix join failed"; return false; }
-    return tp2_launch_shared_expert(m_, r, il, T, split_shexp_, nf_local_, nf_full_, rs.normed, rs.sh_q1, rs.sh_q2,
-                                    rs.sh_g, rs.sh_u, rs.sh_h, rs.sh_out, rs.stream, err);
+    return tp2_launch_shared_expert(m_, r, il, T, split_shexp_, nf_local_, nf_full_, rs.normed, rs.sh_q1, rs.sh_q2, rs.sh_g, rs.sh_u, rs.sh_h, rs.sh_out, rs.stream, err);
 }
 
 bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const int32_t* ids_cpu,
@@ -662,9 +672,7 @@ bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* 
     DsTpExpertStore* ex = m_.tp_experts();
     const int r = rs.rank, n = g_.n_embd, K = g_.n_used, n_ids = T * K;
     WindowRowPtrs rp{};
-    auto disp = [&](const DsTpExpertStore::LayerLookup& l, bool f, std::string& e) {
-        return tp2_dispatch_routed_local(m_, il, T, ids, l, rs.ex_xq, rs.ex_xf32, rs.ex_scr, f ? rs.ex_plan2 : rs.ex_plan, rs.ex_rows, rs.stream, e);
-    };
+    auto disp = [&](const DsTpExpertStore::LayerLookup& l, bool f, std::string& e) { return tp2_dispatch_routed_local(m_, il, T, ids, l, rs.ex_xq, rs.ex_xf32, rs.ex_scr, f ? rs.ex_plan2 : rs.ex_plan, rs.ex_rows, rs.stream, e); };
     if (!ds_tp_detail::run_phase_b_routed(ex, r, bank_slot, g_.n_expert, n_ids, n, ids, lk, lk_fetch_[r], fetch_plan_, rs.ex_rows, d_rows_[cpu_slot], rs.zero_row, rp.p, rs.stream, disp, err)) return false;
     core::JoinWord jw;
     if (r == 0 && has_cpu) { jw.word = h_join_; jw.value = jval; jw.armed = true; kernels::wait_word(d_join_, jw.value, rs.stream); }
@@ -676,18 +684,13 @@ bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* 
         if (obs_fetch && fetch_plan_.count(0) > 0) fetch_busy_out = ex->query_fetch_busy(0, bank_slot);
         jw.raise();
     }
-    const auto tail = [&](std::string&) {
-        kernels::tp_allreduce_f32(rs.ffn_sum, rs.ffn_sum, T * n, m_.tp_dec(r), rs.stream);
-        const kernels::PdlScope no_pdl(false);
-        hc_post(rs.ffn_sum, rs.x2, rs.coef_f[il & 1], kHcCoef, T, n, rs.x, rs.stream);
-        return true;
-    };
+    const auto tail = [&](std::string& e) { return tp2_phase_b_tail(can_fuse_ar_hc(T), fuse_next_attn(il, T), wire_, T, n, rs.ffn_sum, rs.x2, rs.coef_f[il & 1], rs.x, il + 1 < g_.n_layers ? wf(r, il + 1, "attn_norm.weight") : nullptr, g_.rms_eps, rs.cur, rs.normed, m_.tp_dec(r), rs.stream, e); };
     const core::CapturedGraph* gr = in_prompt_ ? nullptr : rs.graphs.get(T, il, Tp2GraphCache::kTail, rs.stream, tail);
     // Synchronize host arrival before AR #2 so neither GPU spins past TpSync's 1s timeout during CPU misses.
     if (!m_.tp_gate().arrive(r)) { err = "deepseek41/tp2: launch gate aborted before FFN AR"; return false; }
     if (r == 1 && obs_fetch && fetch_plan_.count(1) > 0) fetch_busy_out = ex->query_fetch_busy(1, bank_slot);
-    if (!gr) (void) tail(err);
-    else if (!gr->launch(rs.stream, err)) { rs.graphs.disable(); return false; }
+    if (!gr && !tail(err)) return false;
+    if (gr && !gr->launch(rs.stream, err)) { rs.graphs.disable(); return false; }
     (void) cudaStreamQuery(rs.stream);
     return true;
 }
@@ -828,7 +831,13 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
 
     DsTpExpertStore* ex = m_.tp_experts(); DsTpExpertStore::LayerLookup lk[2];
     const int n_ids = T * g_.n_used;
-    for (int il = 0; il < g_.n_layers; ++il) {
+    bool ran_fg = false;
+    if (full_graph_ && full_graph_->eligible(in_prompt_, T)) {
+        const auto fg = full_graph_->run_layers(T, from, pos, tokens, en, efirst_, eids_, erows_, eraw_, eread_, erow_h_, hist_, dwin_, staged_, err);
+        if (fg == Tp2FullGraph::RunStatus::Failed) { recover_pair(err); return false; }
+        ran_fg = (fg == Tp2FullGraph::RunStatus::Ok);
+    }
+    for (int il = 0; !ran_fg && il < g_.n_layers; ++il) {
         std::vector<size_t> eng_here;
         for (size_t k = 0; k < en.layers.size(); ++k)
             if (en.layers[k] == il) { if (!tp2_engram_rows(m_, k, T, eraw_, eread_, erow_h_, err)) return false; eng_here.push_back(k); }
@@ -846,13 +855,9 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
         ds_tp_detail::classify_layer_picks(n_ids, g_.n_expert, h_ids_, kIdPending, saved.data(), ids_cpu_.data(), lk, fetch_plan_, map_tally_, il, h0, h1, bus, cpu, has_cpu);
         hits_r0_ += h0; hits_r1_ += h1; bus_fetched_ += bus; cpu_misses_ += cpu; ex->note_layer_stats(h0 + h1, bus, cpu);
         ids_read_ = false;
-        const int cpu_slot = il & 1, bank_slot = fetch_plan_.bank_slot;
-        const bool obs_fetch = has_cpu && fetch_plan_.any();
+        const int cpu_slot = il & 1, bank_slot = fetch_plan_.bank_slot; const bool obs_fetch = has_cpu && fetch_plan_.any();
         uint32_t jval = 0; int busy[2] = {0, 0};
-        if (has_cpu) {
-            if (r_[0].rows_done_armed[cpu_slot]) { core::window_sync::host_sync(r_[0].rows_done_ev[cpu_slot]); r_[0].rows_done_armed[cpu_slot] = false; }
-            jval = ++join_seq_;
-        }
+        if (has_cpu) { if (r_[0].rows_done_armed[cpu_slot]) { core::window_sync::host_sync(r_[0].rows_done_ev[cpu_slot]); r_[0].rows_done_armed[cpu_slot] = false; } jval = ++join_seq_; }
         if (!pair_checked([&](std::string& e) { return run_layer_phase_b(r_[0], il, T, saved.data(), ids_cpu_.data(), lk[0], has_cpu, obs_fetch, cpu_slot, bank_slot, jval, busy[0], e); },
                           [&](std::string& e) { return run_layer_phase_b(r_[1], il, T, saved.data(), ids_cpu_.data(), lk[1], false, obs_fetch, cpu_slot, bank_slot, 0, busy[1], e); }, "FFN", err)) return false;
         if (obs_fetch && busy[0] >= 0 && busy[1] >= 0) ex->update_bus_share(busy[0] > 0 || busy[1] > 0);
@@ -867,7 +872,9 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
         }
     }
     if ((want_out || next || logits_out) && !run_head(T, logits_out != nullptr || draw_kernel_, next, logits_out, err)) return false;
-    if (!ex->is_frozen()) {
+    if (ran_fg) {
+        if (!full_graph_->finish_window(T, r_[0].stream, r_[1].stream, hits_r0_, hits_r1_, cpu_misses_, map_tally_, err)) { recover_pair(err); return false; }
+    } else if (!ex->is_frozen()) {
         for (int il = 0; il < g_.n_layers; ++il) ex->record_picks(il, route_.counted(il, h_ids_saved_[(size_t) il].data()), n_ids);
         (void) ex->promote_pending(r_[0].stream, r_[1].stream, m_.tp_worker());
     }
