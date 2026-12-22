@@ -39,6 +39,23 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+// exl3_gu_finish_prep_blocks for one 128-row block of a PAIR1 expert: stq_gu_finish_swiglu's rows, then stq_prep's block
+void stq_gu_finish_prep_block(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                              float* const* u_buf, Exl3Act* const* d_act, int b) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff, r0 = b * kExl3Had, r1 = r0 + kExl3Had;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    thread_local Exl3Act one;   // stq_prep writes from block 0
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, g_buf[t], vec + 2 * ne, r0, r1);
+        exl3_finish(isa, u_buf[t], vec + 2 * (2 * ne + nf), r0, r1);
+        for (int r = r0; r < r1; ++r) g_buf[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+        stq_prep(isa, g_buf[t] + r0, vec + 4 * (ne + nf) + 2 * r0, kExl3Had, one);
+        std::copy_n(one.qi, kExl3Had, d_act[t]->qi + r0);
+        d_act[t]->d[b] = one.d[0];
+    }
+}
 }  // namespace
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
@@ -673,7 +690,10 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
                 if (!helped) spin();
             }
         }
-        if (which >= 0)
+        if (which >= 0 && stq_pair_supported(jf.gu_type))
+            stq_rows(isa, jf.gu_type, j.blob + (which ? jf.up_off : 0), (int) jf.n_embd, which ? ua : ga, j.nt,
+                     which ? up : gp, r0, r1);
+        else if (which >= 0)
             exl3_gu_rows_prepped_one(isa, jf, j.blob, which ? ua : ga, j.nt, which ? up : gp, r0, r1, which == 1);
         else if (stq_pair_supported(jf.gu_type))
             stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
@@ -708,7 +728,9 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
         if (fused_exl3_) {
-            exl3_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            if (stq_pair_supported(jf.d_type))
+                stq_rows(isa, jf.d_type, j.blob + jf.down_off, (int) jf.n_ff, da, j.nt, j.out, r0, r1);
+            else exl3_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
             down_rows_done(e, r0, r1);
         } else if (stq_pair_supported(jf.d_type))
             stq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
@@ -743,10 +765,12 @@ void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
         float* up[MAXT];
         Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; da[t] = &eb.d_act[t]; }
-        exl3_gu_finish_prep_blocks(exl3_isa(), jf, j.blob, j.nt, gp, up, da, b, b + 1);
+        const bool pair = stq_pair_supported(jf.gu_type);
+        if (pair) stq_gu_finish_prep_block(exl3_isa(), jf, j.blob, j.nt, gp, up, da, b);
+        else exl3_gu_finish_prep_blocks(exl3_isa(), jf, j.blob, j.nt, gp, up, da, b, b + 1);
         if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            // Exact sequential block-order sum for EXL3 a.off (~20 ns) before waking down workers.
-            for (int t = 0; t < j.nt; ++t) exl3_prep_finish_off((int) jf.n_ff, eb.d_act[t]);
+            // Exact sequential block-order sum for EXL3 a.off (~20 ns) before waking down workers; PAIR1 has no offset.
+            for (int t = 0; t < j.nt && !pair; ++t) exl3_prep_finish_off((int) jf.n_ff, eb.d_act[t]);
             fused_[(size_t) e].ready.store(1, std::memory_order_release);
         }
     }
@@ -951,7 +975,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
-    // PR #3477 adapted bit-exactly for EXL3 mul1: split gate and up apart, finish/SwiGLU/prep each 128-row
+    // PR #3477 adapted bit-exactly for EXL3 mul1 and STQ PAIR1: split gate and up apart, finish/SwiGLU/prep each 128-row
     // intermediate block as soon as its gate+up rows land (summing a.off in exact block order when blocks_left==1),
     // and split down rows into 64-row parts (32-row tail granularity) with per-block Hadamard finish.
     fused_exl3_ = (n_groups_ == 0) && nb > 0 && f.n_ff > 0 && f.n_embd > 0 &&
@@ -960,7 +984,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
                   (f.n_embd % 64 == 0) && (2 * fused_gu_parts_ + (int) f.n_embd / 64) * nb <= 0xffff;
     for (int e = 0; fused_exl3_ && e < nb; ++e) {
         const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
-        fused_exl3_ = exl3_supported(jf.gu_type) && exl3_supported(jf.d_type) &&
+        fused_exl3_ = ((exl3_supported(jf.gu_type) && exl3_supported(jf.d_type)) ||
+                       (stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type))) &&
                       jf.n_ff == f.n_ff && jf.n_embd == f.n_embd && !jf.sparse_down;
     }
     if (fused_exl3_) {

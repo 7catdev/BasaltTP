@@ -632,6 +632,61 @@ int vnni_bit_exact_check() {
     return failures;
 }
 
+// stq_rows on every ISA against scalar over 16-row ranges that start and end on either band of a pair, at every rate and
+// group width.  The matrix is exactly its own size (no tail behind the last tile) and large enough that nearly every
+// one of the 65536 codewords occurs.
+int row_range_checks() {
+    constexpr int IN = 1024, OUT = 1536, T = cpu::kExl3MaxTokens;
+    std::mt19937 rng(0x5709);
+    std::uniform_real_distribution<float> ux(-1.f, 1.f);
+    std::vector<uint8_t> suh((size_t) 2 * IN);
+    for (int i = 0; i < IN; ++i) put_f16(suh.data() + 2 * i, (rng() & 1) ? -1.f : 1.f);
+    std::vector<cpu::Exl3Act> acts((size_t) T);
+    const cpu::Exl3Act* ap[T];
+    std::vector<float> x((size_t) IN);
+    for (int t = 0; t < T; ++t) {
+        for (float& v : x) v = t == T - 1 ? 0.f : ux(rng);
+        if (t == T - 2) x[5] = 1e6f;   // one input far above the rest
+        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data(), suh.data(), IN, acts[(size_t) t]);
+        ap[t] = &acts[(size_t) t];
+    }
+    constexpr int kRanges[][2] = {{0, 16}, {16, 32}, {16, 48}, {0, 144}, {112, 368}, {1392, OUT}, {OUT - 16, OUT}};
+    int failures = 0;
+    for (const Rate& r : kPairRates) {
+        const int type = cpu::kStqPairTypeBase + (r.n - 24) / 2;
+        std::vector<uint8_t> w(cpu::stq_pair_matrix_bytes(type, IN, OUT));
+        for (uint8_t& b : w) b = (uint8_t) (rng() & 0xffu);
+        std::vector<float> want((size_t) T * OUT), got((size_t) T * OUT);
+        float* wp[T];
+        float* gp[T];
+        for (int t = 0; t < T; ++t) {
+            wp[t] = want.data() + (size_t) t * OUT;
+            gp[t] = got.data() + (size_t) t * OUT;
+        }
+        cpu::stq_rows(cpu::Exl3Isa::scalar, type, w.data(), IN, ap, T, wp, 0, OUT);
+        for (const cpu::Exl3Isa isa : kIsas) {
+            if (isa == cpu::Exl3Isa::scalar || !cpu::exl3_isa_ok(isa)) continue;
+            const auto check = [&](int nt, int r0, int r1) {
+                std::fill(got.begin(), got.end(), -7.f);
+                cpu::stq_rows(isa, type, w.data(), IN, ap, nt, gp, r0, r1);
+                for (int t = 0; t < T; ++t)
+                    for (int o = 0; o < OUT; ++o) {
+                        const float e = t < nt && o >= r0 && o < r1 ? wp[t][o] : -7.f;
+                        if (std::memcmp(&gp[t][o], &e, 4) == 0) continue;
+                        std::printf("  n %d %s nt=%d rows [%d, %d): token %d row %d DIFFER\n", r.n, cpu::exl3_isa_name(isa),
+                                    nt, r0, r1, t, o);
+                        ++failures;
+                        return;
+                    }
+            };
+            for (int nt = 1; nt <= T; ++nt) check(nt, 0, OUT);
+            for (const auto& g : kRanges) check(1, g[0], g[1]), check(3, g[0], g[1]);
+        }
+    }
+    std::printf("stq_rows over odd-band row ranges, 21 rates, 1..%d tokens: %s\n", T, failures ? "DIFFER" : "BIT-EXACT ok");
+    return failures;
+}
+
 // Exhaustive codebook bound check across all 21 PAIR1 rates x 65,536 16-bit codewords: verifies the exact int16 weight
 // bound |w * 4096| <= 15464 and that 8 products/lane against |q15| <= 16384 strictly never overflow int32 (`vpdpwssd`).
 int codebook_bound_check() {
@@ -762,7 +817,7 @@ static int bench_stq_rows() {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench_stq_rows();
     int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check() +
-                   codebook_bound_check();
+                   codebook_bound_check() + row_range_checks();
     for (const Rate& r : kPairRates) failures += parity(r.n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
