@@ -145,12 +145,17 @@ public:
     ~TpPromptPath();
     bool init(std::string& err);
     bool began() const { return began_; }
+    /// Cards' room the expert store lent is still out: the open path's, or what borrow() took.
+    bool holds_room() const { return began_ || lent_; }
+    /// `room0` and `room1` bytes free on the cards for the image encoder, lent by the expert store where they are not. The
+    /// loan stays out for the prompt the pictures belong to: begin() reads in it, end() gives it back.
+    bool borrow(uint64_t room0, uint64_t room1, std::string& err);
     /// The room back to the expert store (its copies refilled); before a window decodes.
     bool end(std::string& err);
-    /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
-    /// path's buffers and the rows should be read in decode windows.
-    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
-                  bool& windows, std::string& err);
+    /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken), tokens or picture rows `embeds` on the host;
+    /// `windows` set when there is no room for the path's buffers and the rows should be read in decode windows.
+    bool run_pass(Session& sess, const int32_t* tokens, const float* embeds, int& rows, int64_t pos0,
+                  const std::function<bool()>& stop, bool& windows, std::string& err);
 
 private:
     bool begin(int rows, bool& windows, std::string& err);
@@ -159,6 +164,7 @@ private:
     Mistral5Model& m_;
     std::unique_ptr<TpPrompt> tp_;
     bool began_ = false;
+    bool lent_ = false;      // borrow()'s loan, not yet read in or given back
     int rows_ = 0;           // the open buffers' rows
     int fit_ = kMaxChunk;    // the widest buffers the cards had room for in this read
 };
@@ -242,6 +248,9 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    int image_lanes() const override;
+    model::Result encode_images(ImageRead* reads, int n) override;
+    void images_done() override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
 
@@ -313,6 +322,7 @@ private:
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
+    bool image_tokens(std::vector<float>& brk, std::vector<float>& end);
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
     bool prompt_end(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
@@ -354,7 +364,7 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false);
+                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -371,7 +381,12 @@ private:
     // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
-    bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    /// `n_rows` rows at `pos`: tokens, or a picture's rows `embeds` on the host.
+    bool prefill_tp2(const int32_t* tokens, const float* embeds, int n_rows, int64_t pos, const model::PrefillCallbacks& cb,
+                     std::string& err);
+    // session_tp2_prompt.cpp
+    model::Result encode_images_tp2(ImageRead* reads, int n);
+    void rows_to_streams_tp2(int rank, const float* embeds, int rows);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
     Mistral5Model& m_;

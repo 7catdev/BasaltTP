@@ -142,7 +142,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (m_.tp2()) {
-        if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_tp2(r.tokens, nullptr, r.n_tokens, r.pos, r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
     }
     struct StopScope {
@@ -191,13 +191,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 }
 
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                    model::ImageGrid& grid) {
-    ImageEncoder& enc = m_.encoder();
-    if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
-    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+
+// The embeddings of the break and end tokens.
+bool Session::image_tokens(std::vector<float>& brk, std::vector<float>& end) {
     const int E = g_.n_embd;
-    std::vector<float> brk((size_t) E), end((size_t) E);
+    brk.resize((size_t) E), end.resize((size_t) E);
     std::vector<uint16_t> raw((size_t) E);
     for (int t = 0; t < 2; ++t) {
         const int64_t id = t == 0 ? g_.img_break : g_.img_end;
@@ -205,7 +203,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
         } else if (core::device_copy(raw.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
                    cudaSuccess) {
-            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
+            return false;
         }
         float* o = t == 0 ? brk.data() : end.data();
         for (int i = 0; i < E; ++i) {
@@ -213,6 +211,23 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
+    return true;
+}
+
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                    model::ImageGrid& grid) {
+    if (m_.tp2()) {
+        ImageRead one;
+        one.data = data, one.bytes = bytes;
+        if (model::Result r = encode_images_tp2(&one, 1); !r.ok()) return r;
+        rows = std::move(one.rows), n_rows = one.n_rows, grid = one.grid;
+        return {};
+    }
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    std::vector<float> brk, end;
+    if (!image_tokens(brk, end)) return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
@@ -255,16 +270,27 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
+int Session::image_lanes() const { return m_.tp2() ? ImageEncoder::kLanes : 1; }
+
+model::Result Session::encode_images(ImageRead* reads, int n) {
+    return m_.tp2() ? encode_images_tp2(reads, n) : BatchSession::encode_images(reads, n);
+}
+
+void Session::images_done() { m_.encoder().release(); }
+
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor reads no picture rows"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;
+    if (m_.tp2()) {
+        if (!prefill_tp2(nullptr, rows, n_rows, pos, {}, err)) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
