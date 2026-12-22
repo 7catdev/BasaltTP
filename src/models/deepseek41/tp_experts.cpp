@@ -49,6 +49,7 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
         p.len_[i] = align256(p.blob_[i]);
     }
     p.admit = parse_admit_env();
+    p.rehome_cfg = parse_rehome_env();
     p.weight = score_weights(p.len_, p.admit.by_bytes);
     if (const AdmitCfg& a = p.admit; a.by_bytes || a.half_life != kVictimHalfLife || a.margin != kAdmitMargin)
         log::info(kTag, "tensor-mode experts: policy override: by_bytes %d, half-life %d rows, admit margin %d (T > 3)",
@@ -183,6 +184,7 @@ void DsTpExpertStore::record_picks(int layer, const int32_t* ids, int n_ids) {
     for (const int32_t e : p.uniq) {
         const size_t idx = base + (size_t) e;
         core::policy::count_look(p.looks[idx]);
+        p.stat_sole_looks += p.owner_[idx] != kDsOwnerCpu && !p.home_[idx].ptr;
         if (p.owner_[idx] == kDsOwnerCpu && !p.inflight_flag[idx] && !p.queued[idx])
             p.queued[idx] = 1, p.cands.push_back((int32_t) idx);
     }
@@ -225,7 +227,8 @@ int DsTpExpertStore::plan_fetch(int layer, const int32_t* ids, int T, FetchPlan&
     uint8_t* slot_ptr[2] = {p.bank[0][out.bank_slot], p.bank[1][out.bank_slot]};
     return select_fetch_plan(layer, p.NE, T, ids, T * p.cfg.top_k, p.owner_.data(), p.len_.data(), p.looks.data(),
                              p.weight.data(), p.admit.margin, p.stamp.data(), p.pass0, has_free_room, p.bus_share,
-                             p.bus_cap, p.bus_probe_tick, slot_ptr, p.bank_bytes, p.fetch_cands, p.fetch_pos, out);
+                             p.bus_cap, p.bus_probe_tick, slot_ptr, p.bank_bytes, p.fetch_cands, p.fetch_pos, out,
+                             [&](size_t x) { return p.home_[x].ptr != nullptr; });
 }
 
 bool DsTpExpertStore::issue_fetch(int rank, const FetchPlan& fp, int bank_slot, std::string& err) {
@@ -323,10 +326,11 @@ void DsTpExpertStore::log_tier_final() const {
               100.0 * avg, 100.0 * cap);
     if (p.sole.n > 0)
         log::info(kTag, "TIER final: %lld sole copies (%s), RAM tier %s, %s short, loan line %s a card; re-homing %s: "
-                  "donated %lld, rescued %lld, failed %lld, %zu homes free",
+                  "donated %lld, rescued %lld, failed %lld, moved again %lld, %lld lookups of sole copies, %zu homes free",
                   (long long) p.sole_n, gib_text(p.sole_bytes).c_str(), gib_text(p.ram_total).c_str(),
                   gib_text(p.pack_ram - p.ram_room).c_str(), gib_text(p.sole.loan).c_str(), p.rehome_on ? "on" : "off",
                   (long long) p.stat_donated, (long long) p.stat_rescued, (long long) p.stat_rescue_failed,
+                  (long long) p.stat_moved_again, (long long) p.stat_sole_looks,
                   p.pool_homes.free() + p.pool_homes.parked());
     if (p.pool && p.pool->multi_bytes > 0) {
         const double ms = p.pool->ms_multi_gu + p.pool->ms_multi_down;

@@ -10,6 +10,7 @@
 #include "basalt/core/tp_worker.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -52,8 +53,9 @@ struct DsTpExpertConfig {
     uint64_t need_r1 = 0;   // non-expert fixed bytes needed on dev1 beside weights
     std::vector<float> clamp_exp;   // per-layer SwiGLU limit (empty falls back to open_pack(path))
     uint64_t resident_budget = 0;   // --resident-budget-gib cap (0 = unlimited)
-    // what each card should still be able to lend beside its sole copies, the preferred size first (prompts borrow up to 2 GiB)
-    std::vector<uint64_t> loans = {2ull << 30, 1ull << 30, 512ull << 20};
+    // what each card should still be able to lend beside its sole copies, the preferred size first (prompts borrow up to
+    // tp2_lend_bytes(), 2 GiB by default); lend() itself refuses to reach a sole copy
+    std::vector<uint64_t> loans = tp2_loan_sizes();
 };
 
 class DsTpExpertStore {

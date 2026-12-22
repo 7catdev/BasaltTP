@@ -18,6 +18,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/tp2_host_plan.hpp"
 #include "models/deepseek41/tp_experts.hpp"
 #include "models/deepseek41/tp_experts_bus.hpp"
 
@@ -213,6 +214,8 @@ bool tp_shard_of(const std::string& name, const TensorRef& t, const Geometry& g,
         out.place = DsTpPlace::Rows, want = {E, nf};
     } else if (info.split_shexp && suf == "ffn_down_shexp.weight") {
         out.place = DsTpPlace::Cols, want = {nf, E};
+    } else if (suf == "engram_kv.weight" && tp2_engram_kv_splits(t.type, t.shape, t.bytes, E)) {
+        out.place = DsTpPlace::Rows, want = t.shape;   // the rule checked it; what it turns down stays whole on both
     }
     if (out.place == DsTpPlace::Both) {
         out.bytes = tensor_dev_bytes(name, t);

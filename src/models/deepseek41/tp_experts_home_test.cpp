@@ -277,6 +277,35 @@ void test_donors() {
     CHECK((pick_donors(cold, hot, 0, 9, [](int32_t i) { return i != 13; }) == std::vector<int32_t>{11, 12}));
     for (RehomeCand& c : cold) c.score = 6 * one;
     CHECK(pick_donors(cold, hot, 0, 9, yes).empty());   // nobody leads by the margin
+    CHECK((pick_donors(cold, hot, 0, 9, yes, 3) == std::vector<int32_t>{11}));   // 9 leads 6 by 3
+    CHECK(parse_rehome_env().hot == 64 && parse_rehome_env().margin == 4);
+    setenv("BASALT_TP2_REHOME_HOT", "256", 1), setenv("BASALT_TP2_REHOME_MARGIN", "0", 1);
+    CHECK(parse_rehome_env().hot == 256 && parse_rehome_env().margin == 1);
+    unsetenv("BASALT_TP2_REHOME_HOT"), unsetenv("BASALT_TP2_REHOME_MARGIN");
+}
+
+// The bus fetch takes first what would earn a place on a card: more lookups than the coldest expert that can leave.
+void test_fetch_bar() {
+    const uint8_t owner[4] = {ds::kDsOwnerR0, ds::kDsOwnerR1, ds::kDsOwnerCpu, ds::kDsOwnerCpu};
+    const uint64_t bytes[4] = {256, 256, 256, 512}, stamp[4] = {}, bank[2] = {1 << 20, 1 << 20};
+    const uint16_t looks[4] = {0, 5, 3, 6};
+    const uint32_t weight[4] = {kScoreOne, kScoreOne, kScoreOne, kScoreOne};
+    const int32_t ids[2] = {2, 3};
+    std::vector<uint8_t> mem(2 << 20);
+    uint8_t* const slot[2] = {mem.data(), mem.data() + (1 << 20)};
+    const auto first = [&](bool sole0) {   // the one expert fetched when the budget is one of two
+        std::vector<FetchCand> c;
+        std::vector<int32_t> pos(4, -1);
+        uint32_t tick = 0;
+        ds::DsTpExpertStore::FetchPlan out;
+        out.clear(4);
+        const int n = select_fetch_plan(0, 4, 1, ids, 2, owner, bytes, looks, weight, 2, stamp, 0, false, 1.0f, 1.0f, tick, slot, bank,
+                                        c, pos, out, [&](size_t x) { return x != 0 || !sole0; });
+        CHECK(n == 1);
+        return out.items[0].empty() ? out.items[1].at(0).expert : out.items[0].at(0).expert;
+    };
+    CHECK(first(false) == 2);   // both beat expert 0, the smaller goes first
+    CHECK(first(true) == 3);    // expert 0 cannot leave: only 3 beats expert 1
 }
 
 std::vector<uint8_t> sole_map(const Rig& t) {
@@ -499,6 +528,7 @@ int main() {
     const std::pair<const char*, void (*)()> tests[] = {
         {"choice", test_choice}, {"start", test_start}, {"static", test_static}, {"lend", test_lend},
         {"pool", test_pool},     {"donors", test_donors}, {"drift", test_drift},   {"parked", test_parked},
+        {"bar", test_fetch_bar},
         {"rescues", test_rescue_ends}, {"quiet", test_quiet}};
     for (const auto& [name, fn] : tests) {
         const int was = g_bad;

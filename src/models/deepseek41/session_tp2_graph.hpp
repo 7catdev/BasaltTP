@@ -15,6 +15,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/engram_tp2.hpp"
 #include "models/deepseek41/kernels/tp_fused.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -64,7 +65,7 @@ inline Ds41WireFormat tp2_wire_format() {
     return Ds41WireFormat::F32;
 }
 
-/// Shared Engram dense_f32 + engram_apply launcher used by both Mode 1 and Mode 2.
+/// Shared Engram product (engram_tp2.hpp: whole, or this card's half and the all-reduce) + engram_apply of Modes 1 and 2.
 inline bool tp2_run_engram_stage(const DsModel& m, int r, int il, int T, int width,
                                  const std::vector<size_t>& eng_here, const std::vector<float*>& erow_d,
                                  const std::vector<void*>& eq8, const std::vector<float*>& ekv, float* x,
@@ -72,7 +73,8 @@ inline bool tp2_run_engram_stage(const DsModel& m, int r, int il, int T, int wid
     for (size_t k : eng_here) {
         const DevTensor *kvw = m.tp_tensor(r, il, "engram_kv.weight"), *gw = m.tp_tensor(r, il, "engram_gate.weight");
         if (!kvw || !gw) { err = "deepseek41/tp2: layer " + std::to_string(il) + " lacks Engram tensors"; return false; }
-        dense_f32(*kvw, erow_d[k], eq8[k], ekv[k], m.pack().engram.hash.n_cols() * 256, 5 * width, T, st);
+        if (!tp2_engram_dense(*kvw, r, erow_d[k], eq8[k], ekv[k], m.pack().engram.hash.n_cols() * 256, 5 * width, T, st, err) ||
+            !tp2_engram_join(m, r, *kvw, ekv[k], 5 * width, T, st, err)) return false;
         engram_apply(ekv[k], (const float*) gw->ptr, nullptr, T, EngramArgs{width, 1e-20f}, x, st);
     }
     return true;
@@ -706,7 +708,7 @@ private:
             router(rv.normed, (const float*) gate_t->ptr, wf(r, il, "exp_probs_b.bias"), T, ra, rv.rlogits, rv.rids, rv.rw, rv.stream);
         if (r == 0) {
             copy_words(rv.rids, d_log_ + (size_t) il * (size_t) n_ids, n_ids, rv.stream);
-            if (route_ && route_->tail > 0) copy_words(rv.rw, route_->d_w_host, n_ids, rv.stream);
+            if (route_ && route_->needs_weights()) copy_words(rv.rw, route_->d_w_host, n_ids, rv.stream);
         }
         // Plan + ring doorbell BEFORE local/shared experts so PCIe DMAs and CPU misses overlap GPU compute.
         Ds41PlanV8Args pa{};
@@ -859,7 +861,7 @@ private:
         const int slot = layer & 1;
         bool any_cpu = false;
         for (int p = 0; p < pairs; ++p) { ids_work_[p] = h_ids_m_[p]; any_cpu |= (ids_work_[p] >= 0); }
-        if (route_ && any_cpu) route_->apply_doorbell(T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
+        if (route_ && any_cpu) route_->apply_doorbell(layer, T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
         else std::fill_n(dropped_.data(), pairs, (uint8_t) 0);
         const int n_fetch = any_cpu ? ex_->plan_fetch(layer, ids_work_.data(), T, fp_) : 0;
         const bool has_fetch = n_fetch > 0;
@@ -938,7 +940,7 @@ private:
                 } else {
                     const int pairs = T * k_;
                     std::copy_n(h_ids_m_, pairs, ids_work_.data());
-                    if (route_) route_->apply_doorbell(T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
+                    if (route_) route_->apply_doorbell(layer, T, k_, ne_, ids_work_.data(), route_->h_w, dropped_.data());
                     for (int p = 0; p < pairs; ++p)
                         if (route_ && dropped_[(size_t) p])
                             std::memset(h_host_rows_ + (size_t) p * (size_t) width_, 0, (size_t) width_ * sizeof(float));
