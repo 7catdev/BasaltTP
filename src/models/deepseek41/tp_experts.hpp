@@ -72,6 +72,10 @@ public:
     const uint8_t* host_blob(int layer, int expert) const;
     bool host_pinned(int layer, int expert) const;
     int64_t resident_count(int rank) const;
+    /// A count that moves with every change of an owner, and the table a residency-biased router reads
+    /// (kernels::ResidentTabs): [n_layers * n_expert], 0 where either card holds the expert, else -1.
+    uint64_t owner_epoch() const;
+    void held_table(int32_t* out) const;
     int64_t total_slots(int rank) const;
     int64_t total_bytes(int rank) const;
     bool is_frozen() const;

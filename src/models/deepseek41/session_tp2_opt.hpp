@@ -1,0 +1,299 @@
+// src/models/deepseek41/session_tp2_opt.hpp - what the TP=2 decode session (session_tp2.cpp) keeps outside its class: the
+// session_tp2_state.cpp entry points, the per-rank layer graphs, and the lossy decode routing (--route-prior,
+// --route-tail-skip, the confidence-skip experiment).
+#pragma once
+
+#include "basalt/core/graph.hpp"
+#include "basalt/core/head_draws.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/route_report.hpp"
+#include "basalt/kernels/route_lossy.hpp"
+#include "basalt/log.hpp"
+#include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/model.hpp"
+#include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/session_tp2.hpp"
+#include "models/deepseek41/tp_experts.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::models::deepseek41 {
+
+// State, KV, prefill, routing, attention, and sampling helpers in session_tp2_state.cpp.
+size_t tp2_plan_buffer_bytes(bool has_v8);
+size_t tp2_drawn_pack_bytes();
+int tp2_kv_source(int il);
+uint64_t tp2_fixed_bytes(const DsModel& m);
+void tp2_fill_pos_table(const Geometry& g, int64_t pos, int T, int32_t* h_pos);
+bool tp2_init_rank_streams(int rank, int dev, bool need_feat, cudaStream_t& stream, cudaStream_t& mix_st,
+                           cudaStream_t& row_st, cudaStream_t& eng_st, cudaStream_t br[2], cudaEvent_t mix_ev[4],
+                           cudaEvent_t row_ev[2], cudaEvent_t br_ev[6], cudaEvent_t rows_done_ev[2],
+                           cudaEvent_t& eng_go, cudaEvent_t& feat_ev, std::string& err);
+bool tp2_init_rope_and_iws(DsModel& m, int rank, int dev, int ctx, float* freq[2], RopeTable rope[2],
+                           std::shared_ptr<void>& iws_hold, void*& iws, std::string& err);
+bool tp2_run_attention(const DsModel& m, int rank, int il, int T, int ctx, CacheFormat fmt, int local_heads,
+                       int local_groups, const int32_t* dpos, const float* normed, void* xq, void* xq2,
+                       float* kvraw, float* qr, float* q, float* attn, float* oa, float* mws, void* iws, void* cws,
+                       const std::vector<void*>& cws_l, const std::vector<uint8_t*>& ring,
+                       const std::vector<uint8_t*>& comp_kv, const std::vector<uint8_t*>& comp_ik,
+                       const std::vector<float*>& st_kv, const std::vector<float*>& st_sc,
+                       const float* const freq[2], const RopeTable rope[2], int32_t* idx_ids, int32_t* idx_n,
+                       int32_t* cand, int32_t* cand_n, float* attn_out_buf, cudaStream_t br[2], cudaEvent_t br_ev[6],
+                       cudaStream_t st, std::string& err);
+void tp2_engram_finish(DsModel& m, ngram::PleReader::Ticket& t);
+void tp2_engram_issue(DsModel& m, const std::vector<int32_t>& hist, const int32_t* tokens, int n, int64_t pos,
+                      int from, int slot, bool first, size_t efirst, std::vector<int32_t>& eids,
+                      std::vector<uint32_t>& erows, std::vector<std::vector<uint8_t>>& eraw,
+                      std::vector<std::array<ngram::PleReader::Ticket, 2>>& eread, const int32_t* prev_in);
+bool tp2_engram_rows(DsModel& m, size_t k, int T, std::vector<std::vector<uint8_t>>& eraw,
+                     std::vector<std::array<ngram::PleReader::Ticket, 2>>& eread, std::vector<float*>& erow_h,
+                     std::string& err);
+bool tp2_launch_shared_expert(const DsModel& m, int rank, int il, int T, bool split_shexp, int nf_local, int nf_full,
+                              const float* normed, void* sh_q1, void* sh_q2, float* sh_g, float* sh_u, float* sh_h,
+                              float* sh_out, cudaStream_t st, std::string& err);
+bool tp2_dispatch_routed_local(const DsModel& m, int il, int T, const int32_t* layer_ids,
+                               const DsTpExpertStore::LayerLookup& lk, const void* ex_xq, const void* ex_xf32,
+                               void* ex_scr, void* ex_plan, float* ex_rows, cudaStream_t st, std::string& err);
+bool tp2_ensure_positions_rank(DsModel& m, int rank, core::PooledKv& fixed, std::vector<core::PooledKv>& pk,
+                               int64_t& backed_pos, bool& pool_short, int64_t positions, std::string& err);
+void tp2_trim_to_rank(DsModel& m, int rank, core::PooledKv& fixed, std::vector<core::PooledKv>& pk,
+                      int64_t& backed_pos, int64_t keep);
+uint64_t tp2_kv_backing(const core::PooledKv& fixed, const std::vector<core::PooledKv>& pk);
+size_t tp2_cells_bytes(const DsModel& m, const std::vector<core::PooledKv>& pk0, int64_t positions);
+model::Result tp2_save_cells(DsModel& m, cudaStream_t st0, const std::vector<core::PooledKv>& pk0,
+                             const std::vector<uint8_t*>& comp_kv0, const std::vector<uint8_t*>& comp_ik0,
+                             int64_t positions, std::vector<core::ConversationKv>& kv);
+model::Result tp2_restore_cells(DsModel& m, cudaStream_t st0, cudaStream_t st1,
+                                const std::vector<core::PooledKv>* const pk[2],
+                                const std::vector<uint8_t*>* const comp_kv[2],
+                                const std::vector<uint8_t*>* const comp_ik[2],
+                                const std::vector<core::ConversationKv>& kv);
+size_t tp2_turn_bytes(const DsModel& m, const std::vector<uint8_t*>& ring0, const std::vector<float*>& st_kv0);
+void tp2_turn_regions(const DsModel& m, const std::vector<uint8_t*>& ring, const std::vector<float*>& st_kv,
+                      const std::vector<float*>& st_sc, std::vector<core::DeviceRegion>& out);
+void tp2_reset_state_rank(DsModel& m, int rank, const core::PooledKv& fixed, const std::vector<float*>& st_kv,
+                          const std::vector<float*>& st_sc);
+void tp2_commit_window_rank(DsModel& m, int rank, int64_t win_pos0, int win_n, int64_t next_pos, const int32_t* dpos,
+                            const std::vector<float*>& st_kv, const std::vector<float*>& st_sc,
+                            const std::vector<uint8_t*>& comp_kv, const std::vector<uint8_t*>& comp_ik,
+                            const std::vector<void*>& cws_l, const float* freq_comp, cudaStream_t st);
+model::Result tp2_set_low_memory(DsModel& m, cudaStream_t st0, cudaStream_t st1, bool low, int64_t& slots);
+model::Result tp2_set_vram_reserve(DsModel& m, cudaStream_t st0, cudaStream_t st1, int64_t mib, int64_t& slots);
+bool tp2_prepare_draw(DsModel& m, const model::DecodeRequest& r, cudaStream_t st0, std::vector<void*>& allocs0,
+                      const core::HeadDraws& draws, kernels::SamplerParams& sp, bool& has_sampling,
+                      bool& draw_kernel, int& history_len, int32_t*& d_hist, void*& h_drawn_raw,
+                      void*& d_drawn_raw, DsparkDraft& last_drawn, std::string& err);
+model::Result tp2_resample_row(int dev0, cudaStream_t st0, core::HeadDraws& draws, const float* logits,
+                               const int32_t* d_hist, int hist_len, const kernels::SamplerParams& sampling,
+                               int row, const uint32_t* allow_mask, const float* bias, int32_t* am_dev,
+                               int32_t* h_next, int32_t& token);
+model::Result tp2_row_logprobs(int dev0, cudaStream_t st0, core::HeadDraws& draws, const float* logits,
+                               const int32_t* d_hist, int hist_len, int n_vocab, float* lp_buf,
+                               int row0, int n, const int32_t* picks, int top, float* out);
+model::Result tp2_copy_logits(int dev0, cudaStream_t st0, const float* logits, int n_vocab, int row, float* out);
+std::vector<model::ModelSession::CardExperts> tp2_experts_by_card(const DsModel& m);
+double tp2_off_card_expert_share(const DsModel& m);
+bool tp2_expert_map(const DsModel& m, core::ExpertMapTally& tally, int64_t& total, std::vector<uint8_t>& homes,
+                    std::vector<uint32_t>& routed);
+std::string tp2_info_words(const DsModel& m);
+std::string tp2_kv_pool_line(const DsModel& m, const std::vector<model::ModelSession::CardKv>& kv_cards);
+std::vector<model::ModelSession::CardKv> tp2_kv_unmapped_by_card(const DsModel& m);
+model::Result tp2_prefill_chunk(DsModel& m, const model::PrefillRequest& r, const Tp2RankCtx ctx[2],
+                                std::unique_ptr<Tp2Prefill>& prefill, std::vector<int32_t>& hist, int64_t& kv_valid,
+                                int64_t whole_from, DsparkDrafter* drafter, int feat_first, float* dfeat_drafter,
+                                int& tap_rows, int64_t& feat_pos0, int& feat_n, bool& staged,
+                                const std::function<void(int64_t)>& sync_rewind,
+                                const std::function<bool(int64_t, std::string&)>& flush_features,
+                                const std::function<bool(int64_t, std::string&)>& ensure_all_positions,
+                                const std::function<bool(const int32_t*, int, int64_t, const std::function<void(int)>&,
+                                                         const std::function<bool()>&, std::string&)>& step_prompt);
+
+/// One rank's captured layer segments, by window size: a layer's phase A (collapse to shared expert, the attention
+/// all-reduce inside it) and its tail (the FFN all-reduce and the expansion). Everything a segment reads is at a fixed
+/// address of the rank and every launch shape follows from (T, layer) alone: the positions, window bounds and visible
+/// compressed rows are data in `dpos`. Used on the rank's own thread only; a rank whose graph is missing launches the same
+/// kernels one by one, so the two ranks never have to agree on it.
+class Tp2GraphCache {
+public:
+    enum Segment { kPhaseA = 0, kTail = 1, kSegments = 2 };
+    /// Every window size drafting makes (the anchor and up to kDsparkBlock drafts); one size fewer would run eagerly.
+    static constexpr size_t kMaxSizes = kDsparkBlock + 1;
+    /// A size gives its place up only when it sat out this many segments (about 64 windows of 40 layers), so sizes that
+    /// take turns past the cap run eagerly instead of being captured over and over.
+    static constexpr uint64_t kColdUses = 64 * 40 * kSegments;
+
+    void open(int n_layers) {
+        n_layers_ = n_layers;
+        const char* s = std::getenv("BASALT_TP2_GRAPHS");
+        on_ = !(s && std::strcmp(s, "0") == 0);
+    }
+    /// The rank's streams are idle and its card is current.
+    void clear() { sizes_.clear(); }
+    void disable() { on_ = false; }
+
+    /// The graph of (T, il, seg), captured from `body(err)` on `st` on first use; null: launch the segment eagerly. `body`
+    /// only enqueues work, on `st` and on streams it forks from `st` and joins back.
+    template <class F>
+    const core::CapturedGraph* get(int T, int il, Segment seg, cudaStream_t st, F&& body) {
+        if (!on_) return nullptr;
+        Size* z = size_of(T);
+        if (!z) return nullptr;
+        core::CapturedGraph& g = z->graphs[(size_t) il * kSegments + (size_t) seg];
+        if (g.valid()) return &g;
+        std::string err;
+        bool ok = capture(g, st, body, err);
+        if (!ok && g.status() == cudaErrorMemoryAllocation && sizes_.size() > 1) {   // once more without the other sizes
+            sizes_.erase(std::remove_if(sizes_.begin(), sizes_.end(), [&](const auto& p) { return p.get() != z; }), sizes_.end());
+            err.clear();
+            ok = capture(g, st, body, err);
+        }
+        if (ok) return &g;
+        g = {};
+        on_ = false;   // what is captured goes with the session; nothing launches it again
+        log::warn("basalt deepseek41", "tp2: layer %d (%d rows) runs without CUDA graphs from here on: %s", il, T, err.c_str());
+        return nullptr;
+    }
+
+private:
+    struct Size {
+        int T = 0;
+        uint64_t used = 0;
+        std::vector<core::CapturedGraph> graphs;   // [layer * kSegments + segment]
+    };
+
+    Size* size_of(int T) {
+        ++tick_;
+        for (auto& z : sizes_)
+            if (z->T == T) return z->used = tick_, z.get();
+        if (sizes_.size() >= kMaxSizes) {
+            const auto old = std::min_element(sizes_.begin(), sizes_.end(), [](const auto& a, const auto& b) { return a->used < b->used; });
+            if (tick_ - (*old)->used < kColdUses) return nullptr;
+            sizes_.erase(old);
+        }
+        sizes_.push_back(std::make_unique<Size>());
+        Size& z = *sizes_.back();
+        z.T = T, z.used = tick_;
+        z.graphs.resize((size_t) n_layers_ * kSegments);
+        return &z;
+    }
+
+    template <class F>
+    static bool capture(core::CapturedGraph& g, cudaStream_t st, F& body, std::string& err) {
+        g = {};
+        if (!g.begin(st, err)) return false;
+        bool ok = false;
+        std::string body_err;
+        try {
+            ok = body(body_err);
+        } catch (const std::exception& e) {
+            body_err = e.what();
+        }
+        if (const cudaError_t ce = cudaGetLastError(); ok && ce != cudaSuccess) ok = false, body_err = cudaGetErrorString(ce);
+        std::string end_err;   // the capture ends either way, or its streams stay unusable
+        const bool ended = g.end(st, end_err, core::CapturedGraph::Priority::Captured);
+        (void) cudaGetLastError();
+        if (ok && ended) return true;
+        err = ok ? end_err : body_err;
+        return false;
+    }
+
+    int n_layers_ = 0;
+    bool on_ = false;
+    uint64_t tick_ = 0;
+    std::vector<std::unique_ptr<Size>> sizes_;
+};
+
+/// The opt-in routing changes of a decode window. Prompts, and a run with --diag-tier-frozen, route as the model does.
+///   prior   both routers prefer the experts either card holds, from one table in the same bytes on both cards
+///   tail    kernels::route_tail_skip's rule, applied on the host to the ids both ranks then share
+///   conf    BASALT_CONF_SKIP=P (experiment): in a row whose draft the confidence head gives P or more, the picks from place
+///           BASALT_CONF_SKIP_RANK (3) down are dropped when no card holds them and no other row needs them
+struct Tp2RouteSkips {
+    float prior = 0.0f, conf = 0.0f;
+    int tail = 0, conf_rank = 3;
+    bool live = false;                       ///< the running window is a decode window that may change its routing
+    bool row_skip[kMaxT] = {};
+    int32_t *h_held = nullptr, *d_held[2] = {};      ///< [n_layers * n_expert] 0: a card holds it, -1: none does
+    float *h_w = nullptr, *d_w_host = nullptr;       ///< [T * k] mapped: rank 0's router weights (`tail` ranks by them)
+    uint64_t held_epoch = ~0ull;             ///< the owner table's epoch in d_held
+    unsigned long long counts[6] = {};       ///< core::route_report's
+    unsigned long long conf_checked = 0, conf_dropped = 0;
+    std::vector<int32_t> picks;              ///< `conf`: [layer][T * k] the ids before its drops, which the policy counts
+
+    void open(const model::RouteFlags& f, bool frozen, int n_layers) {
+        if (const char* s = std::getenv("BASALT_CONF_SKIP"); s && *s) conf = std::clamp((float) std::atof(s), 0.0f, 1.0f);
+        if (const char* s = std::getenv("BASALT_CONF_SKIP_RANK"); s && *s) conf_rank = std::clamp(std::atoi(s), 0, 8);
+        prior = std::max(f.prior, 0.0f), tail = std::max(f.tail_skip, 0);
+        if (frozen && (prior > 0.0f || tail > 0 || conf > 0.0f)) {
+            log::warn("basalt deepseek41", "tp2: a frozen expert tier routes losslessly: route-prior, route-tail-skip and conf skip are off");
+            prior = conf = 0.0f, tail = 0;
+        }
+        if (conf > 0.0f) {
+            log::info("basalt deepseek41", "conf skip experiment: thresh=%.2f rank>=%d", (double) conf, conf_rank);
+            picks.assign((size_t) n_layers * (size_t) kWindowRowPtrs, -1);
+        }
+    }
+    bool any() const { return prior > 0.0f || tail > 0 || conf > 0.0f; }
+
+    /// Starts a window of `T` rows at `pos`: which rows carry a draft the confidence head trusts.
+    void begin(bool decode, const int32_t* tokens, int T, int64_t pos, const DsparkDraft& d) {
+        live = decode && any();
+        std::fill(std::begin(row_skip), std::end(row_skip), false);
+        if (!live || conf <= 0.0f || d.pos != pos || d.anchor != tokens[0]) return;
+        for (int t = 1; t < T && t - 1 < d.n && d.token[t - 1] == tokens[t]; ++t) row_skip[t] = d.conf[t - 1] >= conf;
+    }
+
+    /// Drops picks of layer il's window from `ids` [T * K] (-1) before anything is fetched, computed or summed for them.
+    void apply(int il, int T, int K, int n_expert, int32_t* ids, const std::vector<uint8_t>& is_cpu) {
+        if (!live) return;
+        const int n = T * K;
+        const auto miss = [&](int32_t e) { return e >= 0 && e < n_expert && is_cpu[(size_t) e] != 0; };
+        if (tail > 0) {
+            int32_t was[kWindowRowPtrs];
+            uint8_t low[kWindowRowPtrs];
+            for (int i = 0; i < n; ++i) was[i] = ids[i], low[i] = kernels::route_weight_rank(h_w, i, K) >= tail;
+            for (int i = 0; i < n; ++i) {
+                const bool m = miss(was[i]), drop = kernels::route_tail_drop(was, low, n, i, m);
+                ++counts[0], counts[1] += m, counts[2] += drop;
+                if (drop) ids[i] = -1;
+            }
+        }
+        if (conf > 0.0f) {
+            int32_t* was = picks.data() + (size_t) il * (size_t) kWindowRowPtrs;
+            std::copy(ids, ids + n, was);
+            for (int i = 0; i < n; ++i) {
+                if (!miss(was[i]) || std::find(was, was + i, was[i]) != was + i) continue;   // each missed expert once
+                bool drop = true;
+                for (int j = i; drop && j < n; ++j) drop = was[j] != was[i] || (row_skip[j / K] && j % K >= conf_rank);
+                ++conf_checked, conf_dropped += drop;
+                for (int j = i; drop && j < n; ++j) if (was[j] == was[i]) ids[j] = -1;
+            }
+        }
+    }
+    /// The picks the promotion policy counts: an expert the confidence skip dropped is still wanted, as on one card.
+    const int32_t* counted(int il, const int32_t* saved) const {
+        return live && conf > 0.0f ? picks.data() + (size_t) il * (size_t) kWindowRowPtrs : saved;
+    }
+
+    void report() const {
+        for (const std::string& line : core::route_report(counts, tail, prior))
+            log::info("basalt deepseek41", "TIER final: %s", line.c_str());
+        if (conf > 0.0f && conf_checked > 0)
+            log::info("basalt deepseek41", "conf skip experiment: thresh=%.2f rank>=%d dropped %llu / %llu missed experts (%.1f%%)",
+                      (double) conf, conf_rank, conf_dropped, conf_checked, 100.0 * (double) conf_dropped / (double) conf_checked);
+    }
+};
+
+}  // namespace basalt::models::deepseek41
