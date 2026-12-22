@@ -1,13 +1,63 @@
 // src/models/deepseek41/dspark.cpp - the DsparkDrafter members (injection, staging, drafting) and the kept-experts helper.
 #include "models/deepseek41/dspark_internal.hpp"
 
+#include <mutex>
+#include <unordered_map>
+
 namespace basalt::models::deepseek41 {
 
+namespace dspark_tp_detail {
+namespace {
+struct Entry {
+    bool striped = false;
+    DsparkTpHeadFn fn;
+};
+std::mutex g_mu;
+std::unordered_map<const void*, Entry> g_entries;
+}  // namespace
 
+void set_striped(const void* impl, bool striped) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_entries[impl].striped = striped;
+}
+
+bool is_striped(const void* impl) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_entries.find(impl);
+    return it != g_entries.end() && it->second.striped;
+}
+
+bool has_hook(const void* impl) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto it = g_entries.find(impl);
+    return it != g_entries.end() && static_cast<bool>(it->second.fn);
+}
+
+bool call_hook(const void* impl, const void* x_q8_1, int n_cols, float* logits_out, void* stream, std::string& err) {
+    DsparkTpHeadFn fn;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        const auto it = g_entries.find(impl);
+        if (it == g_entries.end() || !it->second.fn) {
+            err = "dspark: striped TP=2 head has no callback attached (call set_tp_head_hook or set "
+                  "BASALT_TP2_DSPARK_FULL=1)";
+            return false;
+        }
+        fn = it->second.fn;
+    }
+    return fn(x_q8_1, n_cols, logits_out, stream, err);
+}
+
+void erase(const void* impl) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_entries.erase(impl);
+}
+}  // namespace dspark_tp_detail
 
 DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 
 DsparkDrafter::~DsparkDrafter() {
+    dspark_tp_detail::erase(p_.get());
     const Impl& d = *p_;
     if (d.blocks == 0) return;
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
@@ -55,6 +105,7 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
+    if (d.main.tp2() && dspark_tp_detail::is_striped(&d)) return;
     core::OnDevice g(d.device);
     const size_t wsb = d.head.type == 30 ? kernels::bf16_vhead_scratch_bytes() : kernels::q6k_vhead_scratch_bytes();
     if (d.head_on_main) {
@@ -100,6 +151,13 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     }
     basalt::log::info("basalt deepseek41", "dspark %s proxy: %.0f MiB on GPU %d", bf16 ? "bf16_vhead" : "q6k_vhead",
                       (double) pb / (1024.0 * 1024.0), d.device);
+}
+
+bool DsparkDrafter::tp_striped_head() const { return dspark_tp_detail::is_striped(p_.get()); }
+
+void DsparkDrafter::set_tp_head_hook(DsparkTpHeadFn fn) {
+    std::lock_guard<std::mutex> lk(dspark_tp_detail::g_mu);
+    dspark_tp_detail::g_entries[p_.get()].fn = std::move(fn);
 }
 
 int DsparkDrafter::feature_slot(int il) const {
@@ -245,6 +303,12 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         err = "dspark draft: window out of range";
         return false;
     }
+    const bool tp_striped = dspark_tp_detail::is_striped(&d);
+    if (tp_striped && !dspark_tp_detail::has_hook(&d)) {
+        err = "dspark draft: striped TP=2 head has no callback attached (call set_tp_head_hook or set "
+              "BASALT_TP2_DSPARK_FULL=1)";
+        return false;
+    }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     n_out = std::clamp(n_out, 1, kT);
     // An abandoned block may still be reading the mapped host staging on d.st.
@@ -286,8 +350,12 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
-        cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
-        if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
+        if (tp_striped) {
+            d.run_head(n_out, stochastic);
+        } else {
+            cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
+            if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
+        }
         cudaEventRecord(d.ev1, d.st);
         d.block_live = true;
         d.block_drawn = stochastic;
@@ -339,6 +407,12 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
     if (count <= 0) return true;
     core::OnDevice g(p_->device);
     Impl& d = *p_;
+    const bool tp_striped = dspark_tp_detail::is_striped(&d);
+    if (tp_striped && !dspark_tp_detail::has_hook(&d)) {
+        err = "dspark draft_batch: striped TP=2 head has no callback attached (call set_tp_head_hook or set "
+              "BASALT_TP2_DSPARK_FULL=1)";
+        return false;
+    }
     if (d.block_live) {
         const cudaError_t se = cudaStreamSynchronize(d.st);
         d.block_live = false;
@@ -413,8 +487,12 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.run_mqa_batch(S, 2, items + base);
             if (!d.launch(d.g_body_b[S][3], [&] { d.run_body_batch_seg(S, 3); }, err)) return false;
             cudaEventRecord(d.ev_body, d.st);
-            cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
-            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
+            if (tp_striped) {
+                d.run_head_batch(S, max_n, any_stochastic);
+            } else {
+                cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
+                if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
+            }
             cudaEventRecord(d.ev1, d.st);
             const cudaError_t se = cudaStreamSynchronize(d.st);
             if (se != cudaSuccess) {

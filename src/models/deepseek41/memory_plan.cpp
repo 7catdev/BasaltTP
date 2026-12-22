@@ -17,10 +17,6 @@
 
 namespace basalt::models::deepseek41 {
 
-/// The device bytes of the verify-head proxy a tensor-mode drafter keeps beside its own whole output matrix (model_tp2.cpp):
-/// 0 without such a matrix, for a type or shape with no proxy, and for a BF16 head under BASALT_BF16_VHEAD=0.
-uint64_t tp_dspark_vhead_bytes(const Pack& pack, const DsTpShardInfo& info);
-
 // Both cards hold every layer: the same caches, a part each of the dense tensors (tp_shard_of), and slots for different
 // experts; the RAM holds every expert.
 void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::MemoryPlan& p) {
@@ -67,6 +63,7 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t reserve = (uint64_t) m.tiers_.vram_reserve_mib << 20;
+    const uint64_t shard_vh = tp_vhead_shard_bytes(m.pack_, m.tp_shard_);
     int64_t avail[kTpRanks] = {0, 0};
     uint64_t free_after = 0;
     for (int r = 0; r < kTpRanks; ++r) {
@@ -81,7 +78,7 @@ void DsModel::plan_tensor(const model::MemoryAsk& ask, DsModel& m, model::Memory
         c.kv = kv.plan.conv(1) + indexer;
         c.kv_full = kv.plan.conv(want) + indexer;
         c.kv_per_token = (ctxp::context_bytes(want + 1024, ratios, m.cache_format_) - ctxp::context_bytes(want, ratios, m.cache_format_)) / 1024;
-        c.workspace = m.session_bytes();
+        c.workspace = m.session_bytes() + shard_vh;
         if (drafter > 0 && room.device == drafter_dev) {
             c.weights += drafter;
             c.workspace += kDrafterScratch + drafter_vhead;

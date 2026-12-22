@@ -25,7 +25,7 @@ constexpr int kTpDefaultShexpLocalFf = kTpDefaultShexpFf / 2; // 1152
 // dec needs >= 65536 floats so tp_sync_alloc creates rank-0 head top-k buffers.
 constexpr int kTpDecMaxElems = 131072;
 constexpr int kTpLatMaxElems = 32768;
-constexpr int kTpDsparkMaxElems = 16384;
+constexpr int kTpDsparkMaxElems = 32768;
 constexpr uint64_t kTpLinkReserveBytes = 4ull << 20;
 
 /// Quantization block alignment required to split a matrix along its K (input) or N (output) dimension into two halves.
@@ -72,7 +72,7 @@ struct DsTpShardInfo {
     bool split_attn = true;          // q_b (32/32), MQA (32/32), wo_a (4/4), wo_b (4096/4096)
     bool split_shexp = false;        // true when all layers pass ds41_shexp_can_split
     bool striped_head = false;       // true when tp_head_striped(n_vocab) && output.weight shardable
-    bool dspark_full_head = false;   // v1: keep full output.weight copy on drafter card when striped_head
+    bool dspark_full_head = false;   // keep full output.weight copy on drafter card (BASALT_TP2_DSPARK_FULL=1 or fallback)
     int local_heads = kTpHeads;
     int local_groups = kTpGroups;
     int local_shexp_ff = kTpDefaultShexpFf;
