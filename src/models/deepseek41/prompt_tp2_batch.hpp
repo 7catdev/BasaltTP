@@ -193,7 +193,7 @@ inline bool check_pack_supported(const DsModel& m, int local_shexp_ff, std::stri
 struct FastRank {
     std::vector<void*> dev_allocs, host_allocs;
     std::unique_ptr<AttnBatch> attn;
-    basalt::prefill::mmq::Context mmq_ctx;
+    std::unique_ptr<basalt::prefill::mmq::Context> mmq_ctx;   // made in init: its block plan lives on the card current then
     cublasHandle_t blas = nullptr;
     cudaStream_t copy_st = nullptr, dq_st = nullptr, ids_st = nullptr;
     cudaEvent_t blob_copied[2] = {}, blob_done[2] = {}, dq_done[2] = {}, dq_free[2] = {};
@@ -230,6 +230,7 @@ struct FastRank {
     void destroy(cudaStream_t main_st) noexcept {
         for (cudaStream_t s : {main_st, copy_st, dq_st, ids_st}) if (s) (void) cudaStreamSynchronize(s);
         attn.reset();
+        mmq_ctx.reset();
         auto del_ev = [](cudaEvent_t& e) { if (e) { (void) cudaEventDestroy(e); e = nullptr; } };
         for (int i = 0; i < 2; ++i) {
             del_ev(blob_copied[i]); del_ev(blob_done[i]); del_ev(dq_done[i]); del_ev(dq_free[i]);
@@ -253,6 +254,7 @@ struct FastRank {
         Tp2AttnBatchCfg atp{rank, local_heads, local_groups, p.attn_sub, p.idx_budget};
         attn = make_attn_batch(m, ac, p.chunk_s, ctx_len, err, atp);
         if (!attn) return false;
+        mmq_ctx = std::make_unique<basalt::prefill::mmq::Context>();
         const size_t fused_scr_b = kernels::exl3_expert_scratch_bytes(kFastFusedRows, g.n_embd, g.n_ff_exp);
         bool ok = dev(x, S * kHcMult * n) && dev(kv_dev, S * 5 * n) && dev(cur, S * n) && dev(normed, S * n) &&
                   dev(coef_a, S * kHcCoef) && dev(coef_f[0], S * kHcCoef) && dev(coef_f[1], S * kHcCoef) &&
@@ -370,7 +372,7 @@ inline bool run_engram_batch(DsModel& m, int r, int il, int S, const FastPlan& p
                 const int32_t b[2] = {0, nt};
                 put_words(b, rb.d_sbnd, 2, st);
                 mmq::quantize(rb.ex_rows, nullptr, rb.x_f16_chunk, kvw->type, in, in, nt, st);
-                dense_mmq(rb.mmq_ctx, *kvw, 5 * n, in, rb.x_f16_chunk, nt, rb.d_sbnd, rb.d_ident, ekv_tile, st);
+                dense_mmq(*rb.mmq_ctx, *kvw, 5 * n, in, rb.x_f16_chunk, nt, rb.d_sbnd, rb.d_ident, ekv_tile, st);
             } else {
                 for (int u0 = 0; u0 < nt; u0 += 8)
                     dense_f32(*kvw, rb.ex_rows + (size_t) u0 * (size_t) in, rb.x_f16_chunk,
@@ -397,11 +399,11 @@ inline bool run_shared_batch(const DsModel& m, int r, int il, int S, int local_s
         const int32_t b[2] = {0, nc};
         put_words(b, rb.d_sbnd, 2, st);
         mmq::quantize(rb.normed + (size_t) t0 * (size_t) n, nullptr, rb.x_f16_chunk, gt->type, n, n, nc, st);
-        dense_mmq(rb.mmq_ctx, *gt, nf, n, rb.x_f16_chunk, nc, rb.d_sbnd, rb.d_ident, sg, st);
+        dense_mmq(*rb.mmq_ctx, *gt, nf, n, rb.x_f16_chunk, nc, rb.d_sbnd, rb.d_ident, sg, st);
         if (up->type != gt->type) mmq::quantize(rb.normed + (size_t) t0 * (size_t) n, nullptr, rb.x_f16_chunk, up->type, n, n, nc, st);
-        dense_mmq(rb.mmq_ctx, *up, nf, n, rb.x_f16_chunk, nc, rb.d_sbnd, rb.d_ident, su, st);
+        dense_mmq(*rb.mmq_ctx, *up, nf, n, rb.x_f16_chunk, nc, rb.d_sbnd, rb.d_ident, su, st);
         mmq::swiglu_clamped_quantize(sg, su, rb.h_f16_chunk, dn->type, nc, nf, m.geo().clamp_shexp[(size_t) il], st);
-        dense_mmq(rb.mmq_ctx, *dn, n, nf, rb.h_f16_chunk, nc, rb.d_sbnd, rb.d_ident, rb.sh_out + (size_t) t0 * (size_t) n, st);
+        dense_mmq(*rb.mmq_ctx, *dn, n, nf, rb.h_f16_chunk, nc, rb.d_sbnd, rb.d_ident, rb.sh_out + (size_t) t0 * (size_t) n, st);
     }
     return true;
 }
@@ -655,7 +657,7 @@ inline void recover_pair(DsModel& m, std::string& err) noexcept {
 inline bool run_fast_tp2(DsModel& m, const Tp2RankCtx ctx[2],
                          const std::function<void(int, const float*, int, void*)>& layer_tap,
                          int drafter_rank, int local_heads, int local_groups, bool split_shexp,
-                         int local_shexp_ff, int ctx_len, bool has_engram, bool engram_at0,
+                         int local_shexp_ff, int ctx_len, bool has_engram,
                          const int32_t* tokens, int n, int64_t pos0, std::vector<int32_t>& hist,
                          const model::PrefillCallbacks& callbacks, bool& fell_back, std::string& err) {
     fell_back = false;
@@ -800,7 +802,8 @@ inline bool run_fast_tp2(DsModel& m, const Tp2RankCtx ctx[2],
                 hc_mixes_prompt(rr.x, ha_fn, ha_sc, ha_bs, S, hca, rr.hc_ws, rr.coef_a, st);
                 if (pre_prev) hc_pre_rms_norm(rr.x, pre_prev, kHcCoef, anorm, S, (int) n_embd, g.rms_eps, rr.cur, rr.normed, st);
                 else {
-                    if (engram_at0 && cudaMemcpy2DAsync(rr.cur, n_embd * 4, rr.x, kHcMult * n_embd * 4, n_embd * 4, (size_t) S, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                    // cur holds only the last embedding tiles (each one lands at row 0): take every row from stream 0 of x
+                    if (cudaMemcpy2DAsync(rr.cur, n_embd * 4, rr.x, kHcMult * n_embd * 4, n_embd * 4, (size_t) S, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
                         return fail(cuda_err("layer 0 stream-0 copy", cudaGetLastError()));
                     rms_norm(rr.cur, anorm, S, (int) n_embd, g.rms_eps, rr.normed, st);
                 }
