@@ -389,7 +389,8 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : (NWARP == 6 ? 5 : 4)))
+exl3_pair_rows_v8_kernel(PairV8Args a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
@@ -448,8 +449,8 @@ struct PairV8DevArgs {
 };
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
-    PairV8DevArgs a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 5 : (NWARP == 6 ? 4 : 3)))
+exl3_pair_rows_v8_dev_kernel(PairV8DevArgs a) {
     __shared__ float part[NWARP][8][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
@@ -491,17 +492,16 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const size_t moff = a.is_down ? (size_t) d.down_off : (size_t) m * (size_t) d.up_off;
         const size_t bwords = (size_t) (band >> 1) * (size_t) kt_n * (size_t) n + (size_t) (band & 1) * (size_t) (n >> 1);
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff) + bwords;
-        const bool more_groups = g + (int) gridDim.y < ng;
         if (n <= 42) {
             for (int e = e0; e < e1; e += 8)
                 band_entries_pair_dyn<1, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
-                                                e + 8 < e1 || more_groups);
+                                                e + 8 < e1 || g + (int) gridDim.y < ng);
         } else {
             for (int e = e0; e < e1; e += 8)
                 band_entries_pair_dyn<2, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
                                                 a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
-                                                e + 8 < e1 || more_groups);
+                                                e + 8 < e1 || g + (int) gridDim.y < ng);
         }
     }
 }
