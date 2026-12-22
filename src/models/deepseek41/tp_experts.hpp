@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -86,12 +87,60 @@ public:
     };
     void snapshot_layer(int rank, int layer, LayerLookup& out) const;
 
+    /// One CPU-owned miss scheduled for lossless PCIe DMA into a card's scratch bank.
+    struct FetchItem {
+        int32_t idx = 0;       // layer * n_expert + expert
+        int32_t expert = 0;
+        uint8_t* dst = nullptr;
+        uint64_t bytes = 0;    // raw blob bytes copied from pinned host RAM
+        uint64_t aligned = 0;  // 256-aligned bytes reserved inside scratch bank
+    };
+
+    /// Reusable per-layer fetch plan across both ranks (zero heap allocs after warmup).
+    struct FetchPlan {
+        int layer = 0;
+        int bank_slot = 0;
+        std::vector<FetchItem> items[2];
+        std::vector<uint8_t> fetched_on[2];   // length n_expert
+        void clear(int n_expert) {
+            items[0].clear();
+            items[1].clear();
+            for (int r = 0; r < 2; ++r) {
+                if ((int) fetched_on[r].size() != n_expert) fetched_on[r].assign((size_t) n_expert, 0);
+                else std::fill(fetched_on[r].begin(), fetched_on[r].end(), (uint8_t) 0);
+            }
+        }
+        int count(int r) const { return (int) items[r].size(); }
+        bool any() const { return !items[0].empty() || !items[1].empty(); }
+        bool on_rank(int r, int e) const {
+            return r >= 0 && r < 2 && e >= 0 && (size_t) e < fetched_on[r].size() && fetched_on[r][(size_t) e] != 0;
+        }
+        bool fetched_any(int e) const { return on_rank(0, e) || on_rank(1, e); }
+    };
+
     /// Record routed expert picks for LRU promotion (no-op when diag_tier_frozen).
     void record_picks(int layer, const int32_t* ids, int n_ids);
 
-    /// Run dynamic LRU promotions across both cards (called only when both ranks' streams are settled or behind events).
+    /// Clear look counts, stamps, and queued promotion candidates when a new conversation starts (pos == 0).
+    void reset_usage();
+
+    /// Poll completed async promotions and issue new non-blocking promotions (never waits on main stream).
     /// Returns number of promotions issued.
     int promote_pending(cudaStream_t st0, cudaStream_t st1, core::TpWorker& worker);
+
+    /// Dual-card lossless PCIe DMA-on-miss controls (disabled when BASALT_TP2_BUS=0 or diag_tier_frozen).
+    bool bus_enabled() const;
+    int plan_fetch(int layer, const int32_t* ids, int T, FetchPlan& out);
+    bool issue_fetch(int rank, const FetchPlan& fp, int bank_slot, std::string& err);
+    bool await_fetch(int rank, int bank_slot, cudaStream_t st, std::string& err);
+    bool release_fetch(int rank, int bank_slot, cudaStream_t st, std::string& err);
+    int query_fetch_busy(int rank, int bank_slot) const;   // 1 busy, 0 ready, -1 unavailable/error
+    void update_bus_share(bool bus_busy);
+    void sync_async_ops(core::TpWorker& worker);
+
+    /// Unique-expert decode telemetry and `TIER final:` summary (matches split & dstread.py).
+    void note_layer_stats(int64_t hits, int64_t bus, int64_t cpu);
+    void log_tier_final() const;
 
     /// Segmented lend / reclaim for prefill or elastic KV growth (mirrors Mistral-5 TpExpertStore semantics).
     bool lend(int rank, uint64_t bytes, cudaStream_t stream, core::TpWorker& worker, std::string& err);

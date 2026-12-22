@@ -1,23 +1,22 @@
 // src/models/deepseek41/tp_experts.cpp - the TP=2 routed-expert store of DeepSeek-V4.1: the RAM tier that holds every
-// expert, a byte arena on each card with the hot ones, the one owner table over both, and the CPU path of the misses.
+// expert, a byte arena on each card with the hot ones, the one owner table over both, async promotions, dual-card PCIe
+// DMA-on-miss, and the CPU path of remaining misses.
 //
 // An expert is on at most one card. Its RAM copy stays for the store's life, so taking it off a card is a table change
 // and never a copy. CUDA calls for the second card run on the TpWorker's thread, the first card's on the caller's.
 #include "models/deepseek41/tp_experts.hpp"
 
-#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/tp_config.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/deepseek41/tp_experts_bus.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -26,249 +25,6 @@
 
 namespace basalt::models::deepseek41 {
 namespace cpu = kernels::cpu;
-
-namespace ds_tp_detail {
-
-constexpr const char* kTag = "basalt deepseek41";
-constexpr uint64_t kSegBytes = 128ull << 20;   // what a card's arena lends and takes back at a time
-constexpr uint64_t kReadPast = core::ExpertCache::kReadPast;   // mapped bytes the kernels may read after a blob
-constexpr uint64_t kNone = std::numeric_limits<uint64_t>::max();
-// The admission policy of the one-card tier (model.cpp).
-constexpr int kClaimsPerRow = 128;
-constexpr int kPromoteCap = 1024;
-constexpr int kVictimHalfLife = 256;
-constexpr int kAdmitMargin = 2;
-
-constexpr uint64_t align256(uint64_t n) { return (n + 255) / 256 * 256; }
-
-/// The card the expert at hotness rank `rr` of layer `l` prefers: 0 1 1 0 along the ranks, the other way round in odd
-/// layers, so neither card gets every layer's hottest expert nor a layer's hotter half.
-constexpr int snake(int l, int rr) { return (((rr + 1) >> 1) ^ l) & 1; }
-
-/// The free spans of [0, mapped), sorted by offset, neighbours merged.
-class SpanAlloc {
-public:
-    struct Span { uint64_t off = 0, len = 0; };
-
-    void reset(uint64_t mapped) {
-        free_.clear();
-        if (mapped) free_.push_back({0, mapped});
-    }
-    /// The tightest free span that holds `len` bytes below `limit`, the lowest one on a tie; kNone when there is none.
-    uint64_t alloc(uint64_t len, uint64_t limit) {
-        size_t best = free_.size();
-        uint64_t best_room = kNone;
-        for (size_t i = 0; len > 0 && i < free_.size() && free_[i].off < limit; ++i) {
-            const uint64_t room = std::min(free_[i].len, limit - free_[i].off);
-            if (room >= len && room < best_room) best = i, best_room = room;
-        }
-        if (best == free_.size()) return kNone;
-        const uint64_t off = free_[best].off;
-        free_[best].off += len;
-        free_[best].len -= len;
-        if (free_[best].len == 0) free_.erase(free_.begin() + (ptrdiff_t) best);
-        return off;
-    }
-    /// Claims exactly [off, off + len) when all of it is free and below `limit`.
-    bool take(uint64_t off, uint64_t len, uint64_t limit) {
-        if (len == 0 || off >= limit || len > limit - off) return false;
-        for (size_t i = 0; i < free_.size() && free_[i].off <= off; ++i) {
-            const Span s = free_[i];
-            if (off + len > s.off + s.len) continue;
-            free_.erase(free_.begin() + (ptrdiff_t) i);
-            if (s.off + s.len > off + len) free_.insert(free_.begin() + (ptrdiff_t) i, {off + len, s.off + s.len - off - len});
-            if (off > s.off) free_.insert(free_.begin() + (ptrdiff_t) i, {s.off, off - s.off});
-            return true;
-        }
-        return false;
-    }
-    void free(uint64_t off, uint64_t len) {
-        if (len == 0) return;
-        auto it = std::lower_bound(free_.begin(), free_.end(), off, [](const Span& s, uint64_t o) { return s.off < o; });
-        if (it != free_.end() && off + len == it->off) {
-            len += it->len;
-            it = free_.erase(it);
-        }
-        if (it != free_.begin() && (it - 1)->off + (it - 1)->len == off) (it - 1)->len += len;
-        else free_.insert(it, {off, len});
-    }
-    /// The bytes one allocation below `limit` could take once [off, off + len) is freed. The free bytes past the limit do
-    /// not count: a victim picked for them would leave its card and the expert it gave way to would still not fit.
-    uint64_t merged_span(uint64_t off, uint64_t len, uint64_t limit) const {
-        uint64_t lo = off, hi = off + len;
-        for (const Span& s : free_) {
-            if (s.off + s.len == lo) lo = s.off;
-            else if (s.off == hi) hi = s.off + s.len;
-        }
-        hi = std::min(hi, limit);
-        return hi > lo ? hi - lo : 0;
-    }
-    /// Drops the free bytes at and past `mapped`.
-    void trim(uint64_t mapped) {
-        while (!free_.empty() && free_.back().off >= mapped) free_.pop_back();
-        if (!free_.empty()) free_.back().len = std::min(free_.back().len, mapped - free_.back().off);
-    }
-    uint64_t free_bytes() const {
-        uint64_t n = 0;
-        for (const Span& s : free_) n += s.len;
-        return n;
-    }
-    const std::vector<Span>& spans() const { return free_; }
-
-private:
-    std::vector<Span> free_;
-};
-
-/// The last byte an expert may end at in an arena with `mapped` bytes behind it.
-constexpr uint64_t arena_limit(uint64_t mapped) { return mapped > kReadPast ? mapped - kReadPast : 0; }
-
-/// One card's arena: a reserved address range backed by equal segments, the tail ones given back and taken again. Every
-/// call that maps or unmaps runs with the card current.
-class Arena {
-public:
-    SpanAlloc spans;
-
-    bool open(uint64_t bytes, uint64_t seg, std::string& err) {
-        seg_ = seg;
-        base_ = core::vmm::reserve(bytes);
-        if (!base_) return err = "cannot reserve the address range of the expert arena", false;
-        full_ = bytes;
-        segs_.assign((size_t) (bytes / seg), 0);
-        bool oom = false;
-        if (!map_to(bytes, oom, err)) return false;
-        if (mapped_ == full_) return true;
-        err = "out of memory after " + std::to_string(mapped_ >> 20) + " of " + std::to_string(full_ >> 20) + " MiB of experts";
-        return false;
-    }
-    void close() {
-        if (!base_) return;
-        (void) cudaDeviceSynchronize();
-        for (size_t i = 0; i < segs_.size(); ++i)
-            if (segs_[i]) core::vmm::unmap(base_ + i * seg_, seg_, segs_[i]);
-        core::vmm::release_range(base_, full_);
-        base_ = nullptr;
-        full_ = mapped_ = 0;
-        segs_.clear();
-        spans.reset(0);
-    }
-    /// Backs segments up to `want` bytes. A card out of memory ends it early (`oom`, still true); another refusal is false.
-    bool map_to(uint64_t want, bool& oom, std::string& err) {
-        const uint64_t from = mapped_;
-        bool ok = true;
-        while (mapped_ + seg_ <= std::min(want, full_)) {
-            const size_t i = (size_t) (mapped_ / seg_);
-            segs_[i] = core::vmm::map(base_ + mapped_, seg_, &oom);
-            if (segs_[i] == 0) {
-                ok = oom;
-                if (!ok) err = "the driver refused an expert-arena segment";
-                break;
-            }
-            mapped_ += seg_;
-        }
-        spans.free(from, mapped_ - from);
-        return ok;
-    }
-    /// Gives back the segments from `keep` bytes on, the last one first. What a refusal leaves mapped stays usable.
-    bool unmap_to(uint64_t keep, std::string& err) {
-        if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
-            (void) cudaGetLastError();
-            return err = std::string("the device failed before the lend: ") + cudaGetErrorString(ce), false;
-        }
-        bool ok = true;
-        while (ok && mapped_ > keep) {
-            const size_t i = (size_t) (mapped_ / seg_) - 1;
-            ok = core::vmm::unmap(base_ + i * seg_, seg_, segs_[i]);
-            if (!ok) err = "the driver refused to release an expert-arena segment";
-            else segs_[i] = 0, mapped_ = i * seg_;
-        }
-        spans.trim(mapped_);
-        return ok;
-    }
-    uint8_t* ptr(uint64_t off) const { return base_ + off; }
-    uint64_t seg() const { return seg_; }
-    uint64_t full() const { return full_; }
-    uint64_t mapped() const { return mapped_; }
-    uint64_t limit() const { return arena_limit(mapped_); }
-
-private:
-    uint8_t* base_ = nullptr;
-    uint64_t seg_ = 0, full_ = 0, mapped_ = 0;
-    std::vector<unsigned long long> segs_;
-};
-
-inline bool refuse(std::string& err, const std::string& why) {
-    err = "deepseek41 tensor-mode experts: " + why;
-    return false;
-}
-inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
-    if (e == cudaSuccess) return true;
-    (void) cudaGetLastError();
-    if (err.empty()) err = std::string(what) + ": " + cudaGetErrorString(e);
-    return false;
-}
-inline bool exl3_family(int type) { return cpu::exl3_supported(type) || cpu::stq_pair_supported(type); }
-
-struct Place { int32_t idx = 0; int rank = 0; uint64_t off = 0; };   // idx: layer * n_expert + expert
-
-/// What the seeding reads: the pack's sizes, the hotness order and each card's bounds.
-struct SeedInput {
-    int n_layers = 0, n_expert = 0;
-    const std::vector<uint64_t>* len = nullptr;    ///< [idx] the bytes an expert takes in an arena
-    const std::vector<int32_t>* rank = nullptr;    ///< [layer * n_expert + rank] -> expert; empty: by index
-    uint64_t arena[2] = {0, 0};                    ///< the arenas' bytes
-    std::vector<int64_t> counts[2];                ///< [layer] the most experts of a layer on a card
-    bool by_bytes = true;                          ///< share an arena's bytes over the layers first
-};
-struct SeedPlan {
-    std::vector<Place> places;
-    std::vector<uint64_t> budget[2];   ///< [layer] the bytes promotions keep the layer within
-    int64_t n[2] = {0, 0};
-    uint64_t high[2] = {0, 0};         ///< the end of the last expert
-};
-
-/// Places the hottest experts, one hotness rank of every layer before the next rank, on the card snake() names or else on
-/// the other. By bytes, a layer first stays within its share of each arena (in proportion to the layer's size, so every
-/// layer has the same part of its experts on the cards), and a second pass fills what the shares left over.
-inline SeedPlan plan_seed(const SeedInput& in) {
-    SeedPlan p;
-    const size_t NL = (size_t) in.n_layers, NE = (size_t) in.n_expert;
-    std::vector<uint64_t> layer(NL, 0), used[2];
-    uint64_t total = 0;
-    for (size_t i = 0; i < NL * NE; ++i) layer[i / NE] += (*in.len)[i], total += (*in.len)[i];
-    SpanAlloc sp[2];
-    std::vector<int64_t> cnt[2];
-    for (int r = 0; r < 2; ++r) {
-        sp[r].reset(in.arena[r]);
-        cnt[r].assign(NL, 0), used[r].assign(NL, 0), p.budget[r].assign(NL, kNone);
-        for (size_t l = 0; in.by_bytes && l < NL; ++l)
-            p.budget[r][l] = std::min(layer[l], (uint64_t) ((long double) arena_limit(in.arena[r]) * layer[l] / total));
-    }
-    std::vector<uint8_t> placed(NL * NE, 0);
-    for (int pass = 0; pass < (in.by_bytes ? 2 : 1); ++pass)
-        for (size_t rr = 0; rr < NE; ++rr)
-            for (size_t l = 0; l < NL; ++l) {
-                const size_t idx = l * NE + (in.rank->empty() ? rr : (size_t) (*in.rank)[l * NE + rr]);
-                const uint64_t len = (*in.len)[idx];
-                const int first = snake((int) l, (int) rr);
-                for (int k = 0; k < 2 && !placed[idx]; ++k) {
-                    const int r = k == 0 ? first : 1 - first;
-                    if (cnt[r][l] >= in.counts[r][l]) continue;
-                    if (in.by_bytes && pass == 0 && used[r][l] + len > p.budget[r][l]) continue;
-                    const uint64_t off = sp[r].alloc(len, arena_limit(in.arena[r]));
-                    if (off == kNone) continue;
-                    placed[idx] = 1;
-                    ++cnt[r][l], ++p.n[r];
-                    used[r][l] += len;
-                    p.high[r] = std::max(p.high[r], off + len);
-                    p.places.push_back({(int32_t) idx, r, off});
-                }
-            }
-    for (int r = 0; r < 2; ++r)
-        for (size_t l = 0; l < NL; ++l) p.budget[r][l] = std::max(p.budget[r][l], used[r][l]);
-    return p;
-}
-
-}  // namespace ds_tp_detail
 
 using namespace ds_tp_detail;
 
@@ -287,7 +43,7 @@ struct DsTpExpertStore::Impl {
     Arena arena[2];
     SeedPlan plan;                         // its places are spent by attach, its budgets stay
     std::vector<int64_t> cap[2];           // [l] the most experts of the layer on the card
-    std::vector<int64_t> count[2];         // [l] how many are there
+    std::vector<int64_t> count[2];         // [l] how many are published there
     std::vector<uint64_t> used[2];         // [l] and their arena bytes
     std::vector<uint8_t> owner_;           // [idx] DsExpertOwner
     std::vector<uint64_t> off_, len_;      // [idx] the offset on the owner's card, the 256-aligned size
@@ -299,11 +55,35 @@ struct DsTpExpertStore::Impl {
     std::vector<uint8_t> queued;           // [idx] already in `cands`
     std::vector<int32_t> cands;
     std::vector<uint64_t> tokens, fresh;   // [l] rows seen, and those since the last promotions
+    std::vector<int32_t> last_rows;        // [l] batch size T of most recent window (bypasses kAdmitMargin for T <= 3)
     uint64_t tick = 0, pass0 = 0;          // stamps after pass0: used since the last promotions
     std::vector<int32_t> uniq;
-    // streams and events, each on its card
+    // async promotion streams, events, and inflight tracking (owner_ stays kDsOwnerCpu until done_ev signals)
     cudaStream_t copy_st[2] = {};
     cudaEvent_t use_ev[2] = {}, done_ev[2] = {};
+    bool copy_busy[2] = {false, false};
+    std::vector<InflightEntry> inflight[2];
+    std::vector<uint8_t> inflight_flag;    // [idx] 1 while an H2D promotion copy is in-flight
+    std::vector<int64_t> inflight_cnt[2];  // [l] reserved expert count in-flight on card r
+    std::vector<uint64_t> inflight_bytes[2];   // [l] reserved arena bytes in-flight on card r
+    // dual-card lossless PCIe DMA-on-miss
+    BusCfg bus_cfg;
+    bool bus_on = false;
+    float bus_cap = 0.0f;
+    float bus_share = 0.0f;
+    double bus_share_sum = 0.0;
+    uint32_t bus_obs = 0;
+    uint32_t bus_probe_tick = 0;
+    cudaStream_t fetch_st[2] = {};
+    uint8_t* bank[2][2] = {};
+    uint64_t bank_bytes[2] = {0, 0};
+    cudaEvent_t fetch_done[2][2] = {};
+    cudaEvent_t bank_free[2][2] = {};
+    bool bank_armed[2][2] = {{false, false}, {false, false}};
+    std::vector<FetchCand> fetch_cands;
+    std::vector<int32_t> fetch_pos;        // [e] index into fetch_cands, else -1
+    // unique-expert telemetry
+    int64_t stat_hits = 0, stat_bus = 0, stat_cpu = 0, stat_promoted = 0;
     // the CPU path
     std::unique_ptr<cpu::ExpertPool> pool;
     std::vector<cpu::NativeFmt> fmt;       // [idx]
@@ -319,9 +99,15 @@ struct DsTpExpertStore::Impl {
     ~Impl() {
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
+            if (fetch_st[r]) cudaStreamSynchronize(fetch_st[r]), cudaStreamDestroy(fetch_st[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
-            for (cudaEvent_t e : {use_ev[r], done_ev[r]})
+            for (cudaEvent_t e : {use_ev[r], done_ev[r], fetch_done[r][0], fetch_done[r][1], bank_free[r][0], bank_free[r][1]})
                 if (e) cudaEventDestroy(e);
+            for (int b = 0; b < 2; ++b)
+                if (bank[r][b]) cudaFree(bank[r][b]), bank[r][b] = nullptr;
+            bank_armed[r][0] = bank_armed[r][1] = false;
+            inflight[r].clear();
+            copy_busy[r] = false;
             arena[r].close();
         }
         pool.reset();
@@ -351,7 +137,7 @@ struct DsTpExpertStore::Impl {
         worker.run_pair([&] { const core::OnDevice on(dev[0]); f(0); }, [&] { f(1); });
     }
 
-    /// Names card `r` the owner of an expert whose span at `off` is claimed and holds (or is about to get) its bytes.
+    /// Names card `r` the owner of an expert whose span at `off` is claimed and holds its bytes.
     void assign(size_t idx, int r, uint64_t off) {
         const size_t l = idx / (size_t) NE;
         owner_[idx] = (uint8_t) r;
@@ -370,28 +156,39 @@ struct DsTpExpertStore::Impl {
     }
     /// Whether layer `l` may hold `len` more bytes on card `r` once `gone` bytes of `n_gone` of its experts left.
     bool within(int r, size_t l, uint64_t len, uint64_t gone = 0, int n_gone = 0) const {
-        return count[r][l] - n_gone < cap[r][l] && used[r][l] - gone + len <= plan.budget[r][l];
+        return count[r][l] + inflight_cnt[r][l] - n_gone < cap[r][l] &&
+               used[r][l] + inflight_bytes[r][l] - gone + len <= plan.budget[r][l];
     }
+
+    /// Publishes or reverts all in-flight promotions on card `r` after `done_ev[r]` or `copy_st[r]` settled.
+    void clear_inflight(int r, bool publish) {
+        for (const InflightEntry& e : inflight[r]) {
+            const size_t idx = (size_t) e.idx, l = idx / (size_t) NE;
+            inflight_flag[idx] = 0;
+            --inflight_cnt[r][l], inflight_bytes[r][l] -= e.len;
+            if (publish) assign(idx, r, e.off), ++stat_promoted;
+            else arena[r].spans.free(e.off, e.len);
+        }
+        inflight[r].clear();
+        copy_busy[r] = false;
+    }
+    void publish_inflight(int r) { clear_inflight(r, true); }
+    void revert_inflight(int r) { clear_inflight(r, false); }
 
     /// Queues the RAM copies of `places` onto card `r`'s copy stream (the card current, on its thread).
     bool queue_copies(int r, const std::vector<Place>& places, std::string& err) {
         std::vector<void*> dst;
         std::vector<const void*> src;
         std::vector<size_t> n;
-        const auto one = [&](void* d, const void* s, size_t bytes) {
-            return cuda_ok(cudaMemcpyAsync(d, s, bytes, cudaMemcpyHostToDevice, copy_st[r]), "expert copy", err);
-        };
         for (const Place& p : places) {
             const size_t idx = (size_t) p.idx;
             if (pinned[idx / (size_t) NE])
                 dst.push_back(arena[r].ptr(p.off)), src.push_back(host(idx)), n.push_back((size_t) blob(idx));
-            else if (!one(arena[r].ptr(p.off), host(idx), (size_t) blob(idx)))
+            else if (!cuda_ok(cudaMemcpyAsync(arena[r].ptr(p.off), host(idx), (size_t) blob(idx),
+                                              cudaMemcpyHostToDevice, copy_st[r]), "expert copy", err))
                 return false;
         }
-        if (core::memcpy_batch_async(dst, src, n, copy_st[r])) return true;
-        for (size_t i = 0; i < dst.size(); ++i)
-            if (!one(dst[i], src[i], n[i])) return false;
-        return true;
+        return queue_raw_copies_impl(copy_st[r], dst, src, n, err);
     }
     /// queue_copies and the wait for them: every byte is on the card when it returns true. The stream is idle either way.
     bool fill(int r, const std::vector<Place>& places, std::string& err) {
@@ -437,7 +234,8 @@ struct DsTpExpertStore::Impl {
                     return false;
                 if (f.bytes > el.blob_size(e))
                     return refuse(err, "layer " + std::to_string(l) + " expert " + std::to_string(e) + " has " +
-                                           std::to_string(el.blob_size(e)) + " bytes, its types need " + std::to_string(f.bytes));
+                                           std::to_string(el.blob_size(e)) + " bytes, its types need " +
+                                           std::to_string(f.bytes));
                 act_stride = std::max(act_stride, f.act_bytes);
             }
         act_stride = (act_stride + 63) / 64 * 64;
@@ -455,7 +253,8 @@ struct DsTpExpertStore::Impl {
             ram_total += core::ram_padded(span[(size_t) l]);
         }
         std::string why;
-        if (!ds41_tp_ram_fits(ram_total, cfg.resident_budget, platform::pinnable_memory(), reads.planned_ram_bytes, platform::ram_reserve(), why))
+        if (!ds41_tp_ram_fits(ram_total, cfg.resident_budget, platform::pinnable_memory(), reads.planned_ram_bytes,
+                              platform::ram_reserve(), why))
             return refuse(err, why + " (" + std::to_string(ram_total >> 20) + " MiB of experts)");
         const bool huge = !core::pin_reaches_cma(ram_total);
         const int file = cfg.fd >= 0 ? reads.file_fd(cfg.fd) : reads.file(cfg.experts_range.path);
@@ -476,6 +275,31 @@ struct DsTpExpertStore::Impl {
         return true;
     }
 
+    /// Allocates double-buffered PCIe fetch scratch banks BEFORE open_arenas() queries free VRAM so arenas never OOM.
+    bool open_bus_banks(core::TpWorker& worker, std::string& err) {
+        bus_cfg = parse_bus_env();
+        bus_on = !cfg.diag_tier_frozen && bus_cfg.enabled && bus_cfg.cap > 0.0f && bus_cfg.mib > 0;
+        bus_cap = bus_on ? bus_cfg.cap : 0.0f;
+        bus_share = bus_on ? std::min(core::policy::kBusShareInit, bus_cap) : 0.0f;
+        if (!bus_on) return true;
+        const uint64_t per_bank = (uint64_t) bus_cfg.mib << 20;
+        bool ok[2] = {true, true};
+        std::string e[2];
+        on_both(worker, [&](int r) {
+            for (int b = 0; b < 2 && ok[r]; ++b) {
+                void* p = nullptr;
+                ok[r] = cuda_ok(cudaMalloc(&p, (size_t) per_bank), "bus fetch bank", e[r]);
+                if (ok[r]) bank[r][b] = static_cast<uint8_t*>(p);
+            }
+            if (ok[r]) bank_bytes[r] = per_bank;
+        });
+        for (int r = 0; r < 2; ++r)
+            if (!ok[r]) return refuse(err, "GPU " + std::to_string(dev[r]) + ": " + e[r]);
+        log::info(kTag, "tensor-mode experts: PCIe bus fetch enabled (2 x %d MiB/card, global cap %.0f%%)",
+                  bus_cfg.mib, 100.0 * (double) bus_cap);
+        return true;
+    }
+
     /// Reads each card's room, plans the hot experts into it and maps the arenas.
     bool open_arenas(core::TpWorker& worker, std::string& err) {
         SeedInput in;
@@ -493,7 +317,8 @@ struct DsTpExpertStore::Impl {
                 room[r] = f > need[r] + side ? f - need[r] - side : 0;
                 ok = true;
             });
-            if (!ok) return refuse(err, "GPU " + std::to_string(dev[r]) + " gives no free memory or no virtual memory management");
+            if (!ok)
+                return refuse(err, "GPU " + std::to_string(dev[r]) + " gives no free memory or no virtual memory management");
             in.arena[r] = room[r] / seg[r] * seg[r];
             in.counts[r].assign((size_t) NL, NE);
         }
@@ -506,8 +331,9 @@ struct DsTpExpertStore::Impl {
                 return false;
             for (int r = 0; r < 2; ++r) in.counts[r] = sp.counts[r];
             plan = plan_seed(in);
-            if (const int64_t n = plan.n[0] + plan.n[1]; n < cfg.expert_cache)   // the even split is a little larger
-                return err = core::exact_slots_refusal(cfg.expert_cache, n, "", room[0] + room[1], cfg.vram_reserve_mib), false;
+            if (const int64_t n = plan.n[0] + plan.n[1]; n < cfg.expert_cache)
+                return err = core::exact_slots_refusal(cfg.expert_cache, n, "", room[0] + room[1],
+                                                       cfg.vram_reserve_mib), false;
         } else if (cfg.diag_tier_vram >= 0) {
             in.by_bytes = false;
             const int64_t per = std::min(cfg.diag_tier_vram, NE);
@@ -520,10 +346,12 @@ struct DsTpExpertStore::Impl {
         } else {
             plan = plan_seed(in);
         }
-        const bool grows = in.by_bytes && plan.places.size() < len_.size();   // experts left over: promotions use every byte
+        const bool grows = in.by_bytes && plan.places.size() < len_.size();
         for (int r = 0; r < 2; ++r) {
             cap[r] = in.counts[r];
-            const uint64_t bytes = plan.n[r] == 0 ? 0 : grows ? in.arena[r] : (plan.high[r] + kReadPast + seg[r] - 1) / seg[r] * seg[r];
+            const uint64_t bytes = plan.n[r] == 0 ? 0
+                                 : grows ? in.arena[r]
+                                         : (plan.high[r] + kReadPast + seg[r] - 1) / seg[r] * seg[r];
             if (bytes == 0) continue;
             bool ok = false;
             std::string e;
@@ -537,48 +365,102 @@ struct DsTpExpertStore::Impl {
     }
     uint64_t floor_bytes() const { return (uint64_t) std::max(cfg.vram_reserve_mib, 0) << 20; }
 
-    // ---- promotions -------------------------------------------------------------------------------------------------
+    // ---- async promotions -------------------------------------------------------------------------------------------
+
+    /// Polls done_ev[r] for any card with an in-flight promotion batch; publishes on completion, reverts on error.
+    void poll_ready(core::TpWorker& worker) {
+        if (!copy_busy[0] && !copy_busy[1]) return;
+        cudaError_t q[2] = {cudaSuccess, cudaSuccess};
+        auto check_r = [&](int r) {
+            if (!copy_busy[r]) return;
+            q[r] = cudaEventQuery(done_ev[r]);
+            if (q[r] != cudaSuccess && q[r] != cudaErrorNotReady) {
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize(copy_st[r]);
+            }
+        };
+        if (copy_busy[0] && copy_busy[1]) on_both(worker, check_r);
+        else on_rank(copy_busy[0] ? 0 : 1, worker, [&] { check_r(copy_busy[0] ? 0 : 1); });
+        for (int r = 0; r < 2; ++r) {
+            if (!copy_busy[r]) continue;
+            if (q[r] == cudaSuccess) {
+                publish_inflight(r);
+            } else if (q[r] != cudaErrorNotReady) {
+                revert_inflight(r);
+                log::error(kTag, "tensor-mode experts: GPU %d async promotion event: %s", dev[r], cudaGetErrorString(q[r]));
+            }
+        }
+    }
+
+    bool settle_inflight(int r, core::TpWorker& worker, std::string& err) {
+        if (!copy_busy[r]) return true;
+        bool ok = false;
+        std::string e;
+        on_rank(r, worker, [&] { ok = cuda_ok(cudaStreamSynchronize(copy_st[r]), "the copies before settle", e); });
+        if (ok) publish_inflight(r);
+        else revert_inflight(r), err = e;
+        return ok;
+    }
+
+    bool settle_fetch(int r, core::TpWorker& worker, std::string& err) {
+        if (!fetch_st[r]) return true;
+        bool ok = false;
+        std::string e;
+        on_rank(r, worker, [&] { ok = cuda_ok(cudaStreamSynchronize(fetch_st[r]), "the bus fetches before settle", e); });
+        bank_armed[r][0] = bank_armed[r][1] = false;
+        if (!ok) err = e;
+        return ok;
+    }
 
     /// Claims a span for candidate `idx`: free room on the card its layer has more left on, else the coldest expert of the
-    /// layer on either card that was not used since the last promotions, trails by the margin and leaves room enough.
+    /// layer on either card not used since the last promotions (bypassing kAdmitMargin for T <= 3).
     bool claim(size_t idx, const size_t room[2], Place& out) {
         const size_t l = idx / (size_t) NE;
         const uint64_t len = len_[idx];
-        const auto left = [&](int r) { return plan.budget[r][l] > used[r][l] ? plan.budget[r][l] - used[r][l] : 0; };
+        const auto left = [&](int r) {
+            const uint64_t cur = used[r][l] + inflight_bytes[r][l];
+            return plan.budget[r][l] > cur ? plan.budget[r][l] - cur : 0;
+        };
         const int first = left(0) != left(1) ? left(1) > left(0) : snake((int) l, (int) (idx % (size_t) NE));
         for (const int r : {first, 1 - first}) {
             if (room[r] == 0 || !within(r, l, len)) continue;
             const uint64_t off = arena[r].spans.alloc(len, arena[r].limit());
             if (off != kNone) return out = {(int32_t) idx, r, off}, true;
         }
+        const int margin = (last_rows[l] <= 3) ? 0 : kAdmitMargin;
         size_t victim = kNone;
         for (size_t x = l * (size_t) NE; x < (l + 1) * (size_t) NE; ++x) {
             const int r = owner_[x];
-            if (r == kDsOwnerCpu || room[r] == 0 || stamp[x] > pass0 || (int) looks[idx] < (int) looks[x] + kAdmitMargin) continue;
-            if (victim != kNone && !core::policy::yields_before(looks[x], stamp[x], looks[victim], stamp[victim])) continue;
-            if (!within(r, l, len, len_[x], 1) || arena[r].spans.merged_span(off_[x], len_[x], arena[r].limit()) < len) continue;
+            if (r == kDsOwnerCpu || room[r] == 0 || stamp[x] > pass0 || (int) looks[idx] < (int) looks[x] + margin)
+                continue;
+            if (victim != kNone && !core::policy::yields_before(looks[x], stamp[x], looks[victim], stamp[victim]))
+                continue;
+            if (!within(r, l, len, len_[x], 1) || arena[r].spans.merged_span(off_[x], len_[x], arena[r].limit()) < len)
+                continue;
             victim = x;
         }
         if (victim == kNone) return false;
         const int r = owner_[victim];
-        evict(victim);
+        evict(victim);   // withdrawn immediately; copy_st[r] waits on use_ev[r] before overwriting victim's span
         const uint64_t off = arena[r].spans.alloc(len, arena[r].limit());
         if (off == kNone) return false;
         return out = {(int32_t) idx, r, off}, true;
     }
 
-    /// Card `r`'s promotions behind the work already on `st`, and `st` behind them.
+    /// Card `r`'s promotions behind the work already on `st` — main stream `st` NEVER waits on `done_ev[r]`.
     bool issue(int r, cudaStream_t st, const std::vector<Place>& places, std::string& err) {
         const bool ok = cuda_ok(cudaEventRecord(use_ev[r], st), "use event", err) &&
                         cuda_ok(cudaStreamWaitEvent(copy_st[r], use_ev[r], 0), "copy wait", err) &&
                         queue_copies(r, places, err) &&
-                        cuda_ok(cudaEventRecord(done_ev[r], copy_st[r]), "copy event", err) &&
-                        cuda_ok(cudaStreamWaitEvent(st, done_ev[r], 0), "promotion wait", err);
-        if (!ok) (void) cudaStreamSynchronize(copy_st[r]);   // nothing writes the spans the caller takes back
+                        cuda_ok(cudaEventRecord(done_ev[r], copy_st[r]), "copy event", err);
+        if (ok) (void) cudaStreamQuery(copy_st[r]);
+        else (void) cudaStreamSynchronize(copy_st[r]);   // nothing writes the spans the caller takes back
         return ok;
     }
 
     int promote(cudaStream_t st0, cudaStream_t st1, core::TpWorker& worker) {
+        poll_ready(worker);
+        if (cands.empty() || (copy_busy[0] && copy_busy[1])) return 0;
         std::vector<int32_t> todo;
         todo.swap(cands);
         for (const int32_t c : todo) queued[(size_t) c] = 0;
@@ -588,14 +470,32 @@ struct DsTpExpertStore::Impl {
         std::stable_sort(todo.begin(), todo.end(),
                          [&](int32_t a, int32_t b) { return looks[(size_t) a] > looks[(size_t) b]; });
         std::vector<Place> go[2];
-        for (const int32_t c : todo) {
+        const bool any_busy = copy_busy[0] || copy_busy[1];
+        for (size_t ti = 0; ti < todo.size(); ++ti) {
+            const int32_t c = todo[ti];
             const size_t idx = (size_t) c;
-            if (owner_[idx] != kDsOwnerCpu || !pinned[idx / (size_t) NE]) continue;
-            const size_t room[2] = {most / 2 - go[0].size(), most / 2 - go[1].size()};
-            if (room[0] + room[1] == 0) break;
+            const size_t l = idx / (size_t) NE;
+            if (owner_[idx] != kDsOwnerCpu || inflight_flag[idx] || !pinned[l]) continue;
+            const size_t room[2] = {copy_busy[0] ? 0 : most / 2 - go[0].size(),
+                                    copy_busy[1] ? 0 : most / 2 - go[1].size()};
+            if (room[0] + room[1] == 0) {
+                for (size_t k = ti; k < todo.size(); ++k) {
+                    const int32_t rem = todo[k];
+                    if (owner_[(size_t) rem] == kDsOwnerCpu && !inflight_flag[(size_t) rem] && !queued[(size_t) rem])
+                        queued[(size_t) rem] = 1, cands.push_back(rem);
+                }
+                break;
+            }
             Place p;
-            if (!claim(idx, room, p)) continue;
-            assign(idx, p.rank, p.off);
+            if (!claim(idx, room, p)) {
+                if (any_busy && !queued[idx]) queued[idx] = 1, cands.push_back(c);
+                continue;
+            }
+            const uint64_t len = len_[idx];
+            inflight_flag[idx] = 1;
+            ++inflight_cnt[p.rank][l];
+            inflight_bytes[p.rank][l] += len;
+            inflight[p.rank].push_back({p.idx, p.off, len});
             go[p.rank].push_back(p);
         }
         pass0 = tick;
@@ -606,11 +506,13 @@ struct DsTpExpertStore::Impl {
         on_both(worker, [&](int r) { if (!go[r].empty()) ok[r] = issue(r, st[r], go[r], e[r]); });
         int n = 0;
         for (int r = 0; r < 2; ++r) {
+            if (go[r].empty()) continue;
             if (ok[r]) {
+                copy_busy[r] = true;
                 n += (int) go[r].size();
                 continue;
             }
-            for (const Place& p : go[r]) evict((size_t) p.idx);   // back to RAM, which still has them
+            revert_inflight(r);
             log::error(kTag, "tensor-mode experts: GPU %d promotions: %s", dev[r], e[r].c_str());
         }
         return n;
@@ -628,7 +530,6 @@ struct DsTpExpertStore::Impl {
             if (!acts) return refuse(err, "cannot allocate the CPU activations of " + std::to_string(rows) + " rows");
             act_rows = rows;
         }
-        // One batch for each activation format and kernel family; the experts' own types ride on their jobs.
         while (!miss.empty()) {
             const cpu::NativeFmt& f = fmt[base + (size_t) ids[miss.front()]];
             quant.assign((size_t) rows, 0);
@@ -669,14 +570,15 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
     Impl& p = *impl_;
     if (!p.owner_.empty()) return refuse(err, "the store is already open");
     if (cfg.n_layers <= 0 || cfg.n_expert <= 0 || cfg.top_k <= 0 || cfg.n_embd <= 0 || cfg.n_ff_exp <= 0 ||
-        (int64_t) cfg.n_layers * cfg.n_expert > std::numeric_limits<int32_t>::max() || (int) cfg.layers.size() != cfg.n_layers)
+        (int64_t) cfg.n_layers * cfg.n_expert > std::numeric_limits<int32_t>::max() ||
+        (int) cfg.layers.size() != cfg.n_layers)
         return refuse(err, "the geometry does not fit the store");
     if (cfg.dev0 == cfg.dev1 || !worker.active() || worker.device() != cfg.dev1)
         return refuse(err, "the worker does not hold the second card");
     for (const ExpertLayer& el : cfg.layers) {
         const size_t n = (size_t) cfg.n_expert;
-        if (el.has_per_expert() && (el.expert_bytes.size() != n || el.expert_off.size() != n || el.expert_gu_type.size() != n ||
-                                    el.expert_d_type.size() != n))
+        if (el.has_per_expert() && (el.expert_bytes.size() != n || el.expert_off.size() != n ||
+                                    el.expert_gu_type.size() != n || el.expert_d_type.size() != n))
             return refuse(err, "a layer's per-expert tables do not cover its experts");
         for (int e = 0; e < cfg.n_expert; ++e)
             if (el.blob_size(e) == 0) return refuse(err, "an expert has no bytes");
@@ -687,13 +589,25 @@ bool DsTpExpertStore::open(const DsTpExpertConfig& cfg, core::TpWorker& worker, 
     const size_t n = (size_t) p.NL * (size_t) p.NE;
     p.len_.resize(n);
     for (size_t i = 0; i < n; ++i) p.len_[i] = align256(p.blob(i));
-    if (!p.load_rank(err) || !p.load_formats(err) || !p.open_ram(reads, err) || !p.open_arenas(worker, err)) return false;
+    if (!p.load_rank(err) || !p.load_formats(err) || !p.open_ram(reads, err) ||
+        !p.open_bus_banks(worker, err) || !p.open_arenas(worker, err))
+        return false;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
-    p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
+    p.pool = std::make_unique<cpu::ExpertPool>(
+        cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
     p.job_of.assign((size_t) p.NE, -1);
+    p.fetch_pos.assign((size_t) p.NE, -1);
+    p.fetch_cands.reserve((size_t) std::min(p.NE, 128));
     p.off_.assign(n, 0), p.looks.assign(n, 0), p.stamp.assign(n, 0), p.queued.assign(n, 0);
-    p.tokens.assign((size_t) p.NL, 0), p.fresh.assign((size_t) p.NL, 0), p.pinned.assign((size_t) p.NL, 0);
-    for (int r = 0; r < 2; ++r) p.count[r].assign((size_t) p.NL, 0), p.used[r].assign((size_t) p.NL, 0);
+    p.inflight_flag.assign(n, 0);
+    p.tokens.assign((size_t) p.NL, 0), p.fresh.assign((size_t) p.NL, 0), p.last_rows.assign((size_t) p.NL, 0);
+    p.pinned.assign((size_t) p.NL, 0);
+    for (int r = 0; r < 2; ++r) {
+        p.count[r].assign((size_t) p.NL, 0);
+        p.used[r].assign((size_t) p.NL, 0);
+        p.inflight_cnt[r].assign((size_t) p.NL, 0);
+        p.inflight_bytes[r].assign((size_t) p.NL, 0);
+    }
     p.owner_.assign(n, kDsOwnerCpu);
     return true;
 }
@@ -716,6 +630,12 @@ bool DsTpExpertStore::attach(core::TpWorker& worker, std::string& err) {
         ok[r] = cuda_ok(cudaStreamCreateWithFlags(&p.copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                 cuda_ok(cudaEventCreateWithFlags(&p.use_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                 cuda_ok(cudaEventCreateWithFlags(&p.done_ev[r], cudaEventDisableTiming), "event", e[r]) &&
+                (!p.bus_on ||
+                 (cuda_ok(cudaStreamCreateWithFlags(&p.fetch_st[r], cudaStreamNonBlocking), "fetch stream", e[r]) &&
+                  cuda_ok(cudaEventCreateWithFlags(&p.fetch_done[r][0], cudaEventDisableTiming), "fetch event", e[r]) &&
+                  cuda_ok(cudaEventCreateWithFlags(&p.fetch_done[r][1], cudaEventDisableTiming), "fetch event", e[r]) &&
+                  cuda_ok(cudaEventCreateWithFlags(&p.bank_free[r][0], cudaEventDisableTiming), "bank event", e[r]) &&
+                  cuda_ok(cudaEventCreateWithFlags(&p.bank_free[r][1], cudaEventDisableTiming), "bank event", e[r]))) &&
                 p.fill(r, seed[r], e[r]);
     });
     for (int r = 0; r < 2; ++r)
@@ -742,14 +662,13 @@ bool DsTpExpertStore::host_pinned(int layer, int expert) const {
     return impl_->inside(layer, expert) && impl_->pinned[(size_t) layer] != 0;
 }
 int64_t DsTpExpertStore::resident_count(int rank) const { return impl_->resident[rank & 1]; }
-// The arena has no fixed slots: its count is the experts it was seeded with (or holds now, when promotions of smaller ones
-// made it more), and while part of it is lent the ones it holds.
 int64_t DsTpExpertStore::total_slots(int rank) const {
     const int r = rank & 1;
     return lent_bytes(r) > 0 ? impl_->resident[r] : std::max(impl_->plan.n[r], impl_->resident[r]);
 }
 int64_t DsTpExpertStore::total_bytes(int rank) const { return (int64_t) impl_->arena[rank & 1].mapped(); }
 bool DsTpExpertStore::is_frozen() const { return impl_->cfg.diag_tier_frozen; }
+bool DsTpExpertStore::bus_enabled() const { return impl_->bus_on; }
 
 void DsTpExpertStore::snapshot_layer(int rank, int layer, LayerLookup& out) const {
     const int n = impl_->NE;
@@ -770,11 +689,11 @@ void DsTpExpertStore::record_picks(int layer, const int32_t* ids, int n_ids) {
     const size_t base = p.at(layer, 0);
     const int k = p.cfg.top_k;
     const uint64_t rows = (uint64_t) ((n_ids + k - 1) / k);
+    p.last_rows[(size_t) layer] = (int32_t) rows;
     if (core::policy::crosses(p.tokens[(size_t) layer], rows, kVictimHalfLife))
         for (size_t i = base; i < base + (size_t) p.NE; ++i) p.looks[i] >>= 1;
     p.tokens[(size_t) layer] += rows;
     p.fresh[(size_t) layer] += rows;
-    // an expert counts once a call however many of its rows pick it, so one window cannot turn the cards over
     const uint64_t before = p.tick;
     p.uniq.clear();
     for (int i = 0; i < n_ids; ++i) {
@@ -787,14 +706,149 @@ void DsTpExpertStore::record_picks(int layer, const int32_t* ids, int n_ids) {
     for (const int32_t e : p.uniq) {
         const size_t idx = base + (size_t) e;
         core::policy::count_look(p.looks[idx]);
-        if (p.owner_[idx] == kDsOwnerCpu && !p.queued[idx]) p.queued[idx] = 1, p.cands.push_back((int32_t) idx);
+        if (p.owner_[idx] == kDsOwnerCpu && !p.inflight_flag[idx] && !p.queued[idx])
+            p.queued[idx] = 1, p.cands.push_back((int32_t) idx);
     }
+}
+
+void DsTpExpertStore::reset_usage() {
+    Impl& p = *impl_;
+    if (p.owner_.empty() || p.cfg.diag_tier_frozen) return;
+    std::fill(p.looks.begin(), p.looks.end(), (uint16_t) 0);
+    std::fill(p.stamp.begin(), p.stamp.end(), (uint64_t) 0);
+    std::fill(p.queued.begin(), p.queued.end(), (uint8_t) 0);
+    std::fill(p.tokens.begin(), p.tokens.end(), (uint64_t) 0);
+    std::fill(p.fresh.begin(), p.fresh.end(), (uint64_t) 0);
+    std::fill(p.last_rows.begin(), p.last_rows.end(), (int32_t) 0);
+    p.cands.clear();
+    p.tick = 0;
+    p.pass0 = 0;
 }
 
 int DsTpExpertStore::promote_pending(cudaStream_t st0, cudaStream_t st1, core::TpWorker& worker) {
     Impl& p = *impl_;
     if (p.cfg.diag_tier_frozen || !p.attached) return 0;
     return p.promote(st0, st1, worker);
+}
+
+int DsTpExpertStore::plan_fetch(int layer, const int32_t* ids, int T, FetchPlan& out) {
+    Impl& p = *impl_;
+    out.layer = layer;
+    out.bank_slot = layer & 1;
+    out.clear(p.NE);
+    if (!p.bus_on || p.cfg.diag_tier_frozen || !p.attached || layer < 0 || layer >= p.NL || T <= 0 ||
+        !p.pinned[(size_t) layer])
+        return 0;
+    const size_t l = (size_t) layer;
+    bool has_free_room = false;
+    for (int r = 0; r < 2; ++r)
+        if (p.count[r][l] + p.inflight_cnt[r][l] < p.cap[r][l] &&
+            p.used[r][l] + p.inflight_bytes[r][l] < p.plan.budget[r][l])
+            has_free_room = true;
+    uint8_t* slot_ptr[2] = {p.bank[0][out.bank_slot], p.bank[1][out.bank_slot]};
+    return select_fetch_plan(layer, p.NE, T, ids, T * p.cfg.top_k, p.owner_.data(), p.len_.data(), p.looks.data(),
+                             p.stamp.data(), p.pass0, has_free_room, p.bus_share, p.bus_cap, p.bus_probe_tick,
+                             slot_ptr, p.bank_bytes, p.fetch_cands, p.fetch_pos, out);
+}
+
+bool DsTpExpertStore::issue_fetch(int rank, const FetchPlan& fp, int bank_slot, std::string& err) {
+    Impl& p = *impl_;
+    if (rank < 0 || rank > 1 || bank_slot < 0 || bank_slot > 1 || fp.items[rank].empty() || !p.bus_on || !p.fetch_st[rank])
+        return true;
+    std::vector<void*> dst;
+    std::vector<const void*> src;
+    std::vector<size_t> n;
+    dst.reserve(fp.items[rank].size()), src.reserve(fp.items[rank].size()), n.reserve(fp.items[rank].size());
+    for (const FetchItem& it : fp.items[rank])
+        dst.push_back(it.dst), src.push_back(p.host((size_t) it.idx)), n.push_back((size_t) it.bytes);
+    bool ok = !p.bank_armed[rank][bank_slot] ||
+              cuda_ok(cudaStreamWaitEvent(p.fetch_st[rank], p.bank_free[rank][bank_slot], 0), "bus bank wait", err);
+    if (ok)
+        ok = queue_raw_copies_impl(p.fetch_st[rank], dst, src, n, err) &&
+             cuda_ok(cudaEventRecord(p.fetch_done[rank][bank_slot], p.fetch_st[rank]), "bus fetch event", err);
+    if (ok) {
+        (void) cudaStreamQuery(p.fetch_st[rank]);
+        if (p.copy_st[rank]) (void) cudaStreamWaitEvent(p.copy_st[rank], p.fetch_done[rank][bank_slot], 0);
+    } else {
+        (void) cudaStreamSynchronize(p.fetch_st[rank]);
+        p.bank_armed[rank][bank_slot] = false;
+    }
+    return ok;
+}
+
+bool DsTpExpertStore::await_fetch(int rank, int bank_slot, cudaStream_t st, std::string& err) {
+    Impl& p = *impl_;
+    if (rank < 0 || rank > 1 || bank_slot < 0 || bank_slot > 1 || !p.fetch_done[rank][bank_slot]) return true;
+    return cuda_ok(cudaStreamWaitEvent(st, p.fetch_done[rank][bank_slot], 0), "bus fetch await", err);
+}
+
+bool DsTpExpertStore::release_fetch(int rank, int bank_slot, cudaStream_t st, std::string& err) {
+    Impl& p = *impl_;
+    if (rank < 0 || rank > 1 || bank_slot < 0 || bank_slot > 1 || !p.bank_free[rank][bank_slot]) return true;
+    const bool ok = cuda_ok(cudaEventRecord(p.bank_free[rank][bank_slot], st), "bus bank release", err);
+    p.bank_armed[rank][bank_slot] = ok;
+    return ok;
+}
+
+int DsTpExpertStore::query_fetch_busy(int rank, int bank_slot) const {
+    const Impl& p = *impl_;
+    if (rank < 0 || rank > 1 || bank_slot < 0 || bank_slot > 1 || !p.fetch_done[rank][bank_slot]) return -1;
+    const cudaError_t q = cudaEventQuery(p.fetch_done[rank][bank_slot]);
+    if (q == cudaSuccess) return 0;
+    if (q == cudaErrorNotReady) return 1;
+    (void) cudaGetLastError();
+    return -1;
+}
+
+void DsTpExpertStore::update_bus_share(bool bus_busy) {
+    Impl& p = *impl_;
+    if (!p.bus_on || p.bus_cap <= 0.0f) return;
+    const float raw = core::policy::update_bus_share(p.bus_share, bus_busy, p.bus_obs);
+    const float lo = std::min(core::policy::kBusShareMin, p.bus_cap);
+    p.bus_share = std::clamp(raw, lo, p.bus_cap);
+    p.bus_share_sum += (double) p.bus_share;
+    ++p.bus_obs;
+}
+
+void DsTpExpertStore::sync_async_ops(core::TpWorker& worker) {
+    Impl& p = *impl_;
+    if (!p.attached) return;
+    std::string e;
+    for (int r = 0; r < 2; ++r) {
+        if (!p.settle_fetch(r, worker, e))
+            log::error(kTag, "tensor-mode experts: GPU %d %s", p.dev[r], e.c_str()), e.clear();
+        if (!p.settle_inflight(r, worker, e))
+            log::error(kTag, "tensor-mode experts: GPU %d %s", p.dev[r], e.c_str()), e.clear();
+    }
+}
+
+void DsTpExpertStore::note_layer_stats(int64_t hits, int64_t bus, int64_t cpu) {
+    Impl& p = *impl_;
+    p.stat_hits += hits;
+    p.stat_bus += bus;
+    p.stat_cpu += cpu;
+}
+
+void DsTpExpertStore::log_tier_final() const {
+    const Impl& p = *impl_;
+    const int64_t n = p.stat_hits + p.stat_bus + p.stat_cpu;
+    if (n <= 0) return;
+    const double avg = p.bus_on ? (p.bus_obs > 0 ? p.bus_share_sum / (double) p.bus_obs : (double) p.bus_share) : 0.0;
+    const double cap = p.bus_on ? (double) p.bus_cap : 0.0;
+    log::info(kTag,
+              "TIER final: %llu lookups: %.1f%% VRAM, 0.0%% second card, %.1f%% bus copy, %.1f%% CPU (file 0.0%%); "
+              "promoted %llu, dropped 0, bus %.0f%%/%.0f%%",
+              (unsigned long long) n,
+              100.0 * (double) p.stat_hits / (double) n,
+              100.0 * (double) p.stat_bus / (double) n,
+              100.0 * (double) p.stat_cpu / (double) n,
+              (unsigned long long) p.stat_promoted,
+              100.0 * avg, 100.0 * cap);
+    if (p.pool && p.pool->multi_bytes > 0) {
+        const double ms = p.pool->ms_multi_gu + p.pool->ms_multi_down;
+        log::info(kTag, "TIER final: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s",
+                  (double) p.pool->multi_bytes / 1e6, ms, (double) p.pool->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
+    }
 }
 
 // Gives back at least `bytes` more of the card's arena (whole segments), whatever it has lent before.
@@ -805,30 +859,28 @@ bool DsTpExpertStore::lend(int rank, uint64_t bytes, cudaStream_t stream, core::
     Arena& a = p.arena[rank];
     const std::string gpu = "GPU " + std::to_string(p.dev[rank]);
     if (bytes > a.mapped())
-        return refuse(err, gpu + " cannot lend " + std::to_string(bytes >> 20) + " MiB of its " + std::to_string(a.mapped() >> 20) + " MiB of experts");
+        return refuse(err, gpu + " cannot lend " + std::to_string(bytes >> 20) + " MiB of its " +
+                               std::to_string(a.mapped() >> 20) + " MiB of experts");
     const uint64_t keep = (a.mapped() - bytes) / a.seg() * a.seg();
     bool ok = false;
     std::string e;
-    p.on_rank(rank, worker, [&] {
-        ok = cuda_ok(cudaStreamSynchronize(stream), "the work before the lend", e) &&
-             cuda_ok(cudaStreamSynchronize(p.copy_st[rank]), "the copies before the lend", e);
-    });
+    p.on_rank(rank, worker, [&] { ok = cuda_ok(cudaStreamSynchronize(stream), "the work before the lend", e); });
+    if (ok) ok = p.settle_fetch(rank, worker, e);
+    if (ok) ok = p.settle_inflight(rank, worker, e);
     if (!ok) return refuse(err, gpu + ": " + e);
     std::vector<Place> tail;
     for (size_t i = 0; i < p.owner_.size(); ++i)
-        if (p.owner_[i] == rank && p.off_[i] + p.len_[i] > arena_limit(keep)) tail.push_back({(int32_t) i, rank, p.off_[i]});
+        if (p.owner_[i] == rank && p.off_[i] + p.len_[i] > arena_limit(keep))
+            tail.push_back({(int32_t) i, rank, p.off_[i]});
     for (const Place& t : tail) p.evict((size_t) t.idx);
     p.on_rank(rank, worker, [&] { ok = a.unmap_to(keep, e); });
     for (const Place& t : tail) {
-        // a refused release leaves the lower segments mapped and their bytes as they were
         if (!ok && a.spans.take(t.off, p.len_[(size_t) t.idx], a.limit())) p.assign((size_t) t.idx, rank, t.off);
         else p.lent[rank].push_back(t);
     }
     return ok || refuse(err, gpu + ": " + e);
 }
 
-// Takes back what the card has free above the reserve and refills it with the experts the lends took off. True with bytes
-// still lent when the card lacks the memory: a later reclaim takes the rest.
 bool DsTpExpertStore::reclaim(int rank, cudaStream_t stream, core::TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (rank < 0 || rank > 1 || !p.attached) return refuse(err, "a reclaim needs an attached store and rank 0 or 1");
@@ -836,11 +888,13 @@ bool DsTpExpertStore::reclaim(int rank, cudaStream_t stream, core::TpWorker& wor
     if (lent_bytes(rank) == 0 && p.lent[rank].empty()) return true;
     bool ok = false, grown = false;
     std::string e;
+    p.on_rank(rank, worker, [&] { ok = cuda_ok(cudaStreamSynchronize(stream), "the work before the reclaim", e); });
+    if (ok) ok = p.settle_fetch(rank, worker, e);
+    if (ok) ok = p.settle_inflight(rank, worker, e);
+    if (!ok) return refuse(err, "GPU " + std::to_string(p.dev[rank]) + ": " + e);
     p.on_rank(rank, worker, [&] {
         size_t f = 0, t = 0;
-        if (!cuda_ok(cudaStreamSynchronize(stream), "the work before the reclaim", e) ||
-            !cuda_ok(core::gpu_mem_info(&f, &t), "free memory", e))
-            return;
+        if (!cuda_ok(core::gpu_mem_info(&f, &t), "free memory", e)) return;
         const uint64_t room = f > p.floor_bytes() ? f - p.floor_bytes() : 0;
         bool oom = false;
         ok = true;
@@ -853,10 +907,11 @@ bool DsTpExpertStore::reclaim(int rank, cudaStream_t stream, core::TpWorker& wor
     std::vector<int64_t> n_more((size_t) p.NL, 0);
     for (Place t : p.lent[rank]) {
         const size_t idx = (size_t) t.idx, l = idx / (size_t) p.NE;
-        if (p.owner_[idx] != kDsOwnerCpu || seen[idx]) continue;   // promoted meanwhile, or lent twice
+        if (p.owner_[idx] != kDsOwnerCpu || p.inflight_flag[idx] || seen[idx]) continue;
         seen[idx] = 1;
         const uint64_t len = p.len_[idx];
-        const bool fits = p.count[rank][l] + n_more[l] < p.cap[rank][l] && p.used[rank][l] + more[l] + len <= p.plan.budget[rank][l];
+        const bool fits = p.count[rank][l] + p.inflight_cnt[rank][l] + n_more[l] < p.cap[rank][l] &&
+                          p.used[rank][l] + p.inflight_bytes[rank][l] + more[l] + len <= p.plan.budget[rank][l];
         if (fits && !a.spans.take(t.off, len, a.limit())) t.off = a.spans.alloc(len, a.limit());
         if (!fits || t.off == kNone) {
             wait.push_back({t.idx, rank, p.off_[idx]});
@@ -870,20 +925,22 @@ bool DsTpExpertStore::reclaim(int rank, cudaStream_t stream, core::TpWorker& wor
         if (ok) p.assign((size_t) t.idx, rank, t.off);
         else a.spans.free(t.off, p.len_[(size_t) t.idx]), wait.push_back(t);
     }
-    if (ok && lent_bytes(rank) == 0) wait.clear();   // promotions took their room
+    if (ok && lent_bytes(rank) == 0) wait.clear();
     p.lent[rank].swap(wait);
     if (!ok || !grown) return refuse(err, "GPU " + std::to_string(p.dev[rank]) + ": " + e);
     if (const uint64_t out = lent_bytes(rank))
-        log::warn(kTag, "tensor-mode experts: GPU %d still has %llu MiB of experts lent", p.dev[rank], (unsigned long long) (out >> 20));
+        log::warn(kTag, "tensor-mode experts: GPU %d still has %llu MiB of experts lent", p.dev[rank],
+                  (unsigned long long) (out >> 20));
     return true;
 }
 
 uint64_t DsTpExpertStore::lent_bytes(int rank) const { return impl_->arena[rank & 1].full() - impl_->arena[rank & 1].mapped(); }
 
-// The rows of the pairs a card computes (and of negative ids) are left as they are.
-bool DsTpExpertStore::run_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows, std::string& err) {
+bool DsTpExpertStore::run_cpu_misses(int layer, const float* h_x, const int32_t* h_ids, int T, float* h_rows,
+                                     std::string& err) {
     Impl& p = *impl_;
-    if (p.owner_.empty() || layer < 0 || layer >= p.NL || T < 0 || T > std::numeric_limits<int32_t>::max() / p.cfg.top_k)
+    if (p.owner_.empty() || layer < 0 || layer >= p.NL || T < 0 ||
+        T > std::numeric_limits<int32_t>::max() / p.cfg.top_k)
         return refuse(err, "no CPU experts for layer " + std::to_string(layer) + " with " + std::to_string(T) + " rows");
     const uint8_t* own = p.owner_.data() + p.at(layer, 0);
     p.miss.clear();
@@ -903,8 +960,8 @@ void DsTpExpertStore::log_summary(const char* area) const {
     for (int r = 0; r < 2; ++r) {
         uint64_t bytes = 0;
         for (const uint64_t b : p.used[r]) bytes += b;
-        log::info(area, "tensor-mode experts: GPU %d holds %lld experts, %.2f of %.2f GiB", p.dev[r], (long long) p.resident[r],
-                  (double) bytes / gib, (double) p.arena[r].mapped() / gib);
+        log::info(area, "tensor-mode experts: GPU %d holds %lld experts, %.2f of %.2f GiB", p.dev[r],
+                  (long long) p.resident[r], (double) bytes / gib, (double) p.arena[r].mapped() / gib);
     }
     log::info(area, "tensor-mode experts: %lld on the CPU (%d pool workers), RAM tier %.2f GiB%s",
               (long long) p.owner_.size() - (long long) (p.resident[0] + p.resident[1]), p.pool->workers(),

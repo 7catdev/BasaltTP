@@ -23,6 +23,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/tp_experts.hpp"
+#include "models/deepseek41/tp_experts_bus.hpp"
 
 #include <algorithm>
 #include <array>
@@ -152,7 +153,7 @@ struct RankState {
     float *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *ex_rows = nullptr;
     float *zero_row = nullptr, *logits = nullptr, *local_logits = nullptr, *lp_buf = nullptr, *dfeat = nullptr;
     void *iws = nullptr, *q8 = nullptr, *xq = nullptr, *xq2 = nullptr, *cws = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr;
-    void *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *am_ws = nullptr;
+    void *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr, *am_ws = nullptr;
     std::shared_ptr<void> iws_hold;
     RopeTable rope[2]{};
     template <class P> bool buf(P*& p, size_t n, bool z = false) {
@@ -205,7 +206,7 @@ public:
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& slots) override { return tp2_set_low_memory(m_, r_[0].stream, r_[1].stream, low, slots); }
     model::Result set_vram_reserve(int64_t mib, int64_t& slots) override { return tp2_set_vram_reserve(m_, r_[0].stream, r_[1].stream, mib, slots); }
-    ExpertCounts expert_counts() const override { return {hits_r0_ + hits_r1_, lookups_, 0, 0}; }
+    ExpertCounts expert_counts() const override { return {hits_r0_ + hits_r1_, hits_r0_ + hits_r1_ + cpu_misses_, bus_fetched_, 0}; }
     std::vector<CardExperts> experts_by_card() const override { return tp2_experts_by_card(m_); }
     double off_card_expert_share() const override { return tp2_off_card_expert_share(m_); }
     bool expert_map(int64_t& t, std::vector<uint8_t>& h, std::vector<uint32_t>& r) override { return tp2_expert_map(m_, map_tally_, t, h, r); }
@@ -253,7 +254,9 @@ private:
     void recover_pair(std::string& err);
     bool await_ids(cudaStream_t st, int n_ids);
     bool run_layer_phase_a(RankState& rs, int il, int T, const std::vector<size_t>& eng_here, std::string& err);
-    bool run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const DsTpExpertStore::LayerLookup& lk, bool has_cpu, int cpu_slot, uint32_t jval, std::string& err);
+    bool run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const int32_t* ids_cpu,
+                           const DsTpExpertStore::LayerLookup& lk, bool has_cpu, bool obs_fetch, int cpu_slot,
+                           int bank_slot, uint32_t jval, int& fetch_busy_out, std::string& err);
     bool run_head(int T, bool want_full_logits, int32_t* next, float* logits_out, std::string& err);
     bool ensure_full_logits(std::string& err);
     bool flush_features(int64_t upto, std::string& err);
@@ -270,7 +273,8 @@ private:
     bool ids_read_ = false, row0_ = false, head_full_ = true, has_sampling_ = false, draw_kernel_ = false, staged_ = false;
     uint64_t lat_b_ = 0, idx_b_ = 0;
     uint32_t join_seq_ = 0;
-    int64_t whole_from_ = 0, kv_valid_ = 0, feat_pos0_ = 0, row0_pos_ = 0, lookups_ = 0, hits_r0_ = 0, hits_r1_ = 0;
+    int64_t whole_from_ = 0, kv_valid_ = 0, feat_pos0_ = 0, row0_pos_ = 0;
+    int64_t hits_r0_ = 0, hits_r1_ = 0, bus_fetched_ = 0, cpu_misses_ = 0;
     int32_t row0_token_ = 0, row0_prev_[8] = {};
     RankState r_[2];
     int32_t *h_pos_ = nullptr, *h_next_ = nullptr, *keep_h_ = nullptr, *h_ids_ = nullptr, *d_ids_host_ = nullptr, *d_hist_ = nullptr;
@@ -282,9 +286,11 @@ private:
     std::vector<float*> erow_h_;
     std::vector<std::vector<uint8_t>> eraw_;
     std::vector<std::array<ngram::PleReader::Ticket, 2>> eread_;
-    std::vector<int32_t> eids_, hist_;
+    std::vector<int32_t> eids_, hist_, ids_cpu_;
     std::vector<uint32_t> erows_;
     std::vector<std::vector<int32_t>> h_ids_saved_;
+    DsTpExpertStore::FetchPlan fetch_plan_;
+    DsTpExpertStore::LayerLookup lk_fetch_[2];
     std::unique_ptr<Tp2Prefill> prefill_;
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;
@@ -301,6 +307,7 @@ Tp2Session::~Tp2Session() {
     };
     if (m_.tp_worker().active()) m_.tp_worker().run_pair([&] { const core::OnDevice d(r_[0].dev); drain(0); }, [&] { drain(1); });
     else for (int r = 0; r < kTpRanks; ++r) { const core::OnDevice d(r_[r].dev); drain(r); }
+    if (DsTpExpertStore* ex = m_.tp_experts()) ex->log_tier_final();
     for (auto& reads : eread_) for (auto& t : reads) tp2_engram_finish(m_, t);
     prefill_.reset();
     if (drafter_) on_drafter([&] { drafter_.reset(); });
@@ -310,8 +317,7 @@ Tp2Session::~Tp2Session() {
     const core::OnDevice d(r_[0].dev);
     for (float* h : erow_h_) if (h) cudaFreeHost(h);
     for (void* p : {(void*) h_pos_, (void*) h_next_, (void*) keep_h_, (void*) h_emb_, (void*) h_x_, (void*) h_ids_,
-                    (void*) h_rows_[0], (void*) h_rows_[1], (void*) h_join_, (void*) r1_logits_host_, h_drawn_raw_})
-        if (p) cudaFreeHost(p);
+                    (void*) h_rows_[0], (void*) h_rows_[1], (void*) h_join_, (void*) r1_logits_host_, h_drawn_raw_}) if (p) cudaFreeHost(p);
 }
 
 void Tp2Session::free_rank(int rank) {
@@ -324,14 +330,10 @@ void Tp2Session::free_rank(int rank) {
     for (void* p : rs.allocs) if (p) cudaFree(p);
     rs.allocs.clear();
     const auto d_ev = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
-    for (cudaEvent_t& e : rs.mix_ev) d_ev(e);
-    for (cudaEvent_t& e : rs.row_ev) d_ev(e);
-    for (cudaEvent_t& e : rs.br_ev) d_ev(e);
+    for (auto [ep, cnt] : std::array<std::pair<cudaEvent_t*, size_t>, 6>{{{rs.mix_ev, 4}, {rs.row_ev, 2}, {rs.br_ev, 6}, {rs.rows_done_ev, 2}, {&rs.eng_go, 1}, {&rs.feat_ev, 1}}})
+        for (size_t i = 0; i < cnt; ++i) d_ev(ep[i]);
     for (cudaEvent_t& e : rs.eng_ev) d_ev(e);
-    for (cudaEvent_t& e : rs.rows_done_ev) d_ev(e);
-    d_ev(rs.eng_go); d_ev(rs.feat_ev);
-    for (cudaStream_t* sp : {&rs.br[0], &rs.br[1], &rs.eng_st, &rs.row_st, &rs.mix_st, &rs.stream})
-        if (*sp) { cudaStreamDestroy(*sp); *sp = nullptr; }
+    for (cudaStream_t* sp : {&rs.br[0], &rs.br[1], &rs.eng_st, &rs.row_st, &rs.mix_st, &rs.stream}) if (*sp) { cudaStreamDestroy(*sp); *sp = nullptr; }
 }
 
 bool Tp2Session::init(std::string& err) {
@@ -348,6 +350,7 @@ bool Tp2Session::init(std::string& err) {
     }
     r_[0].rank = 0; r_[0].dev = m_.tp_device(0); r_[1].rank = 1; r_[1].dev = m_.tp_device(1);
     h_ids_saved_.assign((size_t) g_.n_layers, std::vector<int32_t>((size_t) kTpLookupK, -1));
+    ids_cpu_.assign((size_t) kTpLookupK, -1);
     const core::OnDevice here(r_[0].dev);
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     const size_t n = (size_t) g_.n_embd, cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
@@ -458,7 +461,7 @@ bool Tp2Session::init_rank(int rank, std::string& err) {
     const bool run_shexp = (rank == 0 || split_shexp_);
     const int nf = run_shexp ? (split_shexp_ ? nf_local_ : nf_full_) : 0;
     uint8_t *q8p = nullptr, *xqp = nullptr, *xq2p = nullptr, *cwsp = nullptr, *ex_xqp = nullptr, *ex_xfp = nullptr,
-            *ex_scrp = nullptr, *ex_plp = nullptr, *sq1 = nullptr, *sq2 = nullptr, *am_wsp = nullptr;
+            *ex_scrp = nullptr, *ex_plp = nullptr, *ex_pl2p = nullptr, *sq1 = nullptr, *sq2 = nullptr, *am_wsp = nullptr;
     bool ok = rs.buf(rs.x, 4 * n * kMaxT) && rs.buf(rs.x2, 4 * n * kMaxT) && rs.buf(rs.cur, n * kMaxT) &&
               rs.buf(rs.normed, n * kMaxT) && rs.buf(rs.attn_out, n * kMaxT) && rs.buf(rs.sh_out, n * kMaxT) &&
               rs.buf(rs.ffn_sum, n * kMaxT) && rs.buf(rs.coef_a, kHcCoef * kMaxT) && rs.buf(rs.coef_f[0], kHcCoef * kMaxT) &&
@@ -473,10 +476,11 @@ bool Tp2Session::init_rank(int rank, std::string& err) {
               rs.buf(rs.cand, (size_t) kMaxT * kMaxCandBlocks) && rs.buf(rs.cand_n, kMaxT) &&
               rs.buf(rs.zero_row, n, true) && rs.buf(rs.ex_rows, routed * n, true) && rs.buf(rs.keep_d, 1, true) &&
               rs.buf(q8p, q8_b) && rs.buf(xqp, xq_b) && rs.buf(xq2p, std::max<size_t>(q_path_scratch_bytes(kMaxT), 1u << 16)) &&
-              rs.buf(cwsp, compress_workspace_bytes()) && rs.buf(ex_scrp, ex_scr_b) && rs.buf(ex_plp, tp2_plan_buffer_bytes(has_v8_)) &&
+              rs.buf(cwsp, compress_workspace_bytes()) && rs.buf(ex_scrp, ex_scr_b) &&
+              rs.buf(ex_plp, tp2_plan_buffer_bytes(has_v8_)) && rs.buf(ex_pl2p, tp2_plan_buffer_bytes(has_v8_)) &&
               (!has_gguf_ || rs.buf(ex_xqp, kernels::native_q8_1_bytes(g_.n_embd, kMaxT))) &&
               (!has_exl3_ || rs.buf(ex_xfp, (size_t) kMaxT * n * sizeof(float)));
-    rs.q8 = q8p; rs.xq = xqp; rs.xq2 = xq2p; rs.cws = cwsp; rs.ex_xq = ex_xqp; rs.ex_xf32 = ex_xfp; rs.ex_scr = ex_scrp; rs.ex_plan = ex_plp;
+    rs.q8 = q8p; rs.xq = xqp; rs.xq2 = xq2p; rs.cws = cwsp; rs.ex_xq = ex_xqp; rs.ex_xf32 = ex_xfp; rs.ex_scr = ex_scrp; rs.ex_plan = ex_plp; rs.ex_plan2 = ex_pl2p;
     if (ok) ok = cudaMemset(rs.idx_ids, 0xff, (size_t) kMaxT * kTopK * 4) == cudaSuccess;
     if (ok && run_shexp) {
         ok = rs.buf(rs.sh_g, (size_t) nf * kMaxT) && rs.buf(rs.sh_u, (size_t) nf * kMaxT) && rs.buf(rs.sh_h, (size_t) nf * kMaxT) &&
@@ -600,6 +604,7 @@ void Tp2Session::recover_pair(std::string& err) {
             if (s) (void) cudaStreamSynchronize(s);
     };
     m_.tp_worker().run_pair([&] { const core::OnDevice d(r_[0].dev); drain(0); }, [&] { drain(1); });
+    if (DsTpExpertStore* ex = m_.tp_experts()) ex->sync_async_ops(m_.tp_worker());
     r_[0].rows_done_armed[0] = r_[0].rows_done_armed[1] = false;
     std::fill_n(h_ids_, kTpLookupK, kIdPending);
     ids_read_ = false; staged_ = false; m_.tp_gate().reset(); drop_row0();
@@ -690,27 +695,29 @@ bool Tp2Session::run_layer_phase_a(RankState& rs, int il, int T, const std::vect
     return true;
 }
 
-bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const DsTpExpertStore::LayerLookup& lk,
-                                   bool has_cpu, int cpu_slot, uint32_t jval, std::string& err) {
+bool Tp2Session::run_layer_phase_b(RankState& rs, int il, int T, const int32_t* ids, const int32_t* ids_cpu,
+                                   const DsTpExpertStore::LayerLookup& lk, bool has_cpu, bool obs_fetch, int cpu_slot,
+                                   int bank_slot, uint32_t jval, int& fetch_busy_out, std::string& err) {
+    DsTpExpertStore* ex = m_.tp_experts();
     const int r = rs.rank, n = g_.n_embd, K = g_.n_used, n_ids = T * K;
-    if (!tp2_dispatch_routed_local(m_, il, T, ids, lk, rs.ex_xq, rs.ex_xf32, rs.ex_scr, rs.ex_plan, rs.ex_rows, rs.stream, err)) return false;
     WindowRowPtrs rp{};
-    for (int i = 0; i < n_ids; ++i) {
-        const int32_t e = ids[i];
-        rp.p[i] = e < 0 ? rs.zero_row : lk.is_local[(size_t) e] ? rs.ex_rows + (size_t) i * (size_t) n
-                : (r == 0 && lk.is_cpu[(size_t) e]) ? d_rows_[cpu_slot] + (size_t) i * (size_t) n : rs.zero_row;
-    }
+    auto disp = [&](const DsTpExpertStore::LayerLookup& l, bool f, std::string& e) {
+        return tp2_dispatch_routed_local(m_, il, T, ids, l, rs.ex_xq, rs.ex_xf32, rs.ex_scr, f ? rs.ex_plan2 : rs.ex_plan, rs.ex_rows, rs.stream, e);
+    };
+    if (!ds_tp_detail::run_phase_b_routed(ex, r, bank_slot, g_.n_expert, n_ids, n, ids, lk, lk_fetch_[r], fetch_plan_, rs.ex_rows, d_rows_[cpu_slot], rs.zero_row, rp.p, rs.stream, disp, err)) return false;
     core::JoinWord jw;
     if (r == 0 && has_cpu) { jw.word = h_join_; jw.value = jval; jw.armed = true; kernels::wait_word(d_join_, jw.value, rs.stream); }
     weighted_sum_window(rp, rs.rw, T, K, n, rs.ffn_sum, rs.stream, (r == 0 || split_shexp_) ? rs.sh_out : nullptr);
     if (r == 0 && has_cpu) {
         if (cudaEventRecord(rs.rows_done_ev[cpu_slot], rs.stream) != cudaSuccess) { err = "deepseek41/tp2: rows_done_ev failed"; return false; }
         rs.rows_done_armed[cpu_slot] = true;
-        if (!m_.tp_experts()->run_cpu_misses(il, h_x_, ids, T, h_rows_[cpu_slot], err)) return false;
+        if (!ex->run_cpu_misses(il, h_x_, ids_cpu, T, h_rows_[cpu_slot], err)) return false;
+        if (obs_fetch && fetch_plan_.count(0) > 0) fetch_busy_out = ex->query_fetch_busy(0, bank_slot);
         jw.raise();
     }
     // Synchronize host arrival before AR #2 so neither GPU spins past TpSync's 1s timeout during CPU misses.
     if (!m_.tp_gate().arrive(r)) { err = "deepseek41/tp2: launch gate aborted before FFN AR"; return false; }
+    if (r == 1 && obs_fetch && fetch_plan_.count(1) > 0) fetch_busy_out = ex->query_fetch_busy(1, bank_slot);
     kernels::tp_allreduce_f32(rs.ffn_sum, rs.ffn_sum, T * n, m_.tp_dec(r), rs.stream);
     { const kernels::PdlScope no_pdl(false); hc_post(rs.ffn_sum, rs.x2, rs.coef_f[il & 1], kHcCoef, T, n, rs.x, rs.stream); }
     (void) cudaStreamQuery(rs.stream);
@@ -798,6 +805,7 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
     if (!ensure_all_positions(pos + T, err)) return false;
     if (pos == 0) {
         whole_from_ = 0;
+        if (DsTpExpertStore* ex = m_.tp_experts()) ex->reset_usage();
         for (int r = 0; r < kTpRanks; ++r) { r_[r].win_n = 0; tp2_reset_state_rank(m_, r, r_[r].fixed, r_[r].st_kv, r_[r].st_sc); }
         if (drafter_) on_drafter([&] { drafter_->reset(dwin_); });
     } else {
@@ -841,24 +849,21 @@ bool Tp2Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_
         if (!await_ids(r_[0].stream, n_ids)) { err = "deepseek41/tp2: waiting for router ids failed"; recover_pair(err); return false; }
 
         std::vector<int32_t>& saved = h_ids_saved_[(size_t) il];
-        bool has_cpu = false;
-        for (int i = 0; i < n_ids; ++i) {
-            const int32_t e = h_ids_[i]; saved[(size_t) i] = e; h_ids_[i] = kIdPending;
-            if (e >= 0 && e < g_.n_expert) {
-                ++lookups_; if (map_tally_.is_open()) map_tally_.note(il, e);
-                if (lk[0].is_local[(size_t) e]) ++hits_r0_;
-                else if (lk[1].is_local[(size_t) e]) ++hits_r1_;
-                else if (lk[0].is_cpu[(size_t) e]) has_cpu = true;
-            }
-        }
+        (void) ex->plan_fetch(il, h_ids_, T, fetch_plan_);
+        int64_t h0 = 0, h1 = 0, bus = 0, cpu = 0; bool has_cpu = false;
+        ds_tp_detail::classify_layer_picks(n_ids, g_.n_expert, h_ids_, kIdPending, saved.data(), ids_cpu_.data(), lk, fetch_plan_, map_tally_, il, h0, h1, bus, cpu, has_cpu);
+        hits_r0_ += h0; hits_r1_ += h1; bus_fetched_ += bus; cpu_misses_ += cpu; ex->note_layer_stats(h0 + h1, bus, cpu);
         ids_read_ = false;
-        const int cpu_slot = il & 1; uint32_t jval = 0;
+        const int cpu_slot = il & 1, bank_slot = fetch_plan_.bank_slot;
+        const bool obs_fetch = has_cpu && fetch_plan_.any();
+        uint32_t jval = 0; int busy[2] = {0, 0};
         if (has_cpu) {
             if (r_[0].rows_done_armed[cpu_slot]) { core::window_sync::host_sync(r_[0].rows_done_ev[cpu_slot]); r_[0].rows_done_armed[cpu_slot] = false; }
             jval = ++join_seq_;
         }
-        if (!pair_checked([&](std::string& e) { return run_layer_phase_b(r_[0], il, T, saved.data(), lk[0], has_cpu, cpu_slot, jval, e); },
-                          [&](std::string& e) { return run_layer_phase_b(r_[1], il, T, saved.data(), lk[1], false, cpu_slot, 0, e); }, "FFN", err)) return false;
+        if (!pair_checked([&](std::string& e) { return run_layer_phase_b(r_[0], il, T, saved.data(), ids_cpu_.data(), lk[0], has_cpu, obs_fetch, cpu_slot, bank_slot, jval, busy[0], e); },
+                          [&](std::string& e) { return run_layer_phase_b(r_[1], il, T, saved.data(), ids_cpu_.data(), lk[1], false, obs_fetch, cpu_slot, bank_slot, 0, busy[1], e); }, "FFN", err)) return false;
+        if (obs_fetch && busy[0] >= 0 && busy[1] >= 0) ex->update_bus_share(busy[0] > 0 || busy[1] > 0);
         if (drafter_ && il == feat_last_) {
             std::string se;
             on_drafter([&] {
