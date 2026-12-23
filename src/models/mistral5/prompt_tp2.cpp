@@ -392,6 +392,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 
 bool TpPromptPath::end(std::string& err) {
     if (!holds_room()) return true;
+    const bool read = began_;   // a loan no pass read in has no counts: its `picks` is null or an earlier prompt's, freed
     began_ = lent_ = false;
     TpWorker& worker = m_.tp_worker();
     const Geometry& g = m_.local_geo();
@@ -400,9 +401,11 @@ bool TpPromptPath::end(std::string& err) {
         cudaStreamSynchronize(m_.stream(r));
         if (tp_->rk[r].moe_st) cudaStreamSynchronize(tp_->rk[r].moe_st);
         if (tp_->rk[r].copy) cudaStreamSynchronize(tp_->rk[r].copy);
-        picks[r].assign((size_t) g.n_moe * g.n_expert, 0);
-        if (cudaMemcpy(picks[r].data(), tp_->rk[r].picks, picks_bytes(g), cudaMemcpyDeviceToHost) != cudaSuccess)
-            picks[r].clear();
+        if (read) {
+            picks[r].assign((size_t) g.n_moe * g.n_expert, 0);
+            if (cudaMemcpy(picks[r].data(), tp_->rk[r].picks, picks_bytes(g), cudaMemcpyDeviceToHost) != cudaSuccess)
+                picks[r].clear();
+        }
         free_rank_pf(tp_->rk[r]);
     };
     if (worker.active()) worker.run_pair([&] { cleanup(0); }, [&] { cleanup(1); });
