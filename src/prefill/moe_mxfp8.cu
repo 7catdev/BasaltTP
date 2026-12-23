@@ -209,17 +209,43 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
     store_mxfp8_4(make_float4(h(gv.x, uv.x), h(gv.y, uv.y), h(gv.z, uv.z), h(gv.w, uv.w)), r, n_ff, g, lane, codes, scales);
 }
 
-// The weighted scatter-add sums whole multiples of 2^-kFixedBits, so the order of the atomics cannot change a sum. Each
-// term is held to 1 / kFixedTerms of the int range: up to that many terms a row never wrap.
+// The weighted scatter-add sums whole multiples of 2^-kFixedBits in place in int32, so atomic order cannot change a sum.
+// Contract: dst_weights requires pre-zeroed plain FP32 dst [dst_rows][ld_dst] with ld_dst >= w_rows, and each dst_tok
+// row may receive at most kFixedTerms contributions. Each term is clamped to [-cap, cap] (1 / kFixedTerms of the int32
+// range) so up to kFixedTerms terms per row cannot wrap; NaN cannot be represented in in-place int32 so it contributes 0
+// instead of clamping to +cap via fminf/fmaxf, while +/-inf saturate to +/-cap.
 constexpr int kFixedBits = 17, kFixedTerms = 16;
+constexpr int64_t kFixedCapInt = (1LL << (31 - kFixedBits)) / kFixedTerms - 1;
+static_assert(kFixedBits >= 1 && kFixedBits < 31 && kFixedTerms >= 1);
+static_assert((int64_t) kFixedTerms * kFixedCapInt * (1LL << kFixedBits) <= 0x7fffffffLL);
+
 __device__ __forceinline__ int to_fixed(float v) {
-    constexpr float cap = (float) (1 << (31 - kFixedBits)) / kFixedTerms - 1.0f;
+    if (isnan(v)) return 0;
+    constexpr float cap = (float) kFixedCapInt;
     return __float2int_rn(fmaxf(-cap, fminf(v, cap)) * (float) (1 << kFixedBits));
 }
 
 __global__ void fixed_to_f32_kernel(float* x, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        x[i] = (float) reinterpret_cast<const int*>(x)[i] * (1.0f / (float) (1 << kFixedBits));
+    constexpr float kInv = 1.0f / (float) (1 << kFixedBits);
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        const int64_t n4 = n >> 2;
+        auto* x4 = reinterpret_cast<float4*>(x);
+        for (int64_t i = tid; i < n4; i += stride) {
+            const float4 raw = x4[i];
+            const int i0 = __float_as_int(raw.x);
+            const int i1 = __float_as_int(raw.y);
+            const int i2 = __float_as_int(raw.z);
+            const int i3 = __float_as_int(raw.w);
+            x4[i] = make_float4((float) i0 * kInv, (float) i1 * kInv, (float) i2 * kInv, (float) i3 * kInv);
+        }
+        for (int64_t i = (n4 << 2) + tid; i < n; i += stride)
+            x[i] = (float) __float_as_int(x[i]) * kInv;
+    } else {
+        for (int64_t i = tid; i < n; i += stride)
+            x[i] = (float) __float_as_int(x[i]) * kInv;
+    }
 }
 
 // ---------------------------------------------------------------------------------------- GEMM
@@ -887,8 +913,10 @@ void run(const Product& p, void* stream) {
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;
-    if (p.dst_weights && (!p.dst_tok || p.swiglu || p.relu2_act || p.dst_f16 || !p.dst || p.dst_rows <= 0)) {
-        basalt::log::error("basalt", "prefill mxfp8: weighted scatter-add takes plain FP32 dst + dst_tok + dst_rows");
+    if (p.dst_weights && (!p.dst_tok || p.swiglu || p.relu2_act || p.dst_f16 || !p.dst || p.dst_rows <= 0 ||
+                          p.ld_dst <= 0 || p.ld_dst < p.w_rows)) {
+        basalt::log::error("basalt",
+                           "prefill mxfp8: weighted scatter-add takes plain FP32 dst + dst_tok + dst_rows (ld_dst >= w_rows)");
         std::exit(1);
     }
     if (p.relu2_act) {
@@ -935,7 +963,8 @@ void run(const Product& p, void* stream) {
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     if (p.dst_weights) {
         const int64_t n = p.dst_rows * p.ld_dst;
-        fixed_to_f32_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 8192), 256, 0, s>>>(p.dst, n);
+        const int64_t work = (reinterpret_cast<uintptr_t>(p.dst) & 15u) == 0 ? ((n + 3) >> 2) : n;
+        fixed_to_f32_kernel<<<(unsigned) std::min<int64_t>((work + 255) / 256, 8192), 256, 0, s>>>(p.dst, n);
     }
     ck("run");
 }

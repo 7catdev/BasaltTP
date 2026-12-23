@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -808,6 +809,98 @@ int main(int argc, char** argv) {
                         (void*) db, (void*) dtok, (void*) ddst, (void*) dblk})
             cudaFree(q);
         if (worst_rm > 2e-5 || worst_cm > 2e-5 || !repeats || !exact) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
+
+        // Edge cases: clamp at +/-1023.0f with 16 terms per token (no int32 wrap), NaN -> 0 (no +1023 spike),
+        // +/-inf -> +/-1023.0f, non-multiple-of-4 dst_rows * ld_dst (645), unaligned dst fallback, and W4 vs MXFP8.
+        const int R_e = 128, C_e = 128, ld_e = 129, rows_e = 5, n_e = 1, pairs_e = 38;
+        const int64_t n_dst_e = (int64_t) rows_e * ld_e;
+        const size_t w4_stride = (size_t) R_e * (C_e / 32) * sizeof(block_mxfp4);
+        const size_t w8_stride = (size_t) R_e * (C_e / 128) * sizeof(block_mxfp8);
+        std::vector<uint8_t> h_w4(w4_stride, 0), h_w8(w8_stride, 0);
+        for (int r = 0; r < R_e; ++r) {
+            auto* b4 = reinterpret_cast<block_mxfp4*>(h_w4.data()) + (size_t) r * (C_e / 32);
+            for (int b = 0; b < C_e / 32; ++b) b4[b].e = 127;
+            std::memset(b4[0].qs, 0x22, 16);   // 32 x +1.0 (blocks 1..3 stay 0.0)
+            auto* b8 = reinterpret_cast<block_mxfp8*>(h_w8.data()) + (size_t) r * (C_e / 128);
+            for (int s = 0; s < 4; ++s) b8->d[s] = 127;
+            std::memset(b8->qs, 0x38, 32);     // 32 x +1.0 (blocks 1..3 stay 0.0)
+        }
+        std::vector<uint8_t> h_act_e(mx::act_bytes(pairs_e, C_e), 0);
+        const size_t soff_e = ((size_t) pairs_e * C_e + 15) & ~(size_t) 15;
+        for (int i = 0; i < pairs_e; ++i) {
+            std::memset(h_act_e.data() + (size_t) i * C_e, 0x38, 32);   // dot = 32.0 exactly
+            std::memset(h_act_e.data() + soff_e + (size_t) i * (C_e / 32), 127, C_e / 32);
+        }
+        const std::vector<int32_t> h_bounds_e = {0, pairs_e};
+        std::vector<int32_t> h_tok_e;
+        std::vector<float> h_wt_e;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        for (int i = 0; i < 16; ++i) { h_tok_e.push_back(0); h_wt_e.push_back(100.0f); }
+        for (int i = 0; i < 16; ++i) { h_tok_e.push_back(1); h_wt_e.push_back(-100.0f); }
+        for (const float w : {0.25f, qnan, -0.5f, -qnan}) { h_tok_e.push_back(2); h_wt_e.push_back(w); }
+        h_tok_e.push_back(3); h_wt_e.push_back(inf);
+        h_tok_e.push_back(4); h_wt_e.push_back(-inf);
+        const float want_e[rows_e] = {16368.0f, -16368.0f, -8.0f, 1023.0f, -1023.0f};
+        const int32_t sent_e[rows_e] = {-131072, 65536, 131072, -65536, 262144};
+        const float want_sent_e[rows_e] = {-1.0f, 0.5f, 1.0f, -0.5f, 2.0f};
+        uint8_t *d_w4, *d_w8; void* d_act_e; int32_t *d_bounds_e, *d_blk_e, *d_tok_e; float *d_wt_e, *d_edge;
+        ck(cudaMalloc(&d_w4, h_w4.size()), "malloc"); ck(cudaMemcpy(d_w4, h_w4.data(), h_w4.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_w8, h_w8.size()), "malloc"); ck(cudaMemcpy(d_w8, h_w8.data(), h_w8.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_act_e, h_act_e.size()), "malloc");
+        ck(cudaMemcpy(d_act_e, h_act_e.data(), h_act_e.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_bounds_e, h_bounds_e.size() * 4), "malloc");
+        ck(cudaMemcpy(d_bounds_e, h_bounds_e.data(), h_bounds_e.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_blk_e, (n_e + 1) * 4), "malloc");
+        ck(cudaMalloc(&d_tok_e, h_tok_e.size() * 4), "malloc");
+        ck(cudaMemcpy(d_tok_e, h_tok_e.data(), h_tok_e.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_wt_e, h_wt_e.size() * 4), "malloc");
+        ck(cudaMemcpy(d_wt_e, h_wt_e.data(), h_wt_e.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&d_edge, (size_t) (n_dst_e + 1) * 4), "malloc");
+        struct EdgeCase { bool w4; int offset; const char* name; };
+        const EdgeCase cases[] = {
+            {true, 0, "w4 aligned tail"},
+            {true, 1, "w4 unaligned scalar"},
+            {false, 0, "mxfp8 aligned tail"},
+        };
+        bool edge_ok = true;
+        std::vector<float> h_edge((size_t) n_dst_e);
+        for (const EdgeCase& c : cases) {
+            if (c.w4) mx::plan_blocks_w4(d_bounds_e, n_e, d_blk_e, nullptr);
+            else      mx::plan_blocks(d_bounds_e, n_e, d_blk_e, nullptr);
+            float* dst_ptr = d_edge + c.offset;
+            ck(cudaMemset(dst_ptr, 0, (size_t) n_dst_e * 4), "zero");
+            for (int t = 0; t < rows_e; ++t)
+                ck(cudaMemcpy(dst_ptr + (size_t) t * ld_e + R_e, &sent_e[t], 4, cudaMemcpyHostToDevice), "cp sent");
+            mx::Product pe{};
+            pe.base = c.w4 ? d_w4 : d_w8;
+            pe.stride = c.w4 ? w4_stride : w8_stride;
+            pe.w_rows = R_e; pe.w_cols = C_e; pe.n = n_e;
+            pe.act = d_act_e; pe.act_rows = pairs_e;
+            pe.bounds = d_bounds_e; pe.blk_off = d_blk_e;
+            pe.blocks = c.w4 ? mx::max_blocks_w4(pairs_e, n_e) : mx::max_blocks(pairs_e, n_e);
+            pe.dst_tok = d_tok_e; pe.dst_weights = d_wt_e; pe.dst_rows = rows_e;
+            pe.dst = dst_ptr; pe.ld_dst = ld_e; pe.w_mxfp4 = c.w4;
+            mx::run(pe, nullptr);
+            ck(cudaDeviceSynchronize(), "scatter-add edge");
+            ck(cudaMemcpy(h_edge.data(), dst_ptr, (size_t) n_dst_e * 4, cudaMemcpyDeviceToHost), "cp edge");
+            bool ok = true;
+            for (int t = 0; t < rows_e && ok; ++t) {
+                for (int r = 0; r < R_e && ok; ++r)
+                    ok = h_edge[(size_t) t * ld_e + r] == want_e[t];
+                ok = ok && h_edge[(size_t) t * ld_e + R_e] == want_sent_e[t];
+            }
+            if (!ok) {
+                std::printf("  weighted scatter-add edge %s: DIFFERS\n", c.name);
+                edge_ok = false;
+            }
+        }
+        std::printf("moe_mxfp8 weighted scatter-add edge cases (clamp/wrap/NaN/inf/tail/unaligned/mxfp8): %s\n",
+                    edge_ok ? "PASS" : "FAIL");
+        for (void* q : {(void*) d_w4, (void*) d_w8, d_act_e, (void*) d_bounds_e, (void*) d_blk_e,
+                        (void*) d_tok_e, (void*) d_wt_e, (void*) d_edge})
+            cudaFree(q);
+        if (!edge_ok) { std::printf("FAIL weighted scatter-add edge cases!\n"); return 1; }
     }
     mxfp4_bench();
     colmajor_bench();
