@@ -398,6 +398,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     Impl::Lane& ln = m.lane[lane];
     const bool keep = ln.base != nullptr;   // hold()'s buffers fit any picture
     if (!keep && !ln.open(m.carve(nullptr, n).bytes, err)) return false;
+    const core::OnDevice on(ln.dev);
     const Impl::Region r = m.carve(ln.base, n);
     const cudaStream_t s = ln.s, cs = ln.cs;
     cudaEvent_t(&ready)[2] = ln.ready;
