@@ -368,6 +368,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return cudaMemcpyAsync((void*) p.up_ptrs, up[r].data(), up[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync((void*) p.dn_ptrs, dn[r].data(), dn[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync(p.pf_mask, mask[r].data(), mask[r].size(), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+               cudaMemsetAsync(p.picks, 0, picks_bytes(g), st) == cudaSuccess &&
                cudaStreamSynchronize(st) == cudaSuccess;
     };
     worker.run_pair([&] { u0 = upload_tabs(0); }, [&] { u1 = upload_tabs(1); });
@@ -393,10 +394,15 @@ bool TpPromptPath::end(std::string& err) {
     if (!holds_room()) return true;
     began_ = lent_ = false;
     TpWorker& worker = m_.tp_worker();
+    const Geometry& g = m_.local_geo();
+    std::vector<int32_t> picks[2];
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
         if (tp_->rk[r].moe_st) cudaStreamSynchronize(tp_->rk[r].moe_st);
         if (tp_->rk[r].copy) cudaStreamSynchronize(tp_->rk[r].copy);
+        picks[r].assign((size_t) g.n_moe * g.n_expert, 0);
+        if (cudaMemcpy(picks[r].data(), tp_->rk[r].picks, picks_bytes(g), cudaMemcpyDeviceToHost) != cudaSuccess)
+            picks[r].clear();
         free_rank_pf(tp_->rk[r]);
     };
     if (worker.active()) worker.run_pair([&] { cleanup(0); }, [&] { cleanup(1); });
@@ -405,7 +411,10 @@ bool TpPromptPath::end(std::string& err) {
     tp_->pass_rows.clear();
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
-    if (!ex->reclaim(worker, err, true)) return false;
+    // Each card counted the pairs it computed; together they are the prompt's choices. No choices: a plain restore.
+    const bool counted = !picks[0].empty() && picks[0].size() == picks[1].size();
+    for (size_t i = 0; counted && i < picks[0].size(); ++i) picks[0][i] += picks[1][i];
+    if (!ex->reclaim(worker, err, true, counted ? picks[0].data() : nullptr)) return false;
     ex->grow(worker);
     if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
     bool s0 = false, s1 = false;
@@ -642,6 +651,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const PictureR
                             cudaEventRecord(p.done[l & 1], st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                         }
+                        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, st);
                         start_lat_ar(w.ex_rows);
                     }
                 } else {
@@ -731,6 +741,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const PictureR
                             cudaEventRecord(p.done[l & 1], p.moe_st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                         }
+                        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, p.moe_st);
                         cudaEventRecord(p.moe_done, p.moe_st);
                         gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
                         cudaStreamWaitEvent(st, p.moe_done, 0);
