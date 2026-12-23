@@ -6,9 +6,11 @@
 //      differences), plus exact greedy identity for --spec 4 against --spec 0 (full and split 32-row windows).
 //   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
-//   4) Pictures (a pack with an image encoder): a prompt given as its tokens' embedding rows, whole or as pictures between
-//      its text in one read, answers with the tokens' own bits in decode windows and in the prompt path, both cards encode a picture to the same bits, and the room the
-//      encoder borrowed is back with the experts once a window decodes.
+//   4) Pictures (a pack with an image encoder): a prompt given as its tokens' embedding rows, whole, after some text or as
+//      pictures between its text in one read, answers with the bits of its tokens read in the same parts, in decode windows
+//      and in the prompt path; both cards encode a picture to the same bits, and the room the encoder borrowed is back with
+//      the experts once a window decodes. With live promotion the answer depends on where the experts are by then, so the
+//      reference there is a second start given the same requests, its tokens and no picture encoded.
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
@@ -334,8 +336,9 @@ bool run_fixture_spec(bm::ModelSession& sess, const std::string& name, const std
 }
 
 // The prompt as picture rows (its tokens' embeddings, `lead` of them read as tokens first), then its last token's logits.
+// `as_tokens` reads the rows' part as tokens too: the reference of the same two reads.
 bool run_fixture_rows(bm::ModelSession& sess, const m5::Mistral5Model& m, const std::string& name,
-                      const std::vector<int32_t>& prompt, int lead, FixtureResult& out) {
+                      const std::vector<int32_t>& prompt, int lead, FixtureResult& out, bool as_tokens = false) {
     const int E = m.geo().n_embd, n = (int) prompt.size() - 1;
     const uint16_t* table = m.embedding_host();
     std::vector<float> rows((size_t) (n - lead) * E);
@@ -355,7 +358,15 @@ bool run_fixture_rows(bm::ModelSession& sess, const m5::Mistral5Model& m, const 
         pr.n_tokens = lead;
         r = sess.prefill_chunk(pr);
     }
-    if (r.ok()) r = sess.prefill_embeddings(rows.data(), n - lead, lead, {});
+    if (r.ok() && as_tokens) {
+        bm::PrefillRequest pr;
+        pr.tokens = prompt.data() + lead;
+        pr.n_tokens = n - lead;
+        pr.pos = lead;
+        r = sess.prefill_chunk(pr);
+    } else if (r.ok()) {
+        r = sess.prefill_embeddings(rows.data(), n - lead, lead, {});
+    }
     if (r.ok()) {
         bk::SamplerParams sp;
         sp.greedy = true;
@@ -683,7 +694,7 @@ int main(int argc, char** argv) {
     std::vector<FixtureResult> tp_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
-    FixtureResult rows_short, rows_long, rows_live, mixed_short, mixed_long, mixed_bare;
+    FixtureResult rows_short, rows_long, rows_split, rows_live, split_frozen, split_live, mixed_short, mixed_long, mixed_bare;
     bool same_frozen = false, same_live = false;
     double enc_ms[2] = {}, enc_live_ms[2] = {};
     uint64_t on_cards = 0, on_cards_lent = 0, on_cards_after = 0;
@@ -733,6 +744,9 @@ int main(int argc, char** argv) {
         if (vision && (!run_fixture_rows(sess, m, "conv", conv_ids, 0, rows_short) ||
                        !run_fixture_rows(sess, m, "pp16384", pp16k, 0, rows_long) || !check_encode(sess, same_frozen, enc_ms)))
             return 1;
+        if (vision && (!run_fixture_rows(sess, m, "split pp16384", pp16k, 20, split_frozen, true) ||
+                       !run_fixture_rows(sess, m, "split pp16384", pp16k, 20, rows_split)))
+            return 1;
         // pictures that start and end inside a window and inside a card's own rows, one across both cards' rows, one at
         // the read's end; `bare` leaves the pictures' rows out, so it must answer differently
         const int nc = (int) conv_ids.size() - 1, np = (int) pp16k.size() - 1;
@@ -748,6 +762,14 @@ int main(int argc, char** argv) {
 
     // ---- Pass 3: tensor mode, live dynamic promotion (64K context) ----
     std::printf("=== mistral5_tp2_parity: Pass 3 (tensor mode, live dynamic promotion) ===\n");
+    const auto live_requests = [&](bm::ModelSession& sess, std::vector<FixtureResult>& out, std::vector<int32_t>& spec,
+                                   std::vector<float>& spec_logits1) {
+        return run_fixture_plain(sess, n_vocab, "live:conv", conv_ids, n_gen_short, true, out[0]) &&
+               run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 4, spec, &spec_logits1, n_vocab) &&
+               run_fixture_plain(sess, n_vocab, "live:struct", struct_ids, n_gen_short, true, out[1]) &&
+               run_fixture_plain(sess, n_vocab, "live:prose", prose_ids, n_gen_short, true, out[2]) &&
+               run_fixture_plain(sess, n_vocab, "live:pp16384", pp16k, n_gen_pp, true, out[3]);
+    };
     {
         bm::Started st;
         bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, false, -1, vision), st);
@@ -756,13 +778,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         bm::ModelSession& sess = *st.sessions.front();
-        if (!run_fixture_plain(sess, n_vocab, "live:conv", conv_ids, n_gen_short, true, tp_live[0]) ||
-            !run_fixture_spec(sess, "live:conv", conv_ids, n_gen_short, 4, live_spec_conv, &live_spec_logits1, n_vocab) ||
-            !run_fixture_plain(sess, n_vocab, "live:struct", struct_ids, n_gen_short, true, tp_live[1]) ||
-            !run_fixture_plain(sess, n_vocab, "live:prose", prose_ids, n_gen_short, true, tp_live[2]) ||
-            !run_fixture_plain(sess, n_vocab, "live:pp16384", pp16k, n_gen_pp, true, tp_live[3])) {
-            return 1;
-        }
+        if (!live_requests(sess, tp_live, live_spec_conv, live_spec_logits1)) return 1;
         if (vision) {   // full cards: the pictures' room is lent, stays out through the text before them, and comes back
             const auto& m = static_cast<const m5::Mistral5Model&>(*st.model);
             on_cards = m.tp_experts()->gpu_bytes(-1);
@@ -771,6 +787,21 @@ int main(int argc, char** argv) {
             if (!run_fixture_rows(sess, m, "live:pp16384", pp16k, 20, rows_live)) return 1;
             on_cards_after = m.tp_experts()->gpu_bytes(-1);
         }
+    }
+    if (vision) {
+        bm::Started st;
+        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, false, -1, vision), st);
+        if (!r.ok()) {
+            std::printf("tensor live start failed: %s\n", r.message.c_str());
+            return 1;
+        }
+        bm::ModelSession& sess = *st.sessions.front();
+        std::vector<FixtureResult> again(4);
+        std::vector<int32_t> spec;
+        std::vector<float> spec_logits1;
+        if (!live_requests(sess, again, spec, spec_logits1) ||
+            !run_fixture_rows(sess, static_cast<const m5::Mistral5Model&>(*st.model), "live:pp16384", pp16k, 20, split_live, true))
+            return 1;
     }
 
     bool all_ok = true;
@@ -871,19 +902,19 @@ int main(int argc, char** argv) {
     }
 
     if (vision) {
-        const auto check_rows = [&](const char* nm, const FixtureResult& ref, const FixtureResult& got, bool exact) {
+        const auto check_rows = [&](const char* nm, const FixtureResult& ref, const FixtureResult& got) {
             const ParityStats s = compare_fixture(ref, got);
-            const bool pass = exact ? ref.logits0 == got.logits0
-                                    : s.nan_count == 0 && s.kl_div <= 0.20 && s.top8_overlap >= 6 && s.cosine >= 0.96 && s.max_abs <= 4.5;
-            std::printf("  rows   %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d%s -> %s\n", nm, s.cosine, s.kl_div,
-                        s.top8_overlap, s.max_abs, s.top1_match, exact ? " (exact)" : "", pass ? "PASS" : "FAIL");
+            const bool pass = s.nan_count == 0 && ref.logits0 == got.logits0;
+            std::printf("  rows   %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d (exact) -> %s\n", nm, s.cosine, s.kl_div,
+                        s.top8_overlap, s.max_abs, s.top1_match, pass ? "PASS" : "FAIL");
             if (!pass) all_ok = false;
         };
-        check_rows("conv", tp_frozen[0], rows_short, true);
-        check_rows("pp16384", tp_frozen[3], rows_long, true);
-        check_rows("live:pp", tp_live[3], rows_live, false);
-        check_rows("mix:cnv", tp_frozen[0], mixed_short, true);
-        check_rows("mix:pp", tp_frozen[3], mixed_long, true);
+        check_rows("conv", tp_frozen[0], rows_short);
+        check_rows("pp16384", tp_frozen[3], rows_long);
+        check_rows("spl:pp", split_frozen, rows_split);
+        check_rows("live:pp", split_live, rows_live);
+        check_rows("mix:cnv", tp_frozen[0], mixed_short);
+        check_rows("mix:pp", tp_frozen[3], mixed_long);
         if (mixed_bare.logits0 == mixed_long.logits0) {
             std::printf("  rows   mix:pp : the pictures' rows were not read -> FAIL\n");
             all_ok = false;
