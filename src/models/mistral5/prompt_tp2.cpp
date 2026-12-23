@@ -415,7 +415,7 @@ bool TpPromptPath::end(std::string& err) {
     return true;
 }
 
-bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const float* embeds, int& rows, int64_t pos0,
+bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const PictureRows& pics, int& rows, int64_t pos0,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
@@ -460,8 +460,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const float* e
         const int64_t p0 = at(s);
         m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].staged); },
                                 [&] { cudaEventSynchronize(tp_->rk[1].staged); });
-        for (int i = 0; i < nr; ++i) {   // a picture row's token is [IMG], as the MTP block's cache reads it
-            tp_->io_h[i] = tokens ? tokens[(size_t) s * R + i] : g.img_token;
+        for (int i = 0; i < nr; ++i) {
+            tp_->io_h[i] = tokens[(size_t) s * R + i];
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
         }
         int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * vr;
@@ -476,12 +476,9 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, const float* e
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
             const int r0 = sp ? sp_plans[(size_t) s].row0(r) : 0, own = sp ? sp_plans[(size_t) s].own_rows(r) : nr;
-            if (embeds) {   // through w.hn, dead until the readout: the next chunk's copy waits on the stream
-                cudaMemcpyAsync(p.w.hn, embeds + ((size_t) s * R + r0) * E, (size_t) own * E * 4, cudaMemcpyHostToDevice, st);
-                replicate_streams(p.w.hn, own, E, p.w.streams, st);
-            } else {
-                embed_streams(m_.embedding(), p.w.io + r0, own, E, p.w.streams, st);
-            }
+            embed_streams(m_.embedding(), p.w.io + r0, own, E, p.w.streams, st);
+            // through w.hn, dead until the readout: the next chunk's copy waits on the stream
+            pics.to_streams(p0 + r0, own, E, p.w.hn, p.w.streams, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }

@@ -766,9 +766,9 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     }
 }
 
-// `embeds` (host rows) stand in for the tokens' embeddings, launched direct.
+// `pics`: the pictures among the rows, launched direct.
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div, const float* embeds) {
+                          bool exact_logits, bool div, const PictureRows* pics) {
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
@@ -782,7 +782,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     ++stage_n_;
     int32_t* io_slot = io_h_ + (size_t) slot * 2 * w_.R;
     for (int i = 0; i < rows; ++i) {
-        io_slot[i] = tokens ? tokens[i] : g_.img_token;
+        io_slot[i] = tokens[i];
         io_slot[w_.R + i] = (int32_t) (pos0 + i);
     }
     keep_h_[slot] = keep_mode;
@@ -894,7 +894,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             mode = Mode::Direct;
         } else { err = !cap0 ? e0 : e1; return false; }
     }
-    if (embeds) mode = Mode::Direct;   // a graph starts from the tokens; the capture above loaded this shape's kernels
+    if (pics) mode = Mode::Direct;   // a graph starts from the tokens; the capture above loaded this shape's kernels
     if (mode == Mode::Direct) window_cold_ = true;
 
     bool ok0 = false, ok1 = false;
@@ -907,7 +907,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         if (head > 0) cudaMemcpyAsync(keep_d_[rank], keep_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(sev, st);
         // before the gate: this kernel's first load must not leave the peer spinning in its first exchange
-        try { if (embeds) rows_to_streams_tp2(rank, embeds, rows); }
+        try { if (pics) picture_window_tp2(rank, *pics, pos0, rows); }
         catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode launch gate aborted"; return false; }
         try {
@@ -916,7 +916,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                if (!embeds) embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (!pics) embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
@@ -942,8 +942,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0;
-    win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
-    if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+    win_tok_.assign(tokens, tokens + rows);
     return !ex->failed(err);
 }
 

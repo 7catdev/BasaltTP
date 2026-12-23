@@ -1,5 +1,5 @@
-// src/models/mistral5/session_tp2_prompt.cpp - a --gpu-mode tensor session's prompt read (tokens or a picture's rows, the
-// prompt path or decode windows), its pictures' encode on one card or both, and the room the experts lend for it.
+// src/models/mistral5/session_tp2_prompt.cpp - a --gpu-mode tensor session's prompt read (its text and pictures together,
+// in the prompt path or decode windows), its pictures' encode on one card or both, and the room the experts lend for it.
 #include "models/mistral5/session_internal.hpp"
 
 #include <cuda_runtime.h>
@@ -79,38 +79,45 @@ model::Result Session::encode_images_tp2(ImageRead* reads, int n) {
     return {};
 }
 
-// A window's picture rows to a card's streams in place of its tokens' embeddings.
-void Session::rows_to_streams_tp2(int rank, const float* embeds, int rows) {
-    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    Work& w = rank == 0 ? w_ : r1_.w;
-    if (cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)
-        throw std::runtime_error("cannot copy the picture's rows");
-    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
+void PictureRows::to_streams(int64_t pos, int rows, int width, float* scratch, float* streams, cudaStream_t st) const {
+    in(pos, rows, width, [&](int at, const float* x, int count) {
+        float* dev = scratch + (size_t) at * width;
+        if (cudaMemcpyAsync(dev, x, (size_t) count * width * 4, cudaMemcpyHostToDevice, st) != cudaSuccess)
+            throw std::runtime_error("cannot copy the picture's rows");
+        replicate_streams(dev, count, width, streams + (size_t) at * kStreams * width, st);
+    });
 }
 
-bool Session::prefill_tp2(const int32_t* tokens, const float* embeds, int n_rows, int64_t pos,
-                          const model::PrefillCallbacks& cb, std::string& err) {
-    if (!settle(pos, err)) return false;
-    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-    if (tokens) m_.draft_ctx(tokens, n_rows, -1, stream_);
+// A window with pictures among its rows to a card's streams.
+void Session::picture_window_tp2(int rank, const PictureRows& pics, int64_t pos0, int rows) {
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
+    Work& w = rank == 0 ? w_ : r1_.w;
+    embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+    pics.to_streams(pos0, rows, g_.n_embd, w.hn, w.streams, st);
+}
+
+bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
+    const PictureRows pics{r.images, r.n_images};
+    if (!settle(r.pos, err)) return false;
+    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);
     int done = 0;
     bool windows = false;
-    for (int t0 = 0; t0 < n_rows;) {
-        if (cb.stop && cb.stop()) break;
-        const int64_t at = pos + t0;
-        const int32_t* tk = tokens ? tokens + t0 : nullptr;
-        const float* em = embeds ? embeds + (size_t) t0 * g_.n_embd : nullptr;
-        int n = n_rows - t0;
+    for (int t0 = 0; t0 < r.n_tokens;) {
+        if (r.stop && r.stop()) break;
+        const int64_t at = r.pos + t0;
+        const int32_t* tk = r.tokens + t0;
+        int n = r.n_tokens - t0;
         if (t0 > 0 && !settle(at, err)) return false;
         const bool tail = n <= chunk_from();
         if (windows || tail) {
             // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions. The image encoder's
-            // loan stays out: the text before a picture is short, and the picture's rows read in that room next.
+            // loan stays out over a short read: the conversation's first decode window gives it back.
             if (tp_prompt_->began() && !prompt_end(err)) return false;
             n = std::min(w_.R, n);
-            if (!forward_tp2(tk, n, at, 0, 0, err, false, false, em)) return false;
+            if (!forward_tp2(tk, n, at, 0, 0, err, false, false, pics.any(at, n) ? &pics : nullptr)) return false;
         } else {
-            if (!tp_prompt_->run_pass(*this, tk, em, n, at, cb.stop, windows, err)) {
+            if (!tp_prompt_->run_pass(*this, tk, pics, n, at, r.stop, windows, err)) {
                 if (err == "cancelled") {
                     err.clear();
                     break;
@@ -119,13 +126,12 @@ bool Session::prefill_tp2(const int32_t* tokens, const float* embeds, int n_rows
             }
             if (windows) continue;   // retry this slice in decode windows
         }
-        if (tk) hist_.insert(hist_.end(), tk, tk + n);
-        else hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+        hist_.insert(hist_.end(), tk, tk + n);
         t0 += n;
         done = t0;
-        if (cb.progress && (n > w_.R || t0 % (64 * w_.R) == 0 || t0 == n_rows)) {
+        if (r.progress && (n > w_.R || t0 % (64 * w_.R) == 0 || t0 == r.n_tokens)) {
             m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
-            cb.progress(t0);
+            r.progress(t0);
         }
     }
     head_rows_ = 0;
@@ -138,7 +144,7 @@ bool Session::prefill_tp2(const int32_t* tokens, const float* embeds, int n_rows
         err = "tensor-mode prompt sync failed";
         return false;
     }
-    if (done == n_rows) stale_ = false;
+    if (done == r.n_tokens) stale_ = false;
     return true;
 }
 

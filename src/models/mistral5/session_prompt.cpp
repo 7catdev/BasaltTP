@@ -142,7 +142,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (m_.tp2()) {
-        if (!prefill_tp2(r.tokens, nullptr, r.n_tokens, r.pos, r, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
     }
     struct StopScope {
@@ -281,16 +281,20 @@ void Session::images_done() { m_.encoder().release(); }
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
+    if (m_.tp2()) {   // a read of its [IMG] tokens with the rows in their place
+        const std::vector<int32_t> ids((size_t) n_rows, g_.img_token);
+        const model::PrefillImageSpan span{pos, rows, n_rows, {}};
+        model::PrefillRequest r;
+        r.tokens = ids.data(), r.n_tokens = n_rows, r.pos = pos;
+        r.images = &span, r.n_images = 1;
+        return prefill_chunk(r);
+    }
+    if (stale_ && pos > 0) return stale();
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;
-    if (m_.tp2()) {
-        if (!prefill_tp2(nullptr, rows, n_rows, pos, {}, err)) return {model::Status::Error, "mistral5: " + err};
-        return {};
-    }
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;

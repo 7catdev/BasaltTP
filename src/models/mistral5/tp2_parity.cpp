@@ -6,8 +6,8 @@
 //      differences), plus exact greedy identity for --spec 4 against --spec 0 (full and split 32-row windows).
 //   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
-//   4) Pictures (a pack with an image encoder): a prompt given as its tokens' embedding rows answers with the tokens' own
-//      bits in decode windows and in the prompt path, both cards encode a picture to the same bits, and the room the
+//   4) Pictures (a pack with an image encoder): a prompt given as its tokens' embedding rows, whole or as pictures between
+//      its text in one read, answers with the tokens' own bits in decode windows and in the prompt path, both cards encode a picture to the same bits, and the room the
 //      encoder borrowed is back with the experts once a window decodes.
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
@@ -29,6 +29,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -375,6 +376,55 @@ bool run_fixture_rows(bm::ModelSession& sess, const m5::Mistral5Model& m, const 
     return r.ok();
 }
 
+// The prompt in one read, the rows [a, b) of each of `parts` as pictures (their tokens' embeddings under [IMG] tokens), then
+// its last token's logits.
+bool run_fixture_mixed(bm::ModelSession& sess, const m5::Mistral5Model& m, const std::string& name,
+                       const std::vector<int32_t>& prompt, const std::vector<std::pair<int, int>>& parts, FixtureResult& out) {
+    const int E = m.geo().n_embd, n = (int) prompt.size() - 1;
+    const uint16_t* table = m.embedding_host();
+    std::vector<int32_t> ids = prompt;
+    std::vector<std::vector<float>> rows;
+    std::vector<bm::PrefillImageSpan> spans;
+    for (const auto& [a, b] : parts) {
+        std::vector<float>& x = rows.emplace_back((size_t) (b - a) * E);
+        for (int i = a; i < b; ++i) {
+            for (int j = 0; j < E; ++j) {
+                const uint32_t u = (uint32_t) table[(size_t) prompt[(size_t) i] * E + j] << 16;
+                std::memcpy(&x[(size_t) (i - a) * E + j], &u, 4);
+            }
+            ids[(size_t) i] = m.geo().img_token;
+        }
+        spans.push_back({a, x.data(), b - a, {}});
+    }
+    out.name = name;
+    out.logits0.assign((size_t) m.geo().n_vocab, 0.0f);
+    out.tokens.clear();
+    sess.kv_trim(0);
+    bm::PrefillRequest pr;
+    pr.tokens = ids.data(), pr.n_tokens = n;
+    pr.images = spans.data(), pr.n_images = (int) spans.size();
+    bm::Result r = sess.prefill_mixed_images() ? sess.prefill_chunk(pr)
+                                               : bm::Result{bm::Status::Error, "the session does not read text and pictures together"};
+    if (r.ok()) {
+        bk::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        sp.seed = 1;
+        int32_t next = -1;
+        bm::DecodeRequest dr;
+        dr.tokens = &prompt.back();
+        dr.n_tokens = 1;
+        dr.pos = n;
+        dr.next_token = &next;
+        dr.sampling = &sp;
+        dr.logits = out.logits0.data();
+        r = sess.decode_window(dr);
+        out.tokens.push_back(next);
+    }
+    if (!r.ok()) std::printf("[%s mixed] failed: %s\n", name.c_str(), r.message.c_str());
+    return r.ok();
+}
+
 // A w x h picture as a 24-bit BMP file.
 std::vector<uint8_t> synth_bmp(int w, int h, int seed) {
     const uint32_t line = (uint32_t) (w * 3 + 3) / 4 * 4, size = 54 + line * (uint32_t) h;
@@ -633,7 +683,7 @@ int main(int argc, char** argv) {
     std::vector<FixtureResult> tp_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
-    FixtureResult rows_short, rows_long, rows_live;
+    FixtureResult rows_short, rows_long, rows_live, mixed_short, mixed_long, mixed_bare;
     bool same_frozen = false, same_live = false;
     double enc_ms[2] = {}, enc_live_ms[2] = {};
     uint64_t on_cards = 0, on_cards_lent = 0, on_cards_after = 0;
@@ -683,6 +733,17 @@ int main(int argc, char** argv) {
         if (vision && (!run_fixture_rows(sess, m, "conv", conv_ids, 0, rows_short) ||
                        !run_fixture_rows(sess, m, "pp16384", pp16k, 0, rows_long) || !check_encode(sess, same_frozen, enc_ms)))
             return 1;
+        // pictures that start and end inside a window and inside a card's own rows, one across both cards' rows, one at
+        // the read's end; `bare` leaves the pictures' rows out, so it must answer differently
+        const int nc = (int) conv_ids.size() - 1, np = (int) pp16k.size() - 1;
+        if (vision && (!run_fixture_mixed(sess, m, "conv", conv_ids, {{3, nc / 2}, {nc / 2 + 5, nc - 2}}, mixed_short) ||
+                       !run_fixture_mixed(sess, m, "pp16384", pp16k, {{37, 1101}, {1102, 3000}, {7001, 9300}, {np - 700, np}}, mixed_long)))
+            return 1;
+        if (vision) {
+            std::vector<int32_t> blank = pp16k;
+            std::fill(blank.begin() + (np - 700), blank.begin() + np, m.geo().img_token);
+            if (!run_fixture_plain(sess, n_vocab, "bare", blank, 1, false, mixed_bare)) return 1;
+        }
     }
 
     // ---- Pass 3: tensor mode, live dynamic promotion (64K context) ----
@@ -821,6 +882,12 @@ int main(int argc, char** argv) {
         check_rows("conv", tp_frozen[0], rows_short, true);
         check_rows("pp16384", tp_frozen[3], rows_long, true);
         check_rows("live:pp", tp_live[3], rows_live, false);
+        check_rows("mix:cnv", tp_frozen[0], mixed_short, true);
+        check_rows("mix:pp", tp_frozen[3], mixed_long, true);
+        if (mixed_bare.logits0 == mixed_long.logits0) {
+            std::printf("  rows   mix:pp : the pictures' rows were not read -> FAIL\n");
+            all_ok = false;
+        }
         const bool back = on_cards_after >= on_cards;
         std::printf("  encode frozen : cards agree=%d, two pictures %.0f ms one after the other, %.0f ms side by side -> %s\n",
                     (int) same_frozen, enc_ms[0], enc_ms[1], same_frozen ? "PASS" : "FAIL");
