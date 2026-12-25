@@ -274,6 +274,8 @@ struct TpExpertStore::Impl {
         auto copy_rank = [&](int r, cudaStream_t st) {
             if (!bg_copy && wait_copy[r] && copy_done_ev[r])
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, copy_done_ev[r], 0), "copy wait", e[r]);
+            // done_ev precedes the last layer's merge, which reads the masks: place() has already waited for win_ev, and rank
+            // 0's window ends only after both ranks' merges have read them.
             else if (bg_copy && !done_ev[r].empty() && done_ev[r].back())
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, done_ev[r].back(), 0), "bg layer wait", e[r]);
             if (!ok[r]) return;
