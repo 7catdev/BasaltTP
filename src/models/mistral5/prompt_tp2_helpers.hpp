@@ -14,6 +14,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/tp_limits.hpp"
 
 #include <cublas_v2.h>
 
@@ -853,12 +854,12 @@ inline void most_cold_after(const std::vector<int>& c0_l, const std::vector<int>
     }
 }
 
-// Predict the post-lend staging growth (128 MiB segments after idle MTP cache) so lend() finishes in one round.
+// Predict the post-lend staging growth (`kTpSegBytes` segments after idle MTP cache) so lend() finishes in one round.
 inline void predict_lend_needs(const std::vector<int>& c0_l, const std::vector<int>& c1_l, int n_expert, uint64_t slot,
                                uint64_t own_b, uint64_t n0, uint64_t n1, uint64_t av0, uint64_t av1,
                                uint64_t mm0, uint64_t mm1, uint64_t& e0, uint64_t& e1) {
     const uint64_t av[2] = {av0, av1}, mm[2] = {mm0, mm1}, nl = (uint64_t) c0_l.size();
-    constexpr uint64_t kSeg = 128ull << 20;
+    constexpr uint64_t kSeg = (uint64_t) kTpSegBytes;
     e0 = n0; e1 = n1;
     for (int it = 0; it < 3 && nl > 0; ++it) {
         int d[2] = {0, 0};
