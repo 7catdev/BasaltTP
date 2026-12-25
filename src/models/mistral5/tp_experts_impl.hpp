@@ -759,35 +759,10 @@ struct TpExpertStore::Impl {
                 NM, NE, keep_main, lslots[r], slot_exp[r], slot, looks, stamp,
                 [&](int32_t s) { return live(r, s); }, [&](int l) { return blob_bytes(l); }, moves, ev_out);
         }
-        if (mtp && keep_mtp >= 0) {
-            const int l = NM;
-            const int64_t keep_lim = main_slots[r] + keep_mtp;
-            std::vector<int32_t> keep_s, free_s;
-            std::vector<int> res;
-            std::vector<uint8_t> kept_flag((size_t) NE, 0);
-            for (const int32_t s : lslots[r][(size_t) l]) {
-                if (s < keep_lim) keep_s.push_back(s);
-                if (live(r, s) && slot_exp[r][(size_t) s] >= 0) res.push_back(slot_exp[r][(size_t) s]);
-            }
-            std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
-                const size_t ia = (size_t) l * NE + a, ib = (size_t) l * NE + b;
-                return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
-            });
-            const size_t n_keep = std::min(res.size(), keep_s.size());
-            for (size_t i = 0; i < n_keep; ++i) kept_flag[(size_t) res[i]] = 1;
-            for (size_t i = n_keep; i < res.size(); ++i)
-                ev_out.push_back(tp_ex_homes::EvictSrc{slot[(size_t) l * NE + res[i]], l, res[i], blob_bytes(l)});
-            for (const int32_t s : keep_s) {
-                const int32_t x = slot_exp[r][(size_t) s];
-                if (x < 0 || !kept_flag[(size_t) x]) free_s.push_back(s);
-            }
-            size_t fi = 0;
-            for (size_t i = 0; i < n_keep; ++i) {
-                const int32_t from = slot[(size_t) l * NE + res[i]];
-                if (from < keep_lim) continue;
-                moves.emplace_back(from, free_s[fi++]);
-            }
-        }
+        if (mtp && keep_mtp >= 0)
+            tp_ex_async::plan_mtp_compact(
+                NM, NE, main_slots[r] + keep_mtp, lslots[r][(size_t) NM], slot_exp[r], slot, looks, stamp,
+                [&](int32_t s) { return live(r, s); }, blob_bytes(NM), moves, ev_out);
     }
 
     void apply_compact(int r, const std::vector<std::pair<int32_t, int32_t>>& moves,
