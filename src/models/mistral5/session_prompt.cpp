@@ -166,7 +166,10 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    if (!m_.experts_off()) return 2 * kRows;
+    // TP=2 decode windows are verify_rows() wide (32 with MTP, 2x single-card kRows) and TpPromptPath lends/refills
+    // both cards; 20 windows matches the single-card 20 * kRows crossover (640 with MTP, 320 without).
+    return m_.tp2() ? 20 * m_.verify_rows() : kCopiedFrom;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

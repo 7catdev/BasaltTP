@@ -446,10 +446,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         int64_t most = 1;
         for (const Seg& sg : segs_) {
             const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
+            const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg.keys, 1)));
+            for (int r0 = 0; r0 < sg.rows; r0 += pass) {
+                const int n = std::min(pass, sg.rows - r0);
+                idx_scores(w.qf + (size_t) (sg.row0 + r0) * H * g_.idx_dim, w.qw + (size_t) (sg.row0 + r0) * H,
+                           pos + sg.row0 + r0, n, H, g_.top_k, sc, sg.keys, w.scores, sg.keys, stream_);
+                idx_topk(w.scores, sg.keys, pos + sg.row0 + r0, n, g_.top_k, sg.keys,
+                         w.sel + (size_t) (sg.row0 + r0) * g_.top_k, w.top_scr, stream_);
+            }
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);

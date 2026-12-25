@@ -131,17 +131,19 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.rw = f(P), w.lat = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
-    w.score_cap = std::max<int64_t>((int64_t) kSoloRows * context, (int64_t) 1 << 24);
+    w.score_cap = std::max<int64_t>((int64_t) kSoloRows * context, (int64_t) 1 << 23);
     w.pass = (int) std::min<int64_t>(R, std::max<int64_t>(kSoloRows, std::min<int64_t>(2048, w.score_cap / g.top_k)));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
 template <class A>
-void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool sp = false) {
+void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xln, A&& a, bool sp = false,
+                     int64_t score_keys = 0) {
     const Geometry& g = m.local_geo();
     const int64_t R = rows, E = g.n_embd, P = R * g.n_used, LT = g.n_latent;
+    const int64_t sk = score_keys > 0 ? std::min<int64_t>(score_keys, m.context()) : m.context();
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * E);
-    lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, sp ? sp_stream_rows(rows) : 0, sp);
+    lay_tp_pf_work(p.w, g, rows, sk, need_xln, a, sp ? sp_stream_rows(rows) : 0, sp);
     // In SP mode, w.xr/w.xa/p.xb/p.xb_slice only hold one slice (<= 2048 rows at R<=16384) and experts use w.proj +
     // fused scatter-add into w.lat, slashing dead_pool by ~500 MiB/card (keeping 256-row fallback room for tiny tails).
     const int64_t sl_cap = sp ? sp_slice_cap(rows) : R;
@@ -149,7 +151,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const size_t xq_b = mx::act_bytes(R, wide);
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
-    const size_t top_b = align256(std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, m.context()), 256));
+    const size_t top_b = align256(std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, sk), 256));
     const size_t xq_tot = std::max(xq_b, sc_b + sel_b + top_b);
     const size_t dead_sum = 2 * align256((size_t) sl_cap * E * 4) + 2 * align256((size_t) R * E * 4) +
                             align256((size_t) R * LT * 4) + align256(xq_tot) + align256((size_t) sl_cap * E * 2);
@@ -219,27 +221,28 @@ inline int64_t tp_pf_sync_elems(int rows, int E, bool sp) {
     return sp ? tp_sp_sync_elems(rows, E) : (int64_t) rows * (int64_t) E;
 }
 
-inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false) {
+inline uint64_t rank_work_bytes(const Mistral5Model& m, int rows, bool need_xln, bool sp = false,
+                                int64_t score_keys = 0) {
     TpRankPf tmp;
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, tmp, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, sp);
+    }, sp, score_keys);
     const uint64_t arena = core::cuda_malloc_bytes(off);
     const uint64_t sl_elems = (uint64_t) tp_pf_sync_elems(rows, m.local_geo().n_embd, sp);
     return arena + (sl_elems / 2) * 8 + 8 * kMiB;
 }
 
 inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, int stage_n, bool need_xln,
-                                 bool sp = false) {
+                                 bool sp = false, int64_t score_keys = 0) {
     uint64_t off = 0;
     alignas(256) static uint8_t mark[256];
     lay_tp_pf_arena(m, p, rows, need_xln, [&](size_t b) -> void* {
         off += align256(b);
         return mark;
-    }, sp);
+    }, sp, score_keys);
     uint8_t* arena = nullptr;
     if (const cudaError_t e = cudaMalloc((void**) &arena, off); e != cudaSuccess) return e;
     p.bufs.push_back(arena);
@@ -248,7 +251,7 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         uint8_t* ptr = arena + cur;
         cur += align256(b);
         return ptr;
-    }, sp);
+    }, sp, score_keys);
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
