@@ -12,6 +12,9 @@ struct TpSlotSplit {
     int64_t short_of[2] = {-1, -1};
 };
 
+// The caches' VRAM segments: the step a loan takes and returns (the cache rounds it up to the driver's granularity).
+constexpr int64_t kTpSegBytes = 32ll << 20;
+
 // Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
 constexpr int kAsyncStageSlots = 8;
 
@@ -130,11 +133,12 @@ inline uint64_t tp_homes_ram_bytes(const LayerVec& layers, int n_expert, const T
 }
 
 // Rounded allocation size for a LentStore chunk matching RamAllocation's 2 MiB padding and (when `slack` is true for
-// multi-segment chunks >= 256 MiB) 128 MiB VMM segment alignment + 1 segment of reuse headroom.
+// chunks >= 256 MiB) 128 MiB alignment + 128 MiB of headroom, so loans a few segments apart reuse one chunk.
 inline uint64_t tp_lent_alloc_bytes(uint64_t total, bool slack) {
     if (total == 0) return 0;
     constexpr uint64_t kSegAlign = 128ull << 20;
     constexpr uint64_t kRamPad = 2ull << 20;
+    static_assert(kSegAlign % (uint64_t) kTpSegBytes == 0);
     const uint64_t aligned = (slack && total >= (256ull << 20)) ? ((total + kSegAlign + kSegAlign - 1) & ~(kSegAlign - 1)) : total;
     return (aligned + kRamPad - 1) / kRamPad * kRamPad;
 }

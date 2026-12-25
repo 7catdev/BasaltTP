@@ -43,7 +43,6 @@ constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
 // Replacing a live home requires both a victim D2H writeback and an incoming H2D load, so homes mode uses slightly
 // higher admission hysteresis to curb transient swap churn once queued uses are retained across full async batches.
 constexpr int kHomeAdmitUses = 3, kHomeAdmitMargin = 4;
-constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a prompt borrows at a time
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
@@ -698,11 +697,11 @@ struct TpExpertStore::Impl {
             std::string e;
             on_rank(r, worker, [&] {
                 if (main_slots[r] > 0) {
-                    cache[r].set_segment_bytes(kSegBytes);
+                    cache[r].set_segment_bytes(kTpSegBytes);
                     ok = cache[r].open(main_slots[r], NM, NE, (int64_t) cfg.slot_bytes, e);
                 }
                 if (ok && mtp && mtp_slots[r] > 0) {
-                    mtp_cache[r].set_segment_bytes(kSegBytes);
+                    mtp_cache[r].set_segment_bytes(kTpSegBytes);
                     ok = mtp_cache[r].open(mtp_slots[r], 1, NE, (int64_t) cfg.slot_bytes, e);
                 }
             });

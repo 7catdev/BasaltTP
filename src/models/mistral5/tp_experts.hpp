@@ -25,7 +25,7 @@ class TpWorker;
 /// Owns:
 ///  - A shared pinned host RAM tier holding all routed experts (accessible by both cards and the shared CPU pool).
 ///  - Two segmented core::ExpertCache arenas per card (`cache_[r]` for main MoE layers, `mtp_cache_[r]` for the MTP
-///    layer when enabled, 128 MiB segments) holding disjoint hot experts across both cards. Prefill `lend(..., true)`
+///    layer when enabled, `kTpSegBytes` segments) holding disjoint hot experts across both cards. Prefill `lend(..., true)`
 ///    borrows unused `mtp_cache_` first with zero compaction before trimming main-layer depth; elastic KV `lend(..., false)`
 ///    trims only main-layer depth so the drafter's experts stay resident across the full context range.
 ///  - A single authoritative ownership table `owner_[l * n_expert + e]` in `{0=R0, 1=R1, 2=CPU}` that generates:
