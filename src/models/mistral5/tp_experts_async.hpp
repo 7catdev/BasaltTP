@@ -308,4 +308,40 @@ inline void plan_main_compact(int n_moe, int n_expert, int64_t keep_main,
     }
 }
 
+// Plans the drafter layer's compaction (`l`, its slots `ls`) below slot `keep_lim`: the hottest residents stay, those above
+// the limit move into its vacated slots, and the rest are evicted.
+template <class LiveFn>
+inline void plan_mtp_compact(int l, int n_expert, int64_t keep_lim, const std::vector<int32_t>& ls,
+                             const std::vector<int32_t>& slot_exp_r, const std::vector<int32_t>& slot_of,
+                             const std::vector<uint16_t>& looks, const std::vector<uint64_t>& stamp, LiveFn&& is_live,
+                             uint64_t blob_bytes, std::vector<std::pair<int32_t, int32_t>>& moves,
+                             std::vector<tp_ex_homes::EvictSrc>& ev_out) {
+    const size_t base = (size_t) l * n_expert;
+    std::vector<int32_t> keep_s, free_s;
+    std::vector<int> res;
+    std::vector<uint8_t> kept_flag((size_t) n_expert, 0);
+    for (const int32_t s : ls) {
+        if (s < keep_lim) keep_s.push_back(s);
+        if (is_live(s) && slot_exp_r[(size_t) s] >= 0) res.push_back(slot_exp_r[(size_t) s]);
+    }
+    std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
+        const size_t ia = base + a, ib = base + b;
+        return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
+    });
+    const size_t n_keep = std::min(res.size(), keep_s.size());
+    for (size_t i = 0; i < n_keep; ++i) kept_flag[(size_t) res[i]] = 1;
+    for (size_t i = n_keep; i < res.size(); ++i)
+        ev_out.push_back(tp_ex_homes::EvictSrc{slot_of[base + res[i]], l, res[i], blob_bytes});
+    for (const int32_t s : keep_s) {
+        const int32_t x = slot_exp_r[(size_t) s];
+        if (x < 0 || !kept_flag[(size_t) x]) free_s.push_back(s);
+    }
+    size_t fi = 0;
+    for (size_t i = 0; i < n_keep; ++i) {
+        const int32_t from = slot_of[base + res[i]];
+        if (from < keep_lim) continue;
+        moves.emplace_back(from, free_s[fi++]);
+    }
+}
+
 }  // namespace basalt::models::mistral5::tp_ex_async

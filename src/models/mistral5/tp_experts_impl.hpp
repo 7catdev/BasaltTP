@@ -43,7 +43,6 @@ constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
 // Replacing a live home requires both a victim D2H writeback and an incoming H2D load, so homes mode uses slightly
 // higher admission hysteresis to curb transient swap churn once queued uses are retained across full async batches.
 constexpr int kHomeAdmitUses = 3, kHomeAdmitMargin = 4;
-constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a prompt borrows at a time
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
@@ -222,7 +221,8 @@ struct TpExpertStore::Impl {
     }
     uint64_t all_layers_mask() const { return NL < 64 ? ((1ull << NL) - 1ull) : ~0ull; }
     void assign(int l, int e, int r, int32_t s) { const size_t idx = (size_t) l * NE + e; owner[idx] = (uint8_t) r; slot[idx] = s; slot_exp[r][(size_t) s] = e; dirty_mask |= (1ull << l); ++gen; }
-    void evict(int l, int e) { const size_t idx = (size_t) l * NE + e; if (owner[idx] == kCpu) return; slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; dirty_mask |= (1ull << l); ++gen; }
+    // An evicted expert earns its next promotion from zero uses (a refill can seat one with uses still pending).
+    void evict(int l, int e) { const size_t idx = (size_t) l * NE + e; if (owner[idx] == kCpu) return; slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; uses[idx] = 0; dirty_mask |= (1ull << l); ++gen; }
 
     // Incremental per-layer table rebuild (only layers in `mask`).
     void place(TpWorker& worker, uint64_t mask) {
@@ -273,6 +273,8 @@ struct TpExpertStore::Impl {
         auto copy_rank = [&](int r, cudaStream_t st) {
             if (!bg_copy && wait_copy[r] && copy_done_ev[r])
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, copy_done_ev[r], 0), "copy wait", e[r]);
+            // done_ev precedes the last layer's merge, which reads the masks: place() has already waited for win_ev, and rank
+            // 0's window ends only after both ranks' merges have read them.
             else if (bg_copy && !done_ev[r].empty() && done_ev[r].back())
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, done_ev[r].back(), 0), "bg layer wait", e[r]);
             if (!ok[r]) return;
@@ -695,11 +697,11 @@ struct TpExpertStore::Impl {
             std::string e;
             on_rank(r, worker, [&] {
                 if (main_slots[r] > 0) {
-                    cache[r].set_segment_bytes(kSegBytes);
+                    cache[r].set_segment_bytes(kTpSegBytes);
                     ok = cache[r].open(main_slots[r], NM, NE, (int64_t) cfg.slot_bytes, e);
                 }
                 if (ok && mtp && mtp_slots[r] > 0) {
-                    mtp_cache[r].set_segment_bytes(kSegBytes);
+                    mtp_cache[r].set_segment_bytes(kTpSegBytes);
                     ok = mtp_cache[r].open(mtp_slots[r], 1, NE, (int64_t) cfg.slot_bytes, e);
                 }
             });
@@ -759,35 +761,10 @@ struct TpExpertStore::Impl {
                 NM, NE, keep_main, lslots[r], slot_exp[r], slot, looks, stamp,
                 [&](int32_t s) { return live(r, s); }, [&](int l) { return blob_bytes(l); }, moves, ev_out);
         }
-        if (mtp && keep_mtp >= 0) {
-            const int l = NM;
-            const int64_t keep_lim = main_slots[r] + keep_mtp;
-            std::vector<int32_t> keep_s, free_s;
-            std::vector<int> res;
-            std::vector<uint8_t> kept_flag((size_t) NE, 0);
-            for (const int32_t s : lslots[r][(size_t) l]) {
-                if (s < keep_lim) keep_s.push_back(s);
-                if (live(r, s) && slot_exp[r][(size_t) s] >= 0) res.push_back(slot_exp[r][(size_t) s]);
-            }
-            std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
-                const size_t ia = (size_t) l * NE + a, ib = (size_t) l * NE + b;
-                return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
-            });
-            const size_t n_keep = std::min(res.size(), keep_s.size());
-            for (size_t i = 0; i < n_keep; ++i) kept_flag[(size_t) res[i]] = 1;
-            for (size_t i = n_keep; i < res.size(); ++i)
-                ev_out.push_back(tp_ex_homes::EvictSrc{slot[(size_t) l * NE + res[i]], l, res[i], blob_bytes(l)});
-            for (const int32_t s : keep_s) {
-                const int32_t x = slot_exp[r][(size_t) s];
-                if (x < 0 || !kept_flag[(size_t) x]) free_s.push_back(s);
-            }
-            size_t fi = 0;
-            for (size_t i = 0; i < n_keep; ++i) {
-                const int32_t from = slot[(size_t) l * NE + res[i]];
-                if (from < keep_lim) continue;
-                moves.emplace_back(from, free_s[fi++]);
-            }
-        }
+        if (mtp && keep_mtp >= 0)
+            tp_ex_async::plan_mtp_compact(
+                NM, NE, main_slots[r] + keep_mtp, lslots[r][(size_t) NM], slot_exp[r], slot, looks, stamp,
+                [&](int32_t s) { return live(r, s); }, blob_bytes(NM), moves, ev_out);
     }
 
     void apply_compact(int r, const std::vector<std::pair<int32_t, int32_t>>& moves,
