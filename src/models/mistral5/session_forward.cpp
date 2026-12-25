@@ -200,9 +200,19 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
+        const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
+        if (tc_scr && gdp_scan_tc_prompt_usable(w.proj, P, ab, lab, st, st, rows, s, w.go, tc_scr, tc_bytes)) {
+            if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
+            if (!gdp_scan_tc_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes)) {
+                gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+                gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+            }
+        } else {
+            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+            if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        }
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,

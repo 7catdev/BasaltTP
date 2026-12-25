@@ -13,6 +13,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -294,6 +295,8 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
+    gdp_tc_scr_ = nullptr;
+    gdp_tc_bytes_ = 0;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
@@ -529,10 +532,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
+    // Reserve scan-fork buffers first, then hand the remaining untouched loan prefix to GDP TC scratch so neither
+    // tail-carved loan region can overlap the other.
+    uint64_t after_fork = 0;
+    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, after_fork, err)) return false;
+    uint64_t loan_tc = 0;
+    if (!alloc_gdp_tc_buf(protect, after_fork, kMargin, loan_tc, err)) { free_all(); return false; }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    uint64_t untouched = 0;
-    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
+    const uint64_t untouched = after_fork > loan_tc ? after_fork - loan_tc : 0;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
