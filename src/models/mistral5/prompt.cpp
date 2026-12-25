@@ -13,6 +13,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -241,8 +242,10 @@ cudaError_t PromptPath::alloc_all() {
     // writing the update use xa beyond the scan output (attention has finished reading xa).
     const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
     const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
-    if (ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
-        input_bytes(g, R, true) <= 2 * half) {
+    own_scan_bufs_ = false;
+    inp_alias_ = ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+                 input_bytes(g, R, true) <= 2 * half;
+    if (inp_alias_) {
         route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
         act_ = reinterpret_cast<uint16_t*>(w_->upd);
         out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
@@ -292,7 +295,11 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
+    gdp_tc_scr_ = nullptr;
+    gdp_tc_bytes_ = 0;
     hold_ = false;
+    inp_alias_ = false;
+    own_scan_bufs_ = false;
 }
 
 int PromptPath::pass_limit() const { return kPassChunks; }
@@ -471,11 +478,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
-    // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
+    // If sharing saves the entire loan and outside VRAM fits staging/work/pass streams, protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings();
-    bufs_.left = protect ? 0 : loan;
+    const bool pd = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     stage_n_ = most;
+    const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
+    const uint64_t need_out = tier->free_floor() + staging_bytes() + prompt_work_bytes(g, rows_, m_.context(), true) +
+                              input_bytes(g, rows_, true) + kBlasWorkspace + kStageRoom + pass_est;
+    bool outside_ok = true;
+    if (!check_loan_outside(pd, loan, savings(), need_out, outside_ok, err)) {
+        free_all();
+        return false;
+    }
+    const bool protect = loan && loan <= savings() && outside_ok;
+    bufs_.left = protect ? 0 : loan;
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -516,9 +532,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
+    // Reserve scan-fork buffers first, then hand the remaining untouched loan prefix to GDP TC scratch so neither
+    // tail-carved loan region can overlap the other.
+    uint64_t after_fork = 0;
+    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, after_fork, err)) return false;
+    uint64_t loan_tc = 0;
+    if (!alloc_gdp_tc_buf(protect, after_fork, kMargin, loan_tc, err)) { free_all(); return false; }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    const uint64_t untouched = protect ? loan : bufs_.left;
+    const uint64_t untouched = after_fork > loan_tc ? after_fork - loan_tc : 0;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -920,10 +942,15 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
-    const Geometry& g = m_.geo();
-    const int NE = g.n_expert, LT = g.n_latent;
+void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
+    const int LT = m_.geo().n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+}
+
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),

@@ -36,7 +36,7 @@ constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-// The device bytes of plan()'s tensors, in plan()'s order: each one allocation. `missing` names the first tensor the pack lacks.
+// The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
     const Pack& pk;
     uint64_t bytes = 0;
@@ -47,7 +47,7 @@ struct Dense {
             if (missing.empty()) missing = name;
             return;
         }
-        bytes += core::cuda_malloc_bytes(t->bytes);
+        bytes += (t->bytes + 255) & ~uint64_t(255);
     }
     void ports(const std::string& b, const char* port) {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
@@ -207,66 +207,98 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
-    // the expert store (TpExpertStore::open): every expert in RAM, each card's slots in what its sums leave
-    uint64_t ram_total = 0, slot = 0;
+    // the expert store (TpExpertStore::open): full-RAM when it fits, else unbacked VRAM homes (+2 swap spares/shared dynamic layer)
+    uint64_t full_ram = 0, slot = 0;
     for (const ExpertLayer& e : experts) {
-        ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
+        full_ram += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
+    uint64_t ram_total = full_ram;
     const uint64_t lendable =
         (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
          !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
-    const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
-    int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
-    for (int r = 0; r < 2; ++r) {
-        model::CardMemory c;
-        c.device = ask.cards[(size_t) r].device;
-        c.role = r == 0 ? "main" : "tensor";
-        c.free = ask.cards[(size_t) r].free;
-        c.total = ask.cards[(size_t) r].total;
-        c.reserve = floor;
-        c.weights = d.bytes[r];
-        c.kv = cells - lendable + slot_fixed;
-        c.kv_full = cells + slot_fixed;
-        c.kv_per_token = cell_bytes(lg, kv, mtp);
-        c.workspace = logits[r] + scratch[r] + vhead_scr;
-        c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
-        const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
-        const uint64_t need_full = c.kv_full + c.workspace;
-        const uint64_t need_start = c.kv + c.workspace;
-        if (!p.why.empty()) {
-        } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
-            p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
-                    std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
-        } else if (need_full + floor > at_open) {
-            p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need_full >> 20) + " MiB on GPU " +
-                    std::to_string(c.device) + " (" + std::to_string(at_open >> 20) + " MiB free)";
-        }
-        avail[r] = at_open > need_start + side && slot ? (int64_t) ((at_open - need_start - side) / slot) : 0;
-        avail_full[r] = at_open > need_full + side && slot ? (int64_t) ((at_open - need_full - side) / slot) : 0;
-        p.cards.push_back(c);
-    }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
     platform::HostMemory hm;
     const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    const uint64_t ram_res = platform::ram_reserve();
     const bool store_mtp = layers == g.n_moe + 1;
+    const auto w = tp_layer_slot_weights(layers);
+    auto calc_cards = [&](uint64_t ram_est, int64_t avail_out[2], int64_t avail_full_out[2]) {
+        const uint64_t side = tp_cache_side_bytes(floor, ram_est, layers, g.n_expert, vr * g.n_used);
+        p.cards.clear();
+        for (int r = 0; r < 2; ++r) {
+            model::CardMemory c;
+            c.device = ask.cards[(size_t) r].device;
+            c.role = r == 0 ? "main" : "tensor";
+            c.free = ask.cards[(size_t) r].free;
+            c.total = ask.cards[(size_t) r].total;
+            c.reserve = floor;
+            c.weights = d.bytes[r];
+            c.kv = cells - lendable + slot_fixed;
+            c.kv_full = cells + slot_fixed;
+            c.kv_per_token = cell_bytes(lg, kv, mtp);
+            c.workspace = logits[r] + scratch[r] + vhead_scr;
+            c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
+            const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
+            const uint64_t need_full = c.kv_full + c.workspace;
+            const uint64_t need_start = c.kv + c.workspace;
+            if (!p.why.empty()) {
+            } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
+                p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
+                        std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
+            } else if (need_full + floor > at_open) {
+                p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need_full >> 20) + " MiB on GPU " +
+                        std::to_string(c.device) + " (" + std::to_string(at_open >> 20) + " MiB free)";
+            }
+            avail_out[r] = at_open > need_start + side && slot ? (int64_t) ((at_open - need_start - side) / slot) : 0;
+            avail_full_out[r] = at_open > need_full + side && slot ? (int64_t) ((at_open - need_full - side) / slot) : 0;
+            p.cards.push_back(c);
+        }
+    };
+    int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
+    int64_t plan_avail[2] = {0, 0}, stage_n[2] = {0, 0}, plan_full[2] = {0, 0}, stage_full[2] = {0, 0};
+    auto reserve_stage = [&] {
+        tp_reserve_stage_slots(avail, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                               plan_avail, stage_n);
+        tp_reserve_stage_slots(avail_full, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                               plan_full, stage_full);
+    };
+    calc_cards(full_ram, avail, avail_full);
+    reserve_stage();
     TpSlotSplit sp, sp_full;
     std::string reason;
-    if (p.why.empty() && !tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
-        p.why = "mistral5: " + reason;
-    if (p.why.empty() && req.expert_cache > 0) {
-        const uint64_t free = p.cards[0].free + p.cards[1].free;
-        if (!tp_exact_slots(sp, avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
-                            free, reserve.mib, reason))
+    const bool full_fits = tp_ram_fits(full_ram, req.resident_budget, pin, p.host.pinned, ram_res, reason);
+    if (p.why.empty()) {
+        if (!full_fits) {
+            TpSlotSplit sp0;
+            if (!tp_plan_split(sp0, plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
+                               req.diag_tier_vram, w, p.cards[0].free + p.cards[1].free, reserve.mib, reason)) {
+                p.why = "mistral5: " + reason;
+            } else {
+                const uint64_t est_ram = tp_homes_ram_bytes(experts, g.n_expert, sp0, !req.diag_tier_frozen, core::ram_padded);
+                calc_cards(est_ram, avail, avail_full);
+                reserve_stage();
+                if (!tp_plan_split(sp, plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
+                                   req.diag_tier_vram, w, p.cards[0].free + p.cards[1].free, reserve.mib, reason)) {
+                    p.why = "mistral5: " + reason;
+                } else {
+                    ram_total = tp_homes_ram_bytes(experts, g.n_expert, sp, !req.diag_tier_frozen, core::ram_padded);
+                    if (!tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, ram_res, reason, /*homes=*/true))
+                        p.why = "mistral5: " + reason;
+                }
+            }
+        } else if (!tp_plan_split(sp, plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
+                                  req.diag_tier_vram, w, p.cards[0].free + p.cards[1].free, reserve.mib, reason)) {
             p.why = "mistral5: " + reason;
-        sp_full = sp;   // an explicit count never borrows the KV tail
-    } else if (p.why.empty()) {
-        const auto w = tp_layer_slot_weights(layers);
-        sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
-        sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+        }
+    }
+    if (p.why.empty()) {
+        sp_full = req.expert_cache > 0
+                      ? sp
+                      : tp_split_slots(plan_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
     }
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
@@ -275,7 +307,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.experts += sp.mtp_n[r];
         for (int64_t n : sp_full.counts[r]) c.experts_full += n;
         c.experts_full += sp_full.mtp_n[r];
-        c.expert_bytes = (uint64_t) c.experts * slot;
+        c.expert_bytes = (uint64_t) (c.experts + stage_n[r]) * slot;
         held += c.experts;
     }
     p.host.experts = std::max<int64_t>(0, p.experts_total - held);
@@ -283,6 +315,44 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 }
 
 }  // namespace
+
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
+    const Geometry& g = pack.geo;
+    Dense d{pack, 0, {}};
+    d.add("output");
+    d.add("output_norm");
+    d.add("readout");
+    for (const Block& b : g.blocks) {
+        const std::string n = "blk." + std::to_string(b.layer) + ".";
+        if (b.kind == Kind::Mlp) {
+            d.add(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.add(n + "ffn_up");
+            d.add(n + "ffn_down");
+            continue;
+        }
+        d.add(n + "attn_norm");
+        d.ports(n, "attn");
+        if (b.kind == Kind::Gdp) {
+            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
+        } else {
+            d.sdsa(n);
+        }
+        if (b.moe >= 0) {
+            d.add(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.add(n + "moe_read");
+            d.moe(n);
+        }
+    }
+    if (mtp) {
+        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
+        d.sdsa("mtp.");
+        d.moe("mtp.");
+    }
+    missing = d.missing;
+    return d.bytes;
+}
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
@@ -353,51 +423,24 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib << 20;
 
-    // plan(): the dense tensors to the card, one allocation each; the token embedding in mapped host memory
-    Dense d{read.pack, 0, {}};
-    d.add("output");
-    d.add("output_norm");
-    d.add("readout");
-    for (const Block& b : g.blocks) {
-        const std::string n = "blk." + std::to_string(b.layer) + ".";
-        if (b.kind == Kind::Mlp) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "ffn_up");
-            d.add(n + "ffn_down");
-            continue;
-        }
-        d.add(n + "attn_norm");
-        d.ports(n, "attn");
-        if (b.kind == Kind::Gdp) {
-            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.add(n + k);
-        } else {
-            d.sdsa(n);
-        }
-        if (b.moe >= 0) {
-            d.add(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.add(n + "moe_read");
-            d.moe(n);
-        }
+    // plan(): the dense tensors packed into one 256-byte-aligned arena; the token embedding in mapped host memory
+    std::string missing;
+    const uint64_t dense_b = dense_weight_bytes(read.pack, mtp, missing);
+    if (!missing.empty()) {
+        p.reason = "mistral5: " + missing + " is missing";
+        return;
     }
+    uint64_t w_bytes = core::cuda_malloc_bytes(dense_b);
     if (mtp) {
-        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
-        d.sdsa("mtp.");
-        d.moe("mtp.");
         std::vector<int32_t> ids;
         std::string path, note;
         if (const std::string e = read_draft_ids(g.n_vocab, ids, path, note); !e.empty()) {
             p.why = "mistral5: " + e;
         } else {
-            d.bytes += draft_head_bytes(g, ids.size());
+            w_bytes += draft_head_bytes(g, ids.size());
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
-    if (!d.missing.empty()) {
-        p.reason = "mistral5: " + d.missing + " is missing";
-        return;
-    }
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
@@ -408,7 +451,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                      : ImageEncoder::staged_bytes_ring(g);
         }
     }
-    c.weights = d.bytes + adapters.dense;
+    c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
