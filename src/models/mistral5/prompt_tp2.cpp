@@ -26,6 +26,8 @@ struct TpPrompt {
     int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;
     uint64_t ex_gen = 0;        // TpExpertStore placement generation matching up_ptrs/dn_ptrs/pf_mask
+    int64_t score_keys = 0;     // max keys bucket the open arena's score/top-k scratch was sized for
+    int64_t next_score_keys = 0;   // optional per-call bound set by run_pass before begin()
     bool fp8_ag = false;        // P2P: the residual's all-gathers in FP8 (the host link: BF16)
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
@@ -115,9 +117,12 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
     // Only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
     // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
+    const int64_t ask_keys = tp_->next_score_keys;
+    tp_->next_score_keys = 0;
+    const int64_t score_keys = ask_keys > 0 ? std::min<int64_t>(m_.context(), ask_keys) : m_.context();
     const bool need_multi_pass = rows > want;
     if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
-        (need_multi_pass || tp_->pass_rows.size() == 1))
+        (need_multi_pass || tp_->pass_rows.size() == 1) && tp_->score_keys >= score_keys)
         return true;
     if (began_ && !end(err)) return false;
     rows_ = want;
@@ -142,6 +147,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         worker.run_pair([&] { free_rank_pf(tp_->rk[0]); }, [&] { free_rank_pf(tp_->rk[1]); });
         bk::tp_sync_free(&m_.tp_pf(0));
         tp_->pass_rows.clear();
+        tp_->score_keys = 0;
     };
     auto fallback = [&] {
         free_both();
@@ -188,7 +194,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp, score_keys) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
     scan_res();
     most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
@@ -216,7 +222,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (!lent && want_p > 1) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp, score_keys) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -225,7 +231,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             basalt::log::info("basalt mistral5", "tensor-mode prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp, score_keys) + extra_need + kMargin;
             round = -1;
             continue;
         }
@@ -239,7 +245,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp, score_keys) + kMargin;
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
@@ -268,8 +274,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 
     tp_->sp_layout = sp;
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
-    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, sp); },
-                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp); });
+    worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, sp, score_keys); },
+                    [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp, score_keys); });
     if (st0 != cudaSuccess || st1 != cudaSuccess) {
         const cudaError_t ce = st0 != cudaSuccess ? st0 : st1;
         if (ce == cudaErrorMemoryAllocation) return fallback();
@@ -385,6 +391,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                       "tensor-mode prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
     tp_->ex_gen = ex->generation();
+    tp_->score_keys = score_keys;
     began_ = true;
     return true;
 }
@@ -408,6 +415,7 @@ bool TpPromptPath::end(std::string& err) {
     else cleanup(0);
     bk::tp_sync_free(&m_.tp_pf(0));
     tp_->pass_rows.clear();
+    tp_->score_keys = 0;
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
     // Each card counted the pairs it computed; together they are the prompt's choices. No choices: a plain restore.
@@ -425,6 +433,7 @@ bool TpPromptPath::end(std::string& err) {
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
+    tp_->next_score_keys = sess.keys_of(std::max<int64_t>(0, pos0 + rows - 1));
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
 
