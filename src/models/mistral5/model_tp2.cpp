@@ -102,6 +102,11 @@ void Mistral5Model::tp_recover_or_exit(int wait_ms) {
     basalt::platform::hard_exit(1);
 }
 
+std::pair<uint8_t*, uint8_t*> Mistral5Model::dense_pair_tp2(uint64_t bytes) {
+    auto* d0 = static_cast<uint8_t*>(dense_buf(bytes));
+    return {d0, d0 ? dense_arena1_ + (d0 - dense_arena_) : nullptr};
+}
+
 bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
                                   const float*& p0, const float*& p1, std::string& err) {
     const TensorRef* t = pack_.find(name);
@@ -109,16 +114,15 @@ bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return false;
     }
-    void* d0 = device_buf(t->bytes, 0);
-    void* d1 = device_buf(t->bytes, 1);
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(t->bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
     add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
     add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
-    p0 = static_cast<const float*>(d0);
-    p1 = static_cast<const float*>(d1);
+    p0 = reinterpret_cast<const float*>(d0);
+    p1 = reinterpret_cast<const float*>(d1);
     return true;
 }
 
@@ -139,9 +143,8 @@ bool Mistral5Model::small_split_tp2(const std::string& name, const std::vector<u
         return false;
     }
     const uint64_t half_bytes = (total_floats / 2) * 4;
-    auto* d0 = static_cast<uint8_t*>(device_buf(half_bytes, 0));
-    auto* d1 = static_cast<uint8_t*>(device_buf(half_bytes, 1));
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(half_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -173,16 +176,15 @@ bool Mistral5Model::mx8_rep_tp2(const std::string& name, int64_t rows, int64_t K
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* d0 = device_buf(t->bytes, 0);
-    void* d1 = device_buf(t->bytes, 1);
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(t->bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
     add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
     add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
-    m0 = {static_cast<const uint8_t*>(d0), rows, K};
-    m1 = {static_cast<const uint8_t*>(d1), rows, K};
+    m0 = {d0, rows, K};
+    m1 = {d1, rows, K};
     weight_bytes_ += t->bytes;   // per-rank dense byte counter
     return true;
 }
@@ -208,9 +210,8 @@ bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int
     }
     const uint64_t rb = mx8_bytes(1, K);
     const uint64_t local_bytes = (uint64_t) local_rows * rb;
-    auto* d0 = static_cast<uint8_t*>(device_buf(local_bytes, 0));
-    auto* d1 = static_cast<uint8_t*>(device_buf(local_bytes, 1));
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(local_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -243,9 +244,8 @@ bool Mistral5Model::mx8_qkv_tp2(const std::string& name, int64_t q_rows, int64_t
     const uint64_t q_half_b = (uint64_t) local_q * rb;
     const uint64_t kv_b = (uint64_t) kv_rows * rb;
     const uint64_t local_bytes = q_half_b + kv_b;
-    auto* d0 = static_cast<uint8_t*>(device_buf(local_bytes, 0));
-    auto* d1 = static_cast<uint8_t*>(device_buf(local_bytes, 1));
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(local_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -271,9 +271,8 @@ bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_
     }
     const uint64_t rb = mx8_bytes(1, full_K);
     const uint64_t local_bytes = mx8_bytes(rows, half_K);
-    void* d0 = device_buf(local_bytes, 0);
-    void* d1 = device_buf(local_bytes, 1);
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(local_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -283,8 +282,8 @@ bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_
     // Host LoadItems are queued in plan_tp2 once kshard_stage_'s final buffer address is fixed.
     (void) reads;
     (void) file;
-    m0 = {static_cast<const uint8_t*>(d0), rows, half_K};
-    m1 = {static_cast<const uint8_t*>(d1), rows, half_K};
+    m0 = {d0, rows, half_K};
+    m1 = {d1, rows, half_K};
     weight_bytes_ += local_bytes;
     return true;
 }
@@ -296,16 +295,15 @@ bool Mistral5Model::bf16_rep_tp2(const std::string& name, int64_t rows, int64_t 
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* d0 = device_buf(t->bytes, 0);
-    void* d1 = device_buf(t->bytes, 1);
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(t->bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
     add_dev_read(reads, file, t->offset, t->bytes, d0, device_);
     add_dev_peer(reads, d0, device_, t->bytes, d1, dev1_);
-    m0 = {static_cast<const uint16_t*>(d0), rows, K};
-    m1 = {static_cast<const uint16_t*>(d1), rows, K};
+    m0 = {reinterpret_cast<const uint16_t*>(d0), rows, K};
+    m1 = {reinterpret_cast<const uint16_t*>(d1), rows, K};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -329,9 +327,8 @@ bool Mistral5Model::bf16_rows_tp2(const std::string& name, int64_t full_rows, in
     }
     const uint64_t rb = (uint64_t) K * 2;
     const uint64_t local_bytes = (uint64_t) local_rows * rb;
-    auto* d0 = static_cast<uint8_t*>(device_buf(local_bytes, 0));
-    auto* d1 = static_cast<uint8_t*>(device_buf(local_bytes, 1));
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(local_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -359,9 +356,8 @@ bool Mistral5Model::bf16_ksplit_tp2(const std::string& name, int64_t rows, int64
     }
     const uint64_t rb = (uint64_t) full_K * 2;
     const uint64_t local_bytes = (uint64_t) rows * half_K * 2;
-    void* d0 = device_buf(local_bytes, 0);
-    void* d1 = device_buf(local_bytes, 1);
-    if (!d0 || !d1) {
+    const auto [d0, d1] = dense_pair_tp2(local_bytes);
+    if (!d0) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -370,8 +366,8 @@ bool Mistral5Model::bf16_ksplit_tp2(const std::string& name, int64_t rows, int64
     ksplit_jobs_.push_back({off, d0, d1, rows, rb});
     (void) reads;
     (void) file;
-    m0 = {static_cast<const uint16_t*>(d0), rows, half_K};
-    m1 = {static_cast<const uint16_t*>(d1), rows, half_K};
+    m0 = {reinterpret_cast<const uint16_t*>(d0), rows, half_K};
+    m1 = {reinterpret_cast<const uint16_t*>(d1), rows, half_K};
     weight_bytes_ += local_bytes;
     return true;
 }
@@ -614,6 +610,14 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         const KSplitJob& j = ksplit_jobs_.back();
         kreads.push_back({t->offset, j.stage_off, t->bytes});
     };
+
+    // Each card's dense weights in one arena, as on one card: a tensor's shares are at the same offset in both.
+    std::string missing;
+    dense_arena_bytes_ = dense_weight_bytes_tp2(pack_, want_mtp, missing);
+    if (!missing.empty()) return fail(missing + " is missing");
+    dense_arena_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_, 0));
+    dense_arena1_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_, 1));
+    if (!dense_arena_ || !dense_arena1_) return fail("out of device memory for dense weights");
 
     // bk::tp_head_striped(V): 128-row blocks alternate between the cards (sections of 256 rows, 128 to each)
     if (!mx8_rows_tp2("output", V, E, std::vector<int64_t>(V % 256 ? 1 : V / 256, V % 256 ? V : 256), reads, file,

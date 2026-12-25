@@ -61,37 +61,31 @@ struct Dense {
     }
 };
 
-// --gpu-mode tensor: each card's device bytes of plan_tp2's dense tensors (model_tp2.cpp), each one allocation on both
-// cards: `rep` whole on each, `half` split between them (by rows, by the products' inner dimension, or the head's 128-row
+// --gpu-mode tensor: the 256-byte-aligned pieces of plan_tp2's dense weight arena (model_tp2.cpp), the same on both cards:
+// `rep` whole on each, `half` split between them (by rows, by the products' inner dimension, or the head's 128-row
 // stripes), the SDSA QKV with half the query rows and the whole KV rows on each.
 struct TensorDense {
     const Pack& pk;
     const Geometry& g;
-    uint64_t bytes[2] = {0, 0};
+    uint64_t bytes = 0;
     std::string missing;
     const TensorRef* find(const std::string& name) {
         const TensorRef* t = pk.find(name);
         if (!t && missing.empty()) missing = name;
         return t;
     }
-    void add(uint64_t b0, uint64_t b1) {
-        bytes[0] += core::cuda_malloc_bytes(b0);
-        bytes[1] += core::cuda_malloc_bytes(b1);
-    }
+    void add(uint64_t b) { bytes += (b + 255) & ~uint64_t(255); }
     void rep(const std::string& name) {
-        if (const TensorRef* t = find(name)) add(t->bytes, t->bytes);
+        if (const TensorRef* t = find(name)) add(t->bytes);
     }
     void half(const std::string& name) {
-        if (const TensorRef* t = find(name)) add(t->bytes / 2, t->bytes / 2);
+        if (const TensorRef* t = find(name)) add(t->bytes / 2);
     }
     void ports(const std::string& b, const char* port) {
         for (const char* k : {"_read", "_write", "_retain"}) rep(b + port + k);
     }
     void sdsa(const std::string& b) {
-        if (find(b + "attn_qkv")) {
-            const uint64_t q = mx8_bytes((int64_t) g.n_head * g.head_dim / 2 + 2 * g.head_dim, g.n_embd);
-            add(q, q);
-        }
+        if (find(b + "attn_qkv")) add(mx8_bytes((int64_t) g.n_head * g.head_dim / 2 + 2 * g.head_dim, g.n_embd));
         half(b + "attn_out");
         for (const char* n : {"idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) rep(b + n);
     }
@@ -139,37 +133,18 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     lg.n_head = g.n_head / 2;
     lg.n_ff = g.n_ff / 2;
 
-    TensorDense d{pk, g, {0, 0}, {}};
-    d.half("output");
-    d.rep("output_norm");
-    d.rep("readout");
-    for (const Block& b : g.blocks) {
-        const std::string n = "blk." + std::to_string(b.layer) + ".";
-        if (b.kind == Kind::Mlp) {
-            d.rep(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.half(n + "ffn_up");
-            d.half(n + "ffn_down");
-            continue;
-        }
-        d.rep(n + "attn_norm");
-        d.ports(n, "attn");
-        if (b.kind == Kind::Gdp) {
-            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.half(n + k);
-        } else {
-            d.sdsa(n);
-        }
-        if (b.moe >= 0) {
-            d.rep(n + "ffn_norm");
-            d.ports(n, "ffn");
-            d.rep(n + "moe_read");
-            d.moe(n);
-        }
+    std::string missing;
+    const uint64_t arena = core::cuda_malloc_bytes(dense_weight_bytes_tp2(pk, mtp, missing));
+    if (!missing.empty()) {
+        p.reason = "mistral5: " + missing + " is missing";
+        return;
     }
+    uint64_t weights[2] = {arena, arena};   // the arenas, then the draft head's and the proxy's own allocations
+    const auto add = [&](uint64_t b0, uint64_t b1) {
+        weights[0] += core::cuda_malloc_bytes(b0);
+        weights[1] += core::cuda_malloc_bytes(b1);
+    };
     if (mtp) {
-        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.rep(std::string("mtp.") + k);
-        d.sdsa("mtp.");
-        d.moe("mtp.");
         // the subset draft head split as draft_vocab_tp2 splits it: the spare rows and their ids on the second card
         std::vector<int32_t> ids;
         std::string path, note;
@@ -182,20 +157,16 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         } else {
             const int64_t base = (int64_t) ids.size(), n = base + kDraftCtxRows;
             const int64_t n0 = std::min((base / 32) * 32, ((n / 2 + 31) / 32) * 32), n1 = n - n0;
-            d.add(mx8_bytes(n0, E), mx8_bytes(n1, E));
-            d.add((uint64_t) n0 * 4, (uint64_t) n1 * 4);
-            d.add(0, (uint64_t) kDraftCtxRows * 4);
-            d.add(basalt::kernels::mx_screen_bytes((int) E, n0), basalt::kernels::mx_screen_bytes((int) E, n1));
+            add(mx8_bytes(n0, E), mx8_bytes(n1, E));
+            add((uint64_t) n0 * 4, (uint64_t) n1 * 4);
+            add(0, (uint64_t) kDraftCtxRows * 4);
+            add(basalt::kernels::mx_screen_bytes((int) E, n0), basalt::kernels::mx_screen_bytes((int) E, n1));
         }
-    }
-    if (!d.missing.empty()) {
-        p.reason = "mistral5: " + d.missing + " is missing";
-        return;
     }
     const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
-    if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
+    if (vhead) add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
     // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
     const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
@@ -236,7 +207,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
             c.free = ask.cards[(size_t) r].free;
             c.total = ask.cards[(size_t) r].total;
             c.reserve = floor;
-            c.weights = d.bytes[r];
+            c.weights = weights[r];
             c.kv = cells - lendable + slot_fixed;
             c.kv_full = cells + slot_fixed;
             c.kv_per_token = cell_bytes(lg, kv, mtp);
@@ -347,6 +318,44 @@ uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
     }
     if (mtp) {
         for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.add(std::string("mtp.") + k);
+        d.sdsa("mtp.");
+        d.moe("mtp.");
+    }
+    missing = d.missing;
+    return d.bytes;
+}
+
+uint64_t dense_weight_bytes_tp2(const Pack& pack, bool mtp, std::string& missing) {
+    const Geometry& g = pack.geo;
+    TensorDense d{pack, g, 0, {}};
+    d.half("output");
+    d.rep("output_norm");
+    d.rep("readout");
+    for (const Block& b : g.blocks) {
+        const std::string n = "blk." + std::to_string(b.layer) + ".";
+        if (b.kind == Kind::Mlp) {
+            d.rep(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.half(n + "ffn_up");
+            d.half(n + "ffn_down");
+            continue;
+        }
+        d.rep(n + "attn_norm");
+        d.ports(n, "attn");
+        if (b.kind == Kind::Gdp) {
+            for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"}) d.half(n + k);
+        } else {
+            d.sdsa(n);
+        }
+        if (b.moe >= 0) {
+            d.rep(n + "ffn_norm");
+            d.ports(n, "ffn");
+            d.rep(n + "moe_read");
+            d.moe(n);
+        }
+    }
+    if (mtp) {
+        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.rep(std::string("mtp.") + k);
         d.sdsa("mtp.");
         d.moe("mtp.");
     }

@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -238,6 +239,8 @@ private:
     model::Result attach_tp2(std::vector<std::unique_ptr<model::ModelSession>>& sessions);
     bool shared_init_tp2(std::string& err);
     void draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick);
+    /// A dense tensor's share on each card, at one offset of the two arenas; null when they are full.
+    std::pair<uint8_t*, uint8_t*> dense_pair_tp2(uint64_t bytes);
     bool small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, const float*& p0,
                        const float*& p1, std::string& err);
     bool small_split_tp2(const std::string& name, const std::vector<uint64_t>& sec_floats, core::LoadPlan& reads, int file,
@@ -288,6 +291,7 @@ private:
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;
+    uint8_t* dense_arena1_ = nullptr;    // tensor mode: the second card's, laid out as the first's
     uint64_t dense_arena_bytes_ = 0;
     uint64_t dense_at_ = 0;
     uint16_t* embd_host_ = nullptr;
@@ -384,5 +388,7 @@ uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 /// Sum of 256-byte-aligned dense tensor bytes packed into the main card's single dense weight arena.
 uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing);
+/// --gpu-mode tensor: the bytes of each card's dense weight arena (the same on both).
+uint64_t dense_weight_bytes_tp2(const Pack& pack, bool mtp, std::string& missing);
 
 }  // namespace basalt::models::mistral5
