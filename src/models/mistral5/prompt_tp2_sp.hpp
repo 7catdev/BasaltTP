@@ -360,8 +360,31 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, noop);
         else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, noop);
     };
+    auto start_demand_sort = [&](cudaStream_t es) {
+        bk::moe_sort(p.ids_mine, nr, k, NE, p.eb.sort_scr, p.eb.bounds, p.eb.tok, p.eb.dst, nullptr, es);
+        cudaMemcpyAsync(p.bounds_h, p.eb.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, es);
+        cudaEventRecord(p.bounds_ev, es);
+    };
+    auto finish_demand_experts = [&](cudaStream_t es) {
+        const int l = b.moe.layer;
+        if (p.staging) {
+            cudaEventSynchronize(p.bounds_ev);
+            issue_rank_pf_demand(m, p, l);
+            cudaStreamWaitEvent(es, p.copied[0], 0);
+        }
+        expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
+                        p.ids_mine, nr, (int64_t) nr * k, w.lat, es, colmajor_dn, false, w.rw, /*skip_sort=*/true);
+        if (p.staging) cudaEventRecord(p.done[0], es);
+        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, es);
+    };
     auto experts = [&](cudaStream_t es) {
         const int l = b.moe.layer;
+        if (p.demand && p.staging) {
+            start_demand_sort(es);
+            finish_demand_experts(es);
+            return;
+        }
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
         // p.eb.xq_h = w.proj (dead after gdp_conv or sdsa_attend_rows); fused weighted scatter-add directly into w.lat.
         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
@@ -434,9 +457,17 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             // and W_down scatters directly into w.lat, freeing ~500 MiB/card vs dead_pool aliases.
             cudaEventRecord(p.fork_ev, st);
             cudaStreamWaitEvent(p.moe_st, p.fork_ev, 0);
-            experts(p.moe_st);
-            cudaEventRecord(p.moe_done, p.moe_st);
-            gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
+            if (p.demand && p.staging) {
+                // Queue moe_sort + bounds D2H on moe_st, launch gdp_scan_tc_tp2 on st in parallel, then wait bounds_ev.
+                start_demand_sort(p.moe_st);
+                gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
+                finish_demand_experts(p.moe_st);
+            } else {
+                experts(p.moe_st);
+                cudaEventRecord(p.moe_done, p.moe_st);
+                gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
+            }
+            if (p.demand && p.staging) cudaEventRecord(p.moe_done, p.moe_st);
             cudaStreamWaitEvent(st, p.moe_done, 0);
             start_lat_ar();
             // gdp.out of every slice hides the latent all-reduce and finishes reading w.routed before run_lat_up writes it.
@@ -538,6 +569,7 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
                           std::string& er) {
     const int S = (int) plans.size(), nb = (int) blocks.size();
     auto noop = [](int, int) {};
+    if (c.p.demand && c.p.staging) cudaEventRecord(c.p.done[0], c.st);
     sp_use_chunk(c, 0, plans, kbs, pos_ends);
     sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, 0), noop, [] {});
     for (int bi = 0; bi < nb; ++bi) {

@@ -30,9 +30,11 @@ struct TpPrompt {
     int64_t next_score_keys = 0;   // optional per-call bound set by run_pass before begin()
     bool fp8_ag = false;        // P2P: the residual's all-gathers in FP8 (the host link: BF16)
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
+    bool demand = false;        // single-bank demand-staged cold experts for medium SP prompts
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
     bool hold[2] = {false, false};
 };
+constexpr int kTpDemandMaxRows = 2048;
 
 TpPromptPath::TpPromptPath(Mistral5Model& m) : m_(m) {}
 
@@ -51,11 +53,18 @@ bool TpPromptPath::init(std::string& err) {
             return false;
         }
         for (cudaEvent_t* e :
-             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done})
+             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done,
+              &p.bounds_ev})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
                 er = "cannot create tensor-mode prompt events";
                 return false;
             }
+        if (cudaHostAlloc((void**) &p.bounds_h, (size_t) (m_.local_geo().n_expert + 1) * 4, cudaHostAllocPortable) !=
+            cudaSuccess) {
+            p.bounds_h = nullptr;
+            er = "cannot pin tensor-mode prompt expert bounds";
+            return false;
+        }
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             er = "cannot open cuBLAS for tensor-mode prompt path";
@@ -93,8 +102,10 @@ void TpPromptPath::destroy() {
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
         free_rank_pf(p);
         for (cudaEvent_t e :
-             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done})
+             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done,
+              p.bounds_ev})
             if (e) cudaEventDestroy(e);
+        if (p.bounds_h) cudaFreeHost(p.bounds_h), p.bounds_h = nullptr;
         if (p.blas) cublasDestroy((cublasHandle_t) p.blas);
         if (p.copy) cudaStreamDestroy(p.copy);
         if (p.moe_st) cudaStreamDestroy(p.moe_st);
@@ -120,9 +131,12 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     const int64_t ask_keys = tp_->next_score_keys;
     tp_->next_score_keys = 0;
     const int64_t score_keys = ask_keys > 0 ? std::min<int64_t>(m_.context(), ask_keys) : m_.context();
+    const Geometry& g_chk = m_.local_geo();
     const bool need_multi_pass = rows > want;
+    const bool sp_chk = m_.tp_link() == bk::TpLink::P2P && g_chk.idx_heads <= 4;
+    const bool demand = sp_chk && !need_multi_pass && rows <= kTpDemandMaxRows;
     if (began_ && rows_ >= want && tp_->ex_gen == ex->generation() &&
-        (need_multi_pass || tp_->pass_rows.size() == 1) && tp_->score_keys >= score_keys)
+        (need_multi_pass || tp_->pass_rows.size() == 1) && tp_->score_keys >= score_keys && tp_->demand == demand)
         return true;
     if (began_ && !end(err)) return false;
     rows_ = want;
@@ -200,8 +214,9 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
     bool did_lend = false;
     for (int round = 0;; ++round) {
-        const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
-        const uint64_t need1 = own + 2 * (uint64_t) most1 * slot;
+        const uint64_t banks = demand ? 1u : 2u;
+        const uint64_t need0 = own + banks * (uint64_t) most0 * slot;
+        const uint64_t need1 = own + banks * (uint64_t) most1 * slot;
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         bool q0 = false, q1 = false;
         worker.run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
@@ -273,6 +288,9 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     }
 
     tp_->sp_layout = sp;
+    tp_->demand = demand;
+    tp_->rk[0].demand = demand;
+    tp_->rk[1].demand = demand;
     cudaError_t st0 = cudaSuccess, st1 = cudaSuccess;
     worker.run_pair([&] { st0 = alloc_rank_pf(m_, tp_->rk[0], rows_, most0, need_xln, sp, score_keys); },
                     [&] { st1 = alloc_rank_pf(m_, tp_->rk[1], rows_, most1, need_xln, sp, score_keys); });
@@ -359,8 +377,9 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 err = "tensor-mode prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no RAM blob";
                 return false;
             }
-            const uint8_t* dev = tp_->rk[r].staging + ((size_t) (l & 1) * tp_->rk[r].stage_n + kr) * slot;
-            tp_->rk[r].ram[(size_t) l].push_back({kr++, hb, bb, ex->host_pinned(l, e)});
+            const int bank = tp_->rk[r].demand ? 0 : (l & 1);
+            const uint8_t* dev = tp_->rk[r].staging + ((size_t) bank * tp_->rk[r].stage_n + kr) * slot;
+            tp_->rk[r].ram[(size_t) l].push_back({kr++, hb, bb, ex->host_pinned(l, e), e});
             mask[r][(size_t) l * NE + e] = 1;
             up[r][(size_t) l * NE + e] = dev;
             dn[r][(size_t) l * NE + e] = dev + L.down_off;

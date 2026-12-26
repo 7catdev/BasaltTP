@@ -44,13 +44,17 @@ struct TpStaged {
     const uint8_t* host = nullptr;
     uint64_t bytes = 0;
     bool batch = false;
+    int e = -1;
 };
 
 struct TpRankPf {
     Work w;
     ExpertBufs eb;
     cudaStream_t copy = nullptr, moe_st = nullptr;
-    cudaEvent_t copied[2] = {}, done[2] = {}, staged = nullptr, mtp_staged = nullptr, fork_ev = nullptr, moe_done = nullptr;
+    cudaEvent_t copied[2] = {}, done[2] = {}, staged = nullptr, mtp_staged = nullptr, fork_ev = nullptr, moe_done = nullptr,
+                bounds_ev = nullptr;
+    int32_t* bounds_h = nullptr;    // portable pinned [n_expert + 1] for single-bank demand staging
+    bool demand = false;            // single staging bank: copy only routed cold experts after moe_sort
     void* blas = nullptr;
     void* blas_ws = nullptr;
     std::vector<void*> bufs;
@@ -255,7 +259,8 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
     }, sp, score_keys);
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
-        const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;
+        const size_t banks = p.demand ? 1u : 2u;
+        const size_t bytes = banks * (size_t) stage_n * m.stage_slot() + 4096;
         if (const cudaError_t e = cudaMalloc((void**) &p.staging, bytes); e != cudaSuccess) return e;
     }
     return cudaSuccess;
@@ -428,7 +433,34 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
     if (!p.staging) return;
     cudaEventRecord(p.done[0], st);
     cudaEventRecord(p.done[1], st);
+    if (p.demand) return;   // demand-staged single-bank mode copies only routed cold experts after moe_sort
     for (int l = 0; l < std::min(2, m.local_geo().n_moe); ++l) issue_rank_pf(m, p, l);
+}
+
+inline void issue_rank_pf_demand(const Mistral5Model& m, TpRankPf& p, int l) {
+    if (!p.staging) return;
+    const uint64_t slot = m.stage_slot();
+    cudaStreamWaitEvent(p.copy, p.done[0], 0);
+    auto flush_batch = [&] {
+        if (p.batch_dst.empty()) return;
+        if (!(p.batch_ok && core::memcpy_batch_async(p.batch_dst, p.batch_src, p.batch_len, p.copy))) {
+            p.batch_ok = false;
+            for (size_t i = 0; i < p.batch_dst.size(); ++i)
+                cudaMemcpyAsync(p.batch_dst[i], p.batch_src[i], p.batch_len[i], cudaMemcpyHostToDevice, p.copy);
+        }
+        p.batch_dst.clear(); p.batch_src.clear(); p.batch_len.clear();
+    };
+    for (const TpStaged& x : p.ram[(size_t) l]) {
+        if (x.e >= 0 && p.bounds_h && p.bounds_h[x.e + 1] <= p.bounds_h[x.e]) continue;
+        uint8_t* to = p.staging + (size_t) x.k * slot;
+        if (x.batch) {
+            p.batch_dst.push_back(to); p.batch_src.push_back(x.host); p.batch_len.push_back(x.bytes);
+        } else {
+            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, p.copy);
+        }
+    }
+    flush_batch();
+    cudaEventRecord(p.copied[0], p.copy);
 }
 
 // Reuse dead scratch buffers for paired-head SDSA indexer panels (zero permanent VRAM).
