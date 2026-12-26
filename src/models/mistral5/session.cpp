@@ -112,9 +112,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = share ? scratch : f(pairs);
-    // a window's passes are its rows (capped at 1M floats / 4 MiB, at least one full context row);
+    // a window's passes are its rows (capped at 8M floats / 32 MiB, at least one full context row);
     // a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    constexpr int64_t kWindowScoreCap = (int64_t) 1 << 20;
+    constexpr int64_t kWindowScoreCap = (int64_t) 1 << 23;
     const int64_t win_scores = std::max<int64_t>(context, std::min<int64_t>((int64_t) std::min(R, kRows) * context, kWindowScoreCap));
     w.score_cap = chunk ? std::max<int64_t>(win_scores, (int64_t) 1 << 24) : win_scores;
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
