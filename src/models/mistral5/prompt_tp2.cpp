@@ -125,7 +125,7 @@ void TpPromptPath::destroy() {
 bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     if (!began_) fit_ = kTpMaxChunk;
-    const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
+    const int want = std::min(fit_, std::max((m_.tp_link() == bk::TpLink::P2P && m_.local_geo().idx_heads <= 4) ? 256 : kMinChunk, (rows + 127) / 128 * 128));
     // Only reuse prompt tables when TpExpertStore's placement generation is unchanged, and release extra
     // multi-pass stream buffers if a single-chunk prompt follows a multi-pass prompt (returns ~1.7 GiB to VRAM experts).
     const int64_t ask_keys = tp_->next_score_keys;

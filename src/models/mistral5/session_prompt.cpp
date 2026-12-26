@@ -169,7 +169,7 @@ int Session::chunk_from() const {
     if (!m_.experts_off()) return 2 * kRows;
     // TP=2 decode windows are verify_rows() wide (32 with MTP, 2x single-card kRows) and TpPromptPath lends/refills
     // both cards; 20 windows matches the single-card 20 * kRows crossover (640 with MTP, 320 without).
-    return m_.tp2() ? 20 * m_.verify_rows() : kCopiedFrom;
+    return m_.tp2() ? (m_.tp_link() == basalt::kernels::TpLink::P2P ? 320 : 20 * m_.verify_rows()) : kCopiedFrom;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
